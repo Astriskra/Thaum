@@ -230,10 +230,10 @@ function anchoring(f: Facts, concernsOnly = false): string | null {
   const merged = f.tiers.merge3 || 0;
   const stale = f.tiers.stale || 0;
   const append = concernsOnly ? 0 : f.tiers.append || 0;
-  if (exact) parts.push(`${exact} ${plural(exact, 'hunk')} matched exactly on the first pass`);
+  if (exact) parts.push(`${exact} ${plural(exact, 'hunk')} matched cleanly on the first pass`);
   if (merged) {
     parts.push(
-      `${merged} ${plural(merged, 'hunk')} ${merged === 1 ? 'was' : 'were'} stale but merged cleanly against the pre-image saved in the journal`,
+      `${merged} ${plural(merged, 'hunk')} ${merged === 1 ? 'was' : 'were'} stale, but I merged cleanly against the pre-image saved in the journal`,
     );
   }
   if (stale) {
@@ -243,14 +243,14 @@ function anchoring(f: Facts, concernsOnly = false): string | null {
   }
   if (append) {
     parts.push(
-      `${append} ${plural(append, 'hunk')} ${append === 1 ? 'is' : 'are'} an end-of-file append, anchored on the last line`,
+      `${append} ${plural(append, 'hunk')} ${append === 1 ? 'is' : 'are'} an end-of-file append, so I anchored it on the last line`,
     );
   }
   if (!parts.length) return null;
   let sentence = parts.join('; ');
   if (!concernsOnly) {
     if (f.padded) {
-      sentence += `; ${f.padded} of them needed more surrounding context before ${plural(f.padded, 'it was', 'they were')} unique`;
+      sentence += `; ${f.padded} of them needed a little more surrounding context before ${plural(f.padded, 'it was', 'they were')} unique`;
     }
     if (f.drifted) {
       sentence += `; ${f.drifted} of them sat a little away from where the @@ header said the edit belonged, and I trusted the header`;
@@ -349,10 +349,10 @@ function outcome(f: Facts): string | null {
     const summary = [...counts].map(([name, n]) => (n === 1 ? name : `${name} ×${n}`)).join(', ');
     const n = f.toolNames.length;
     const targets = f.toolPaths.length > 0 && f.toolPaths.length <= 3 ? ` for ${list(f.toolPaths)}` : '';
-    return `${n} ${plural(n, 'tool call')} ${n === 1 ? 'goes' : 'go'} out (${summary})${targets}. The harness runs them; this service never touches the disk.`;
+    return `I'm handing off ${n} ${plural(n, 'tool call')} (${summary})${targets}. The harness runs them for you; I never touch the disk myself.`;
   }
-  if (f.format === 'repair-read') return "That is why I ask for the file's current bytes before rebuilding the edit.";
-  if (f.format === 'repair') return "The read is in hand, so I rebuild the hunk against the file's real bytes and emit the corrected edit.";
+  if (f.format === 'repair-read') return "That is why I ask for the file's current bytes first — so I can rebuild the edit from what's really there.";
+  if (f.format === 'repair') return "Now that I have the fresh read, I rebuild the hunk against the file's real bytes and hand you the corrected edit.";
   if (f.format === 'repair-ask') return 'Even against the real bytes the removed lines match more than once, so I ask which occurrence instead of picking one.';
   if (f.format === 'repair-stale') return 'I re-read the file and the removed lines are still not there, so resending the same edit would be rejected again; I report it instead.';
   if (f.verified === 'confirmed') return 'The read-back matches what I said I would write, so the turn is closed.';
@@ -424,9 +424,9 @@ function reasoningStory(f: Facts): string | null {
         : f.format === 'whole-file' ? 'whole-file content'
           : f.format === 'search-replace' ? 'search/replace block'
             : `${f.format} patch`;
-    parts.push(`A ${shape}${where} arrived with ${hunks}; I parsed ${f.ops} ${plural(f.ops, 'operation')} as ${f.format}${intent}.`);
+    parts.push(`A ${shape}${where} arrived with ${hunks}, so I parsed ${f.ops} ${plural(f.ops, 'operation')} as ${f.format}${intent}.`);
   } else {
-    parts.push(`I classified the turn as ${f.format}${intent}.`);
+    parts.push(`I read this as ${f.format}${intent}.`);
   }
 
   if (f.receipts.length) {
@@ -436,7 +436,7 @@ function reasoningStory(f: Facts): string | null {
     if (exact) bits.push(`${exact} exact`);
     if (repaired) bits.push(`${repaired} needing repair or disambiguation`);
     if (f.questions.length) bits.push(`${f.questions.length} open question${f.questions.length === 1 ? '' : 's'}`);
-    if (bits.length) parts.push(`Anchors: ${list(bits)}.`);
+    if (bits.length) parts.push(`I checked them against the file (${list(bits)}).`);
   }
 
   if (f.mode === 'tools' && f.toolNames.length) {
@@ -445,13 +445,13 @@ function reasoningStory(f: Facts): string | null {
     const summary = [...counts].map(([name, n]) => (n === 1 ? name : `${name} ×${n}`)).join(', ');
     const n = f.toolNames.length;
     const targets = f.toolPaths.length > 0 && f.toolPaths.length <= 3 ? ` for ${list(f.toolPaths)}` : '';
-    parts.push(`${n} ${plural(n, 'tool call')} ${n === 1 ? 'goes' : 'go'} out (${summary})${targets}. The harness runs them; this service never touches the disk.`);
+    parts.push(`I'm handing off ${n} ${plural(n, 'tool call')} (${summary})${targets}. The harness runs them for you; I never touch the disk myself.`);
   } else if (f.questions.length) {
-    parts.push('I am asking the user instead of picking arbitrarily.');
+    parts.push('I am asking you rather than picking arbitrarily.');
   } else if (f.refused) {
-    parts.push('The safe path was blocked, so I refuse rather than guess.');
+    parts.push('The safe path was blocked, so I stopped rather than guess.');
   } else if (f.mode === 'text' && f.format !== 'verified' && !/^repair/.test(f.format)) {
-    parts.push('No edit operation survived the checks, so I reply directly.');
+    parts.push('No edit survived the checks, so I reply directly.');
   }
   return parts.join(' ');
 }
@@ -460,14 +460,14 @@ function reasoningStory(f: Facts): string | null {
 function progressStory(f: Facts): string | null {
   const steps: string[] = [];
   const parsed = f.ops > 0
-    ? `${f.format}, ${f.ops} ${plural(f.ops, 'hunk')}${describeFiles(f.paths)}`
+    ? `${f.format} · ${f.ops} ${plural(f.ops, 'hunk')}${describeFiles(f.paths)}`
     : `${f.format}${f.intent !== 'unknown' ? ` / ${f.intent}` : ''}`;
-  steps.push(`Classify (${parsed})`);
+  steps.push(`Read request (${parsed})`);
   const resolved = f.questions.length > 0 || f.receipts.length > 0 || /(?:repair|unresolved|ask)/.test(f.format);
   if (resolved) {
     if (f.questions.length) steps.push(`Ask (${f.questions.length} question${f.questions.length === 1 ? '' : 's'})`);
-    else if (f.receipts.length) steps.push(`Anchor (${Object.entries(f.tiers).map(([tier, n]) => `${tier} ×${n}`).join(', ') || `${f.receipts.length} receipt(s)`})`);
-    else steps.push('Resolve target');
+    else if (f.receipts.length) steps.push(`Match hunks (${Object.entries(f.tiers).map(([tier, n]) => `${tier} ×${n}`).join(', ') || `${f.receipts.length} receipt(s)`})`);
+    else steps.push('Find the target');
   }
   const notes: string[] = [];
   if (f.certificates.length) notes.push(`${f.certificates.length} certificate${f.certificates.length === 1 ? '' : 's'}`);
@@ -476,9 +476,9 @@ function progressStory(f: Facts): string | null {
   if (notes.length) steps.push(`Check (${notes.join(', ')})`);
   if (f.feedback.length) steps.push(`Recover (${f.feedback.length} rejection${f.feedback.length === 1 ? '' : 's'})`);
   if (f.verified) steps.push(`Verify (${f.verified})`);
-  if (f.mode === 'tools' && f.toolNames.length) steps.push(`Plan (${f.toolNames.length} tool call${f.toolNames.length === 1 ? '' : 's'})`);
-  else if (f.questions.length) steps.push('Ask user');
-  else if (f.refused) steps.push('Refuse');
+  if (f.mode === 'tools' && f.toolNames.length) steps.push(`Hand off (${f.toolNames.length} tool call${f.toolNames.length === 1 ? '' : 's'})`);
+  else if (f.questions.length) steps.push('Ask you');
+  else if (f.refused) steps.push('Stop safely');
   else if (f.mode === 'text') steps.push('Reply');
   if (steps.length < 2) return null;
   return `Progress: ${steps.map((step, index) => `[${index + 1}/${steps.length}] ${step}`).join(' → ')}.`;
@@ -488,7 +488,7 @@ function apiImpactStory(f: Facts): string | null {
   if (!f.apiImpact || !f.apiImpact.changes.length) return null;
   const first = f.apiImpact.changes[0];
   const sym = first?.symbol ? ` including \`${String(first.symbol)}\`` : '';
-  const lead = `Symbolic API-impact analysis found ${f.apiImpact.changes.length} changed declaration${f.apiImpact.changes.length === 1 ? '' : 's'}${sym} with ${f.apiImpact.callSiteCount} repository call site${f.apiImpact.callSiteCount === 1 ? '' : 's'}; call-site arguments are never invented.`;
+  const lead = `Symbolic API-impact analysis found ${f.apiImpact.changes.length} changed declaration${f.apiImpact.changes.length === 1 ? '' : 's'}${sym} with ${f.apiImpact.callSiteCount} repository call site${f.apiImpact.callSiteCount === 1 ? '' : 's'}; I never invent call-site arguments.`;
   const described = f.apiImpact.changes.slice(0, 3).map((c) => {
     const s = c.symbol ? `\`${String(c.symbol)}\`` : 'a declaration';
     const where = c.file ? ` in \`${String(c.file)}\`` : '';

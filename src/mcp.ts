@@ -23,6 +23,7 @@ import { lastConfirmed, undoTargets } from './history.js';
 import { config } from './config.js';
 import { packageVersion } from './paths.js';
 import { answerCodeQuestion, codeAnswerJson } from './code-intel.js';
+import { friendlySnag } from './voice.js';
 
 export const VERSION = packageVersion();
 
@@ -149,7 +150,7 @@ function callTool(name: string, args: Record<string, any> = {}) {
     const root = containedRoot(args.root);
     const question = String(args.question ?? args.query ?? '').trim();
     if (!question) {
-      return { isError: true, content: [{ type: 'text', text: 'question is required' }] };
+      return { isError: true, content: [{ type: 'text', text: 'question is required — pass the codebase question you want answered, for example "where is parseIntent defined?"' }] };
     }
     const answer = answerCodeQuestion(question, {
       ...config,
@@ -162,7 +163,7 @@ function callTool(name: string, args: Record<string, any> = {}) {
     if (!answer) {
       return {
         isError: true,
-        content: [{ type: 'text', text: 'not a recognized codebase fact question (try: where is <symbol> defined? · what is the value of <CONST>? · who calls <fn>? · what does <file> export?)' }],
+        content: [{ type: 'text', text: 'not a recognized codebase fact question — try: where is <symbol> defined? · what is the value of <CONST>? · who calls <fn>? · what does <file> export?' }],
       };
     }
     return {
@@ -195,9 +196,9 @@ function callTool(name: string, args: Record<string, any> = {}) {
 
   if (name === 'undo') {
     const last = lastConfirmed();
-    if (!last) return textContent('No confirmed patch in this process to undo.');
+    if (!last) return textContent('No confirmed patch in this process to undo yet — apply a patch first, then try again.');
     const reversed = reverseOps(undoTargets(last).ops);
-    if (!reversed.ops.length) return textContent(`The last patch cannot be reversed from its diff alone.\n${reversed.warnings.join('\n')}`);
+    if (!reversed.ops.length) return textContent(`I couldn't reverse the last patch from its diff alone. Send the reverse diff instead.\n${reversed.warnings.join('\n')}`);
     const payload: Record<string, any> = {
       ops: reversed.ops,
       patch: canonicalPatch(reversed.ops, []),
@@ -271,7 +272,11 @@ function callTool(name: string, args: Record<string, any> = {}) {
       warnings: [...warnings, ...plan.notes],
     };
     if (!ops.length) {
-      return { isError: true, ...structured(payload), content: [{ type: 'text', text: 'no actionable operations found' }] };
+      return {
+        isError: true,
+        ...structured(payload),
+        content: [{ type: 'text', text: 'no actionable operations found — check that the diff contains hunks or a search/replace block, then try again' }],
+      };
     }
     if (args.write) {
       const report = reviewOps(ops, config);
@@ -282,14 +287,14 @@ function callTool(name: string, args: Record<string, any> = {}) {
         return {
           isError: true,
           ...structured(payload),
-          content: [{ type: 'text', text: `refusing to write: ${reviewText(report)}` }],
+          content: [{ type: 'text', text: `I stopped before writing — refusing to write: ${reviewText(report)}. Fix the findings above, or pass force=true if you are sure.` }],
         };
       }
       if (audit.blocking.length && args.force !== true) {
         return {
           isError: true,
           ...structured(payload),
-          content: [{ type: 'text', text: `refusing to write: ${audit.blocking.join('; ')}` }],
+          content: [{ type: 'text', text: `I stopped before writing — refusing to write: ${audit.blocking.join('; ')}. Adjust the target or policy, or pass force=true if you are sure.` }],
         };
       }
       payload.applied = applyOpsToDisk(ops, {
@@ -304,14 +309,14 @@ function callTool(name: string, args: Record<string, any> = {}) {
         return {
           isError: true,
           ...structured(payload),
-          content: [{ type: 'text', text: `apply failed: ${payload.applied.errors.join('; ')}` }],
+          content: [{ type: 'text', text: `I couldn't apply those changes (apply failed: ${payload.applied.errors.join('; ')}). Read the file again, then retry when the issue above is fixed.` }],
         };
       }
     }
     return structured(payload);
   }
 
-  throw new Error(`unknown tool: ${name}`);
+  throw new Error(`unknown tool: ${name} — call tools/list to see which tools are available`);
 }
 
 function handleMessage(msg: Record<string, any>): Record<string, any> | null {
@@ -344,7 +349,8 @@ function handleMessage(msg: Record<string, any>): Record<string, any> | null {
     try {
       return { jsonrpc: '2.0', id, result: callTool(params?.name, params?.arguments || {}) };
     } catch (err) {
-      return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: (err as Error).message }] } };
+      const snag = friendlySnag(err, 'running that tool');
+      return { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: `${snag.detail}. ${snag.hint}` }] } };
     }
   }
   return { jsonrpc: '2.0', id, error: { code: -32601, message: `method not found: ${method}` } };

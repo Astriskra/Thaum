@@ -41,6 +41,7 @@ import {
 import { lastConfirmed, rememberApplied, confirmAllPending, undoTargets } from './history.js';
 import { pickFreePort, portCandidates } from './ports.js';
 import { parseReleaseRequest } from './release.js';
+import { friendlyCliFailure, friendlySnag, logText, statusLine } from './voice.js';
 
 /**
  * The command modules are loaded on demand.
@@ -189,8 +190,26 @@ function parseArgs(argv: string[]): ParsedArgs {
 }
 
 function readInput(file: unknown): string {
-  if (!file || file === '-') return readFileSync(0, 'utf8');
-  return readFileSync(resolve(String(file)), 'utf8');
+  if (!file || file === '-') {
+    try {
+      return readFileSync(0, 'utf8');
+    } catch (err) {
+      fail(`I couldn't read from stdin: ${(err as Error).message}`, 1, 'Pipe a file into the command instead, or pass a file path.');
+    }
+  }
+  try {
+    return readFileSync(resolve(String(file)), 'utf8');
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException;
+    const why = e.code === 'ENOENT'
+      ? `I couldn't find "${String(file)}" — check the path and try again`
+      : e.code === 'EACCES' || e.code === 'EPERM'
+        ? `I don't have permission to read "${String(file)}" — check the file permissions and try again`
+        : e.code === 'EISDIR'
+          ? `"${String(file)}" is a folder, not a file`
+          : `I couldn't read "${String(file)}": ${e.message}`;
+    fail(why, 1, 'Pass the path to a file that exists and is readable, or use `-` for stdin.');
+  }
 }
 
 /**
@@ -211,8 +230,8 @@ function expectationEntries(opts: ParsedArgs): Map<string, string> {
   return out;
 }
 
-function fail(message: unknown, code = 1): never {
-  process.stderr.write(`thaum: ${message}\n`);
+function fail(message: unknown, code = 1, hint?: string): never {
+  process.stderr.write(friendlyCliFailure(message, { code, hint }));
   process.exit(code);
 }
 
@@ -365,13 +384,14 @@ function cmdApply(opts: ParsedArgs) {
       const hunks = Number(r.hunks) > 0 ? ` (${r.hunks} hunk${Number(r.hunks) === 1 ? '' : 's'})` : '';
       process.stdout.write(`  ${verb(r.action, opts.dryRun === true)} ${target}${hunks}\n`);
     }
-    for (const e of result.errors) process.stderr.write(`error: ${e}\n`);
+    for (const e of result.errors) process.stderr.write(`${statusLine('error', `  could not apply: ${e}`, process.stderr)}\n`);
+    if (result.errors.length) process.stderr.write(`${statusLine('info', '  Try: re-read the file and try again, or run `thaum recover --root .` if a previous apply was interrupted.', process.stderr)}\n`);
     const excludedRows = result.results.filter((r) => r.action === 'excluded');
     if (result.applied === 0 && excludedRows.length && result.results.every((r) => r.action === 'excluded')) {
-      process.stdout.write(`No changes were applied: excluded ${excludedRows.map((r) => `${r.path || ''} (${r.role || 'excluded'})`).join(', ')}\n`);
+      process.stdout.write(`No changes were applied — I left these excluded targets untouched: ${excludedRows.map((r) => `${r.path || ''} (${r.role || 'excluded'})`).join(', ')}. Pass --allow-generated if you meant to edit one.\n`);
     } else {
-      const summary = `${opts.dryRun ? 'would apply' : 'applied'} ${result.applied} change${result.applied === 1 ? '' : 's'} under ${root}`;
-      process.stdout.write(`${summary}${unchanged ? `, ${unchanged} already up to date` : ''}\n`);
+      const summary = `${opts.dryRun ? 'Dry run: would apply' : 'Done: applied'} ${result.applied} change${result.applied === 1 ? '' : 's'} under ${root}`;
+      process.stdout.write(`${statusLine(result.applied ? 'ok' : 'info', `${summary}${unchanged ? `, ${unchanged} already up to date` : ''}`, process.stdout)}\n`);
     }
   }
   // A conflict is its own outcome: nothing was written because the plan went
@@ -430,7 +450,8 @@ function cmdUndo(opts: ParsedArgs) {
       process.stdout.write(`${JSON.stringify({ ops: reversed.ops, result }, null, 2)}\n`);
     } else {
       for (const r of result.results) process.stdout.write(`  ${r.action} ${r.path || `${r.from} -> ${r.to}`}\n`);
-      for (const e of result.errors) process.stderr.write(`error: ${e}\n`);
+      for (const e of result.errors) process.stderr.write(`${statusLine('error', `  could not undo: ${e}`, process.stderr)}\n`);
+      if (result.errors.length) process.stderr.write(`${statusLine('info', '  Try: read the file again and check nothing else changed it, then retry the undo.', process.stderr)}\n`);
     }
     if (result.errors.length) process.exit(1);
     return;
@@ -462,8 +483,9 @@ function cmdRecover(opts: ParsedArgs) {
       const why = d.unreadable ? `unreadable (${d.unreadable})` : `the journal recorded ${d.expected ?? '(absent)'}, the file is ${d.actual ?? '(absent)'}`;
       process.stdout.write(`  drift ${d.path}: ${why}\n`);
     }
-    for (const e of result.errors) process.stderr.write(`error: ${e}\n`);
-    process.stdout.write(`recovered ${result.restored} file(s)${result.txn ? ` from transaction ${result.txn}` : ''}${result.rollForward ? ' (rolled forward)' : ''}${result.forced ? ' (forced)' : ''}\n`);
+    for (const e of result.errors) process.stderr.write(`${statusLine('error', `  could not recover: ${e}`, process.stderr)}\n`);
+    if (result.errors.length) process.stderr.write(`${statusLine('info', '  Try: inspect the files above, then re-run with `--force` or choose the exact transaction with `--txn <id>`.', process.stderr)}\n`);
+    process.stdout.write(`${statusLine(result.errors.length ? 'info' : 'ok', `recovered ${result.restored} file(s)${result.txn ? ` from transaction ${result.txn}` : ''}${result.rollForward ? ' (rolled forward)' : ''}${result.forced ? ' (forced)' : ''}`, process.stdout)}\n`);
   }
   if (result.errors.length) process.exit(1);
 }
@@ -500,7 +522,10 @@ async function cmdAudit(opts: ParsedArgs) {
       process.stdout.write(`last txn: ${lastTxn.txn} by ${lastTxn.actor}${request} (${lastTxn.files} file(s), ${lastTxn.at})\n`);
     }
   }
-  if (!ok) process.exit(1);
+  if (!ok) {
+    process.stderr.write(`${statusLine('warn', '  Try: `thaum audit --root . --json` shows the first broken entry; inspect `.thaum/journal.jsonl` and `.thaum/metrics.jsonl` before applying again.', process.stderr)}\n`);
+    process.exit(1);
+  }
 }
 
 function cmdReplay(opts: ParsedArgs) {
@@ -524,7 +549,10 @@ function cmdReplay(opts: ParsedArgs) {
     `${chain}; ${report.txns} transaction(s), ${report.checked} replayed, `
     + `${report.skipped} skipped, ${report.drift.length} drifted\n`,
   );
-  if (!report.ok) process.exit(1);
+  if (!report.ok) {
+    process.stderr.write(`${statusLine('warn', '  Try: compare the drifted files with their backups in `.thaum/`, then run `thaum recover --root .` or `--txn <id>` if you need to restore one.', process.stderr)}\n`);
+    process.exit(1);
+  }
 }
 
 async function cmdStats(opts: ParsedArgs) {
@@ -654,7 +682,9 @@ async function cmdSecret(opts: ParsedArgs) {
       for (const item of description.secrets) {
         process.stdout.write(`  - ${item.name} (${item.kind}, ${item.scope}) updated ${item.updatedAt}\n`);
       }
-      if ((description as any).error) process.stdout.write(`error: ${(description as any).error}\n`);
+      if ((description as any).error) {
+        process.stdout.write(`${statusLine('error', `I couldn't read the vault: ${(description as any).error} — check the vault path and passphrase/key, then try again.`, process.stdout)}\n`);
+      }
     }
     return;
   }
@@ -953,7 +983,10 @@ async function cmdRelease(mode: 'bump' | 'ship', opts: ParsedArgs): Promise<void
   }
   process.stdout.write(`${plan.reply}\n`);
   if (result.errors.length) {
-    process.stderr.write(`thaum: could not apply release changes:\n${result.errors.map((e) => `- ${e}`).join('\n')}\n`);
+    process.stderr.write(friendlyCliFailure(
+      `the release files couldn't be written: ${result.errors.join('; ')}`,
+      { hint: 'Check file permissions or resolve the conflict above, then run the command again. Nothing is pushed or published automatically.' },
+    ));
     process.exitCode = 1;
     return;
   }
@@ -988,7 +1021,7 @@ function cmdInit() {
   const cwd = process.cwd();
   const file = join(cwd, 'thaum.json');
   if (existsSync(file)) {
-    process.stdout.write(`thaum.json already exists at ${file}\n`);
+    process.stdout.write(`thaum.json already exists at ${file} — I kept it unchanged.\n`);
   } else {
     const scaffold = {
       prefer: 'auto',
@@ -1007,7 +1040,7 @@ function cmdInit() {
     writeFileSync(gi, `${current}${current && !current.endsWith('\n') ? '\n' : ''}.thaum/\n`);
     process.stdout.write(`added .thaum/ to ${gi}\n`);
   }
-  process.stdout.write('next: thaum serve, or point opencode at http://127.0.0.1:8787/v1\n');
+  process.stdout.write('next: run `thaum serve` to start the local endpoint, or point opencode at http://127.0.0.1:8787/v1\n');
 }
 
 async function cmdServe(opts: ParsedArgs): Promise<void> {
@@ -1025,7 +1058,7 @@ async function cmdServe(opts: ParsedArgs): Promise<void> {
     const detail = err.code === 'EADDRINUSE'
       ? `port ${String(explicit ?? opts.port ?? '')} is already in use under ${host}`
       : err.message;
-    fail(`server error: ${detail}`);
+    fail(`the server could not start: ${detail}`, 1, 'Close the program using that port, or choose another with `--port <N>` or `SYMBOLIC_PORT`.');
   });
   void (async (): Promise<void> => {
     const bound = explicit != null ? explicit : await pickFreePort(candidates, host);
@@ -1033,12 +1066,13 @@ async function cmdServe(opts: ParsedArgs): Promise<void> {
       const list = explicit != null
         ? [String(explicit)]
         : candidates.map((c) => (c ?? 'a random private port')).join(', ');
-      fail(`none of the candidate ports ${list} is free under ${host}`);
+      fail(`none of the candidate ports (${list}) is free under ${host}`, 1, 'Close the program using that port, choose another with `--port <N>`, or set `SYMBOLIC_PORT`.');
       return;
     }
     server.listen(bound, host, (): void => {
       recordRunning({ host, port: bound, root: String(config.root || process.cwd()) });
-      process.stdout.write(`[symbolic] Thaum ${pkg.version} listening on http://${host}:${bound}/v1\n`);
+      process.stdout.write(`${logText('ok', `Thaum ${pkg.version} listening on http://${host}:${bound}/v1`, process.stdout)}\n`);
+      process.stdout.write(`${statusLine('info', `  Ready — model ${config.modelId} · dashboard http://${host}:${bound}/ui · press Ctrl+C to stop`, process.stdout)}\n`);
     });
   })();
   const shutdown = (): void => { server.close(() => process.exit(0)); };
@@ -1097,18 +1131,18 @@ async function main(): Promise<void> {
 
 void main().catch(async (err: unknown) => {
   // Expected command failures exit through fail(); reaching here means an
-  // unexpected throw. Keep the short error detail, then tell the user honestly
-  // what happened and how to recover (including switching models if needed).
-  const message = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`error: ${message}\n`);
+  // unexpected throw. Turn the raw exception into plain language first, then
+  // give the honest fallback (including switching models when that helps).
+  const snag = friendlySnag(err);
   try {
     const { unexpectedReply } = await import('./unexpected.js');
-    process.stderr.write(`${unexpectedReply({ detail: message, opts: { ...config } })}\n`);
+    process.stderr.write(`${unexpectedReply({ detail: snag.detail, opts: { ...config } })}\n`);
+    process.stderr.write(`${statusLine('info', `  Try: ${snag.hint}`, process.stderr)}\n`);
   } catch {
     const zh = /^(?:zh|cn)/i.test(String(config.i18n || ''));
     process.stderr.write(zh
-      ? '额，我不知道具体发生了什么，但这肯定不正常。你要不自己看看日志，或者用 `/model` 换个联结主义 AI（GPT、Claude、Gemini、DeepSeek、Qwen、GLM、Kimi 中可用的那个）来解决。\n'
-      : "Uh, I don't know what just happened, but something is definitely off. Check the logs or your input, or use `/model` to switch to a connectionist AI (GPT, Claude, Gemini, DeepSeek, Qwen, GLM or Kimi, whichever your harness has).\n");
+      ? `额，我不知道具体发生了什么，但这肯定不正常。我掌握的信息是：${snag.detail}。你要不自己看看日志，或者用 \`/model\` 换个联结主义 AI（GPT、Claude、Gemini、DeepSeek、Qwen、GLM、Kimi 中可用的那个）来解决。\n`
+      : `Uh, I don't know what just happened, but something is definitely off. What I know is: ${snag.detail}. Check the logs or your input, or use \`/model\` to switch to a connectionist AI (GPT, Claude, Gemini, DeepSeek, Qwen, GLM or Kimi, whichever your harness has).\n`);
   }
   process.exitCode = 1;
 });

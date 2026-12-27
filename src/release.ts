@@ -1390,6 +1390,9 @@ export function formatReleasePlan(plan: ReleasePlan): string {
       lines.push('', zh ? '注意：' : 'Notes:');
       for (const w of plan.warnings) lines.push(`- ${w}`);
     }
+    lines.push('', zh
+      ? '下一步：检查上面的版本号或选项后重试；如果确实要降级，可加 `--force`。'
+      : 'Next: check the version/options above and try again — pass `--force` only if a downgrade is intentional.');
     return lines.join('\n');
   }
 

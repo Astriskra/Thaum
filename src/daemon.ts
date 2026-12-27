@@ -85,7 +85,7 @@ export function recordRunning(meta: Record<string, any> = {}) {
       startedAt: new Date().toISOString(),
     });
   } catch (err) {
-    console.error(`[symbolic] cannot write daemon pid file: ${(err as Error).message}`);
+    console.error(`[symbolic] oops: I couldn't write the daemon pid file (${(err as Error).message}). The server is still running; check the .thaum folder permissions if you use daemon mode.`);
   }
 }
 

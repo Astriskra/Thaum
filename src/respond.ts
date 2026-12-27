@@ -109,7 +109,7 @@ export function countTokens(text: unknown): number {
   try {
     n = encodeCl100k(s);
   } catch (err) {
-    console.warn(`[symbolic] cl100k_base encoder failed (${(err as Error).message}); using chars/4 estimate`);
+    console.warn(`[symbolic] note: the exact tokenizer couldn't load (${(err as Error).message}); I'll use the quick character estimate for token counts.`);
     n = Math.ceil(s.length / 4);
   }
   TOKEN_CACHE.set(key, n);
@@ -608,8 +608,8 @@ function applyRoleFilter(
 function excludedNoopText(excluded: unknown[]): string {
   const rows = excluded as Array<{ path?: string; role?: string; reason?: string }>;
   const names = rows.map((t) => `${t.path || '(unknown)'} (${t.role || 'excluded'}${t.reason ? `: ${t.reason}` : ''})`);
-  return `No changes were applied: excluded ${rows.length} target${rows.length === 1 ? '' : 's'} — ${names.join(', ')}. `
-    + 'They were neither edited nor silently dropped; pass allowGenerated/allowPaths (or X-Symbolic-Allow-Generated) to override.';
+  return `No changes were applied — I left ${rows.length} excluded target${rows.length === 1 ? '' : 's'} untouched: ${names.join(', ')}. `
+    + 'They were neither edited nor silently dropped. If you do want one changed, pass allowGenerated/allowPaths (or X-Symbolic-Allow-Generated) to say so explicitly.';
 }
 
 /** Persist the real outcome of the tool results in the same history store the
@@ -642,8 +642,8 @@ function failureText(hist: History, feedback: FailureInsight[] = []): string {
   const applied = (hist.successfulMutations ?? 0) > 0;
   if (!f) {
     return applied
-      ? `${appliedHead(hist)} A tool reported an error.${turnIssueNotes(hist)}`
-      : `A tool reported an error. No changes were applied. Re-send the hunk, or read the file first.${turnIssueNotes(hist)}`;
+      ? `${appliedHead(hist)} A follow-up tool reported an error, so I stopped there.${turnIssueNotes(hist)}`
+      : `Nothing was applied — a tool reported an error. Re-send the hunk and I'll try again, or read the file first.${turnIssueNotes(hist)}`;
   }
   const ins = feedback[0];
   const where = f.path ? ` on ${f.path}` : null;
@@ -667,7 +667,7 @@ function failureText(hist: History, feedback: FailureInsight[] = []): string {
   const head = applied
     ? `${appliedHead(hist).replace(/\.$/, '')}, but ${rejected}`
     : `Nothing was applied: ${rejected}`;
-  const others = hist.failures.length > 1 ? ` (and ${hist.failures.length - 1} more call(s) failed)` : '';
+  const others = hist.failures.length > 1 ? ` (and ${hist.failures.length - 1} more call${hist.failures.length - 1 === 1 ? '' : 's'} didn't go through)` : '';
   // What the engine concluded from the harness's words, and what it did about
   // them, is the next thing a person wants to read — not a generic tip.
   const tail = ins
@@ -747,7 +747,7 @@ function testResultLine(tr: NonNullable<History['testResult']>): string {
 function terminalText(hist: History, feedback: FailureInsight[] = []): string {
   if (hist.errored) return failureText(hist, feedback);
   if (!hist.successfulMutations) {
-    return `No changes were applied. Nothing in the last message needed an edit — send a diff or a command like \`help\`.${turnIssueNotes(hist)}`;
+    return `No changes were applied. Nothing in the last message needed an edit — send a diff whenever you're ready, or say \`help\` to see what I can do.${turnIssueNotes(hist)}`;
   }
   const body = `${appliedHead(hist)}${touchedSummary(hist)}`;
   return `${hist.testResult ? `${body}\n${testResultLine(hist.testResult)}` : body}${turnIssueNotes(hist)}`;
@@ -803,7 +803,7 @@ function preImageBases(opts: Opts): Map<string, string> | null {
     const map = preImages(opts.root ? resolve(opts.root) : process.cwd());
     return map.size ? map : null;
   } catch (err) {
-    if (process.env.SYMBOLIC_LOG !== '0') console.warn(`[symbolic] pre-images unavailable: ${(err as Error).message}`);
+    if (process.env.SYMBOLIC_LOG !== '0') console.warn(`[symbolic] note: I couldn't load recent pre-images (${(err as Error).message}); stale hunks will be reported instead of repaired.`);
     return null;
   }
 }
@@ -976,7 +976,7 @@ function handleAskAnswer({
   if (!record) {
     return {
       result: textResult(
-        'The question I asked is no longer available (the service may have restarted). Send the diff again and I will locate it.',
+        "I can't find that question anymore (the service may have restarted). Send the diff again and I'll take another look.",
         { ...meta, format: 'ask-expired', ops: 0 },
         inTokens,
       ),
@@ -992,7 +992,7 @@ function handleAskAnswer({
       result: textResult(
         dismissed
           ? `Question dismissed, so nothing was applied.\n\n${asked}`
-          : `I could not read a choice out of "${answer.slice(0, 80)}".\n\n${asked}\n\nReply with the number, the path, or "all".`,
+          : `I could not read a choice out of "${answer.slice(0, 80)}".\n\n${asked}\n\nNo problem — reply with the number, the path, or "all", and I'll pick it up from there.`,
         { ...meta, format: dismissed ? 'ask-dismissed' : 'ask-clarify', ops: 0 },
         inTokens,
       ),
@@ -1193,8 +1193,8 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
       const checkedCount = checked.confirmed.length;
       const skipped = Math.max(0, parsed.ops.length - checkedCount);
       const verifiedText = checkedCount
-        ? `Verified ${checkedCount} change(s).${skipped > 0 ? ` ${skipped} operation(s) had no read-back to check.` : ''}`
-        : `Nothing could be verified: no read-back covered the ${parsed.ops.length} operation(s).`;
+        ? `Verified ${checkedCount} change(s) against the file on disk.${skipped > 0 ? ` ${skipped} operation(s) had no read-back to check.` : ''}`
+        : `Nothing could be verified yet: no read-back covered the ${parsed.ops.length} operation(s).`;
       return textResult(verifiedText, {
         ...meta, format: 'verified', ops: parsed.ops.length,
       }, inTokens);
@@ -1204,7 +1204,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     const anchored = anchorOps(targets.length ? targets : parsed.ops, hist.fileTexts, anchorOpts);
     warnings.push(...anchored.warnings);
     if (anchored.refused.length) {
-      return textResult(`Verification failed for ${[...bad].join(', ')} — ${refusalText(anchored.refused)}`, {
+      return textResult(`I couldn't verify ${[...bad].join(', ')} yet — ${refusalText(anchored.refused)}.`, {
         ...meta, format: 'truncated-read', ops: 0,
       }, inTokens);
     }
@@ -1225,7 +1225,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
       }, inTokens);
     }
     return textResult(
-      `Verification failed for ${[...bad].join(', ')} but no edit tool is available to correct it.`,
+      `I couldn't verify ${[...bad].join(', ')} — the read-back still disagrees, and the harness didn't provide an edit tool for me to correct it. Nothing was changed by this verification step.`,
       { ...meta, format: 'verify-failed', ops: 0 },
       inTokens,
     );
@@ -1259,7 +1259,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     warnings.push(...anchored.warnings);
     if (anchored.refused.length) {
       return textResult(
-        `The edit could not be rebuilt: ${refusalText(anchored.refused)}`,
+        `I couldn't rebuild that edit yet — ${refusalText(anchored.refused)}.`,
         { ...meta, format: 'truncated-read', ops: 0 },
         inTokens,
       );
@@ -1364,7 +1364,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     }
     recordTurnOutcome(hist, norm, opts, feedback);
     return textResult(
-      `The edit failed and could not be rebuilt from the file contents.\n${failureText(hist, feedback)}`,
+      `I tried to rebuild the edit from the file contents, but it still didn't fit.\n${failureText(hist, feedback)}`,
       { ...meta, format: 'repair-failed', ops: 0 },
       inTokens,
     );
@@ -1634,7 +1634,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
         return toolsResult(calls, { ...questionMeta, format: 'ask', strategy: 'ask' }, inTokens);
       }
       return textResult(
-        `I need one decision before editing:\n\n${describeQuestions(res.questions)}\n\nReply with the number, the path, or "all".`,
+        `I need one decision before editing:\n\n${describeQuestions(res.questions)}\n\nNo problem — reply with the number, the path, or "all", and I'll continue right away.`,
         { ...questionMeta, format: 'ask-text' },
         inTokens,
       );
@@ -1645,7 +1645,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     if (resolvedCount) warnings.push(`located ${resolvedCount} operation(s) by content (${res.stats.scanned} files scanned)`);
     if (!ops.length) {
       return textResult(
-        `I could not tell which file to edit: ${res.unresolved.map((u) => u.reason).join('; ') || 'no file matched'}.`,
+        `I couldn't tell which file to edit: ${res.unresolved.map((u) => u.reason).join('; ') || 'no file matched'}. Add a \`File: <path>\` header (or name the file) and I'll try again.`,
         { ...meta, format: 'unresolved', ops: 0 },
         inTokens,
       );
@@ -1657,7 +1657,11 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   const audit = auditOps(ops, opts);
   warnings.push(...audit.warnings);
   if (audit.blocking.length) {
-    return textResult(`Refused: ${audit.blocking.join('; ')}`, { ...meta, format: 'blocked', ops: 0 }, inTokens);
+    return textResult(
+      `I stopped before changing anything — ${audit.blocking.join('; ')}. Nothing was written. If this is intentional, adjust the target or the policy and try again.`,
+      { ...meta, format: 'blocked', ops: 0 },
+      inTokens,
+    );
   }
 
   if (ops.some((o) => o.kind === 'update')) {
@@ -1667,9 +1671,11 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     // A truncated read cannot anchor an edit. Dropping the op would report a
     // success for a file nothing touched, so refuse and ask for the missing lines.
     if (anchored.refused.length) {
-      return textResult(`Refused: ${refusalText(anchored.refused)}`, {
-        ...meta, format: 'truncated-read', ops: 0,
-      }, inTokens);
+      return textResult(
+        `I stopped before changing anything — ${refusalText(anchored.refused)}. Nothing was written.`,
+        { ...meta, format: 'truncated-read', ops: 0 },
+        inTokens,
+      );
     }
   }
   meta.ops = ops.length;
@@ -1903,7 +1909,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
 
   if (!calls.length) {
     return textResult(
-      'Recognized the request but the harness supplied no matching tool. Check that capabilities.tools is true.',
+      'I understood the request, but the harness did not provide a matching tool for it. Check that capabilities.tools is enabled, then try again.',
       meta,
       inTokens,
     );

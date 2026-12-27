@@ -335,7 +335,7 @@ table.tr th { color: var(--muted); font-weight: 600; text-transform: uppercase; 
 
   function getJson(path) {
     return fetch(path, { headers: { accept: 'application/json' }, cache: 'no-store' }).then(function (r) {
-      if (!r.ok) throw new Error(path + ' -> HTTP ' + r.status);
+      if (!r.ok) throw new Error('I could not load ' + path + ' (HTTP ' + r.status + '). Check that the local service is still running, then press Refresh.');
       return r.json();
     });
   }
@@ -594,7 +594,7 @@ table.tr th { color: var(--muted); font-weight: 600; text-transform: uppercase; 
       if (submit) submit.disabled = false;
       if (!res.ok) {
         clear(box);
-        var message = (res.payload && res.payload.error && res.payload.error.message) || 'question failed';
+        var message = (res.payload && res.payload.error && res.payload.error.message) || 'I could not answer that question. Check that the service is running, then try again.';
         box.appendChild(el('div', 'err', message));
         return;
       }
@@ -658,7 +658,7 @@ table.tr th { color: var(--muted); font-weight: 600; text-transform: uppercase; 
       if (btn) btn.disabled = false;
       clear(box);
       if (!res.ok) {
-        var message = (res.payload && res.payload.error && res.payload.error.message) || 'review failed';
+        var message = (res.payload && res.payload.error && res.payload.error.message) || 'I could not review the working tree. Check that the service is running, then try again.';
         box.appendChild(el('div', 'err', message));
         return;
       }

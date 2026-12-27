@@ -43,6 +43,7 @@ import {
 import { packageVersion } from './paths.js';
 import { buildStateSnapshot } from './state.js';
 import { dashboardHtml } from './ui.js';
+import { cleanDetail, logText, writeLog } from './voice.js';
 
 const VERSION = packageVersion();
 
@@ -230,7 +231,7 @@ function readBody(req: http.IncomingMessage, limit: number): Promise<string> {
       if (settled) return;
       size += chunk.length;
       if (size > limit) {
-        fail(413, 'request body too large');
+        fail(413, 'request body is too large — shrink the payload or raise maxBody');
         return;
       }
       chunks.push(chunk);
@@ -251,7 +252,7 @@ function readBody(req: http.IncomingMessage, limit: number): Promise<string> {
     // Reject an oversized declared body before buffering anything.
     const declared = Number(req.headers['content-length']);
     if (Number.isFinite(declared) && declared > limit) {
-      fail(413, 'request body too large');
+      fail(413, 'request body is too large — shrink the payload or raise maxBody');
       return;
     }
 
@@ -274,10 +275,10 @@ async function readJsonBody(req: http.IncomingMessage, limit: number): Promise<R
   try {
     parsed = JSON.parse(raw);
   } catch {
-    throw Object.assign(new Error('Invalid JSON body'), { status: 400 });
+    throw Object.assign(new Error('Invalid JSON body — check quotes, commas and brackets, then try again'), { status: 400 });
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw Object.assign(new Error('JSON body must be an object'), { status: 400 });
+    throw Object.assign(new Error('JSON body must be an object — send a JSON object such as {"messages": [...]}'), { status: 400 });
   }
   return parsed as Record<string, any>;
 }
@@ -439,7 +440,7 @@ function maybeCompactMemory(cfg: Opts, stats: StatsLedger): void {
   const session = cfg.sessionId || 'default';
   if (!shouldCompact(session, 24)) return;
   const report = compact({ session });
-  if (report.removed.length && cfg.log) console.log(`[symbolic] ${report.text}`);
+  if (report.removed.length && cfg.log) writeLog('info', report.text);
   stats.memoryCompactions = (stats.memoryCompactions || 0) + 1;
 }
 
@@ -507,7 +508,7 @@ function persistStats(cfg: Opts, stats: StatsLedger): void {
   try {
     writeFileSync(cfg.statsFile, JSON.stringify(stats, null, 2));
   } catch (err) {
-    if (cfg.log) console.warn(`[symbolic] cannot write stats file ${cfg.statsFile}: ${(err as Error).message}`);
+    if (cfg.log) writeLog('warn', `I couldn't save the stats file ${cfg.statsFile} (${cleanDetail(err)}). The server keeps running; check the folder permissions if you want stats kept.`);
   }
 }
 
@@ -603,10 +604,10 @@ function logLine(cfg: Opts, entry: Record<string, any>): void {
     console.log(JSON.stringify(entry));
     return;
   }
-  console.log(`[symbolic] ${entry.route} fmt=${entry.format} ops=${entry.ops} calls=${entry.calls} `
-    + `in~${entry.inTokens} out~${entry.outTokens} ${entry.ms}ms`
-    + (entry.warningCount ? ` warn=${entry.warningCount}` : ''));
-  for (const w of entry.warnings || []) console.warn(`[symbolic] warn: ${w}`);
+  console.log(logText('info', `${entry.route} · fmt=${entry.format} · ops=${entry.ops} · calls=${entry.calls} `
+    + `· in~${entry.inTokens} out~${entry.outTokens} · ${entry.ms}ms`
+    + (entry.warningCount ? ` · warn=${entry.warningCount}` : '')));
+  for (const w of entry.warnings || []) writeLog('warn', w);
 }
 
 /* --------------------------------- routing -------------------------------- */
@@ -629,7 +630,7 @@ async function handle(
   const requestId = String(req.headers['x-request-id'] || randomUUID().replace(/-/g, '').slice(0, 16));
 
   if (crossOriginForbidden(req, cfg)) {
-    return sendError(res, 403, 'cross-origin requests need an API key or a localhost origin', 'permission_error');
+    return sendError(res, 403, 'cross-origin requests need an API key or a localhost origin — send X-API-Key/Authorization, or open the dashboard from localhost', 'permission_error');
   }
 
   if (req.method === 'OPTIONS') {
@@ -642,7 +643,9 @@ async function handle(
   if (cfg.apiKey) {
     const auth = String(req.headers.authorization || '');
     const key = auth.startsWith('Bearer ') ? auth.slice(7) : String(req.headers['x-api-key'] || '');
-    if (!keyMatches(key, cfg.apiKey)) return sendError(res, 401, 'Invalid API key', 'authentication_error');
+    if (!keyMatches(key, cfg.apiKey)) {
+      return sendError(res, 401, 'Invalid API key — check the Authorization: Bearer header or X-API-Key, then try again', 'authentication_error');
+    }
   }
 
   if (req.method === 'GET') {
@@ -662,10 +665,10 @@ async function handle(
       try {
         id = decodeURIComponent(modelHit[1]);
       } catch {
-        return sendError(res, 404, 'Unknown model', 'not_found_error', 'model');
+        return sendError(res, 404, 'Unknown model — choose one from GET /v1/models', 'not_found_error', 'model');
       }
       const found = MODELS.find((m) => m.id === id);
-      if (!found) return sendError(res, 404, `Unknown model ${id}`, 'not_found_error', 'model');
+      if (!found) return sendError(res, 404, `Unknown model ${id} — choose one from GET /v1/models`, 'not_found_error', 'model');
       return sendJson(res, 200, modelObject(found.id, found.name));
     }
     if (path === '/state' || path === '/v1/state') {
@@ -711,14 +714,14 @@ async function handle(
         models: MODELS.map((m) => m.id),
       });
     }
-    return sendError(res, 404, `Unknown route ${path}`, 'not_found_error');
+    return sendError(res, 404, `Unknown route ${path} — check the endpoint list at GET /`, 'not_found_error');
   }
 
-  if (req.method !== 'POST') return sendError(res, 405, `Method ${req.method} not allowed`, 'invalid_request_error');
+  if (req.method !== 'POST') return sendError(res, 405, `Method ${req.method} not allowed — use GET for status/read routes or POST for actions`, 'invalid_request_error');
 
   if (!isJsonRequest(req)) {
     req.resume();
-    return sendError(res, 415, 'Content-Type must be application/json', 'invalid_request_error');
+    return sendError(res, 415, 'Content-Type must be application/json — add that header and try again', 'invalid_request_error');
   }
 
   const reqCfg = mergeRequestConfig(cfg, req.headers);
@@ -790,7 +793,7 @@ async function handle(
     const body = await readJsonBody(req, cfg.maxBody);
     applyRequestMeta(body);
     const question = String(body.question ?? body.query ?? body.text ?? '').trim();
-    if (!question) return sendError(res, 400, 'question is required', 'invalid_request_error', 'question');
+    if (!question) return sendError(res, 400, 'question is required — pass a non-empty "question" field, for example "where is decide defined?"', 'invalid_request_error', 'question');
     const baseRoot = rootOf(reqCfg);
     let askRoot = baseRoot;
     if (body.root != null && body.root !== '') {
@@ -807,7 +810,7 @@ async function handle(
       ...(body.symbol != null && body.symbol !== '' ? { symbol: String(body.symbol) } : {}),
     });
     if (!answer) {
-      return sendError(res, 400, 'not a recognized codebase fact question (try: where is <symbol> defined? · what is the value of <CONST>? · who calls <fn>?)', 'invalid_request_error', 'question');
+      return sendError(res, 400, 'not a recognized codebase fact question — try: where is <symbol> defined? · what is the value of <CONST>? · who calls <fn>? · what does <file> export?', 'invalid_request_error', 'question');
     }
     return sendJson(res, 200, { object: 'code.fact', ...codeAnswerJson(answer) }, { 'X-Request-Id': requestId });
   }
@@ -816,7 +819,7 @@ async function handle(
     const body = await readJsonBody(req, cfg.maxBody);
     const value = String(body?.ok ?? req.headers['x-symbolic-feedback'] ?? '').toLowerCase();
     if (value !== 'ok' && value !== 'bad') {
-      return sendError(res, 400, "feedback must be 'ok' or 'bad'", 'invalid_request_error', 'ok');
+      return sendError(res, 400, "feedback must be 'ok' or 'bad' — send one of those two values", 'invalid_request_error', 'ok');
     }
     recordFeedback(
       value,
@@ -841,7 +844,7 @@ async function handle(
   if (path === '/reverse' || path === '/v1/reverse') {
     const body = await readJsonBody(req, cfg.maxBody);
     if (body.ops !== undefined && !Array.isArray(body.ops)) {
-      return sendError(res, 400, 'ops must be an array', 'invalid_request_error');
+      return sendError(res, 400, 'ops must be an array — pass parsed operations as a JSON array', 'invalid_request_error');
     }
     const parsed: { ops: Op[]; warnings: string[]; [k: string]: any } = body.ops
       ? { ops: body.ops, warnings: [] }
@@ -858,7 +861,7 @@ async function handle(
   if (path === '/review' || path === '/v1/review') {
     const body = await readJsonBody(req, cfg.maxBody);
     if (body.ops !== undefined && !Array.isArray(body.ops)) {
-      return sendError(res, 400, 'ops must be an array', 'invalid_request_error');
+      return sendError(res, 400, 'ops must be an array — pass parsed operations as a JSON array', 'invalid_request_error');
     }
     const parsed = body.ops ? { ops: body.ops } : parseAny(normalizeText(body.text || '', reqCfg), reqCfg);
     const report = reviewOps(parsed.ops, reqCfg);
@@ -988,7 +991,7 @@ async function handle(
     return sendJson(res, 200, message, headers);
   }
 
-  return sendError(res, 404, `Unknown route ${path}`, 'not_found_error');
+  return sendError(res, 404, `Unknown route ${path} — check the endpoint list at GET /`, 'not_found_error');
 }
 
 export function createAppServer(overrides: Opts = {}) {
@@ -1013,7 +1016,13 @@ export function createAppServer(overrides: Opts = {}) {
       } else if (canWrite(res)) {
         try { res.end(); } catch { /* socket already gone */ }
       }
-      if (cfg.log) console.error(`[symbolic] error: ${e.message}`);
+      if (cfg.log) {
+        const status = Number((err as { status?: number })?.status) || 500;
+        writeLog(status >= 500 ? 'error' : 'note',
+          status >= 500
+            ? `something unexpected happened on ${req.method} ${req.url || ''}: ${cleanDetail(err)} — I sent the client a friendly explanation of what I know. Check the log above or retry.`
+            : `a request was not accepted (${req.method} ${req.url || ''}): ${cleanDetail(err)}`);
+      }
     }
   });
   // Bounded timeouts: a stuck client or a half-sent request must not pin a
@@ -1050,12 +1059,13 @@ if (isMain) {
       : [44088, 8787, null];
     const bound = await pickFreePort(candidates, String(config.host));
     if (bound == null) {
-      console.error(`[symbolic] no candidate port is free under ${config.host}; set SYMBOLIC_PORT`);
+      writeLog('error', `I couldn't find a free port under ${config.host}. Close the program using 44088/8787, pass --port <N>, or set SYMBOLIC_PORT.`);
       process.exit(1);
       return;
     }
     server.listen(bound, String(config.host), () => {
-      console.log(`[symbolic] Thaum ${VERSION} listening on http://${config.host}:${bound}/v1 (model: ${config.modelId})`);
+      console.log(logText('ok', `Thaum ${VERSION} listening on http://${config.host}:${bound}/v1 (model: ${config.modelId})`));
+      console.log(logText('info', `  Ready — dashboard http://${config.host}:${bound}/ui · press Ctrl+C to stop`));
     });
   })();
   const shutdown = (): void => { server.close(() => process.exit(0)); };

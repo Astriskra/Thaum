@@ -5,6 +5,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve, relative, isAbsolute } from 'node:path';
 import type { Opts } from './types.js';
+import { writeLog } from './voice.js';
 
 const env = process.env;
 
@@ -28,7 +29,9 @@ export function loadConfigFile(file: unknown): Record<string, any> {
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : {};
   } catch (err) {
-    if (env.SYMBOLIC_LOG !== '0') console.warn(`[symbolic] ignoring config file ${file}: ${(err as Error).message}`);
+    if (env.SYMBOLIC_LOG !== '0') {
+      writeLog('warn', `I couldn't read the config file ${file} and will use the defaults (${(err as Error).message}). Check that it is valid JSON, or delete/fix it and restart.`);
+    }
     return {};
   }
 }
@@ -198,7 +201,7 @@ const QUIET = !bool(pick('SYMBOLIC_LOG', true), true);
 
 for (const key of Object.keys(file)) {
   if (!KNOWN_KEYS.has(key) && !QUIET) {
-    console.warn(`[symbolic] ${CONFIG_FILE}: unknown key "${key}" ignored`);
+    writeLog('note', `I don't recognize the config key "${key}" in ${CONFIG_FILE}, so I left it alone. Check the spelling if you meant to set something.`);
   }
 }
 /**
@@ -219,7 +222,7 @@ for (const [key, allowed] of Object.entries(ENUMS)) {
   const current = String(config[key] ?? '').trim().toLowerCase();
   if (allowed.includes(current)) { config[key] = current; continue; }
   const fallback = ENUM_DEFAULTS[key] ?? allowed[0];
-  if (!QUIET) console.warn(`[symbolic] invalid ${key} "${config[key]}"; using "${fallback}"`);
+  if (!QUIET) writeLog('warn', `The setting ${key} is "${String(config[key] ?? '')}", which isn't one of ${allowed.join(', ')}; I'll use "${fallback}" instead.`);
   config[key] = fallback;
 }
 

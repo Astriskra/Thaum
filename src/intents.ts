@@ -308,7 +308,7 @@ function runCommand(cmd: unknown): IntentResult {
     return {
       ops: [],
       directTool: null,
-      reply: `Refusing: ${reason}.${authNote}${networkNote}`,
+      reply: `I'd rather not run that one — Refusing: ${reason}.${authNote}${networkNote}`,
       intent: 'blocked',
     };
   }
@@ -928,7 +928,7 @@ export function parseReplace(text: unknown, base: string = process.cwd()): Inten
 
 /** The request names no project directory: say so instead of guessing. */
 export const NO_PROJECT_ROOT =
-  "I can't determine the current project directory: this request has no Working directory in its environment and no X-Symbolic-Root. Include a Working directory in the system context, send X-Symbolic-Root, or start the server from the project directory.";
+  "I can't determine the current project directory yet: this request has no Working directory in its environment and no X-Symbolic-Root header. Add a Working directory to the system context, send X-Symbolic-Root, or start the server from the project folder — then ask me again.";
 
 function noProjectRoot(): IntentResult {
   return { ops: [], directTool: null, reply: NO_PROJECT_ROOT, intent: 'no-project' };

@@ -294,6 +294,8 @@ export function initEncoder(): void {
   try {
     load();
   } catch (err) {
-    console.warn(`[symbolic] ${(err as Error).message}`);
+    const message = (err as Error).message;
+    // The CLI and server share this path, so keep the tone plain and useful.
+    console.warn(`[symbolic] note: the exact tokenizer couldn't load (${message}); token counts will use the quick character estimate. Run the vendor step if you want exact counts.`);
   }
 }
