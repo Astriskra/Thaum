@@ -158,6 +158,11 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (a === '--request') opts.request = value();
     else if (a === '--session') opts.sessionId = value();
     else if (a === '--txn') opts.txn = value();
+    else if (a === '--reason') opts.reason = value();
+    else if (a === '--call') opts.call = value();
+    else if (a === '--window') opts.proposalWindow = Number(value());
+    else if (a === '--export') opts.exportFile = value();
+    else if (a === '--import') opts.importFile = value();
     else if (a === '--roll-forward' || a === '--forward') opts.rollForward = true;
     else if (a === '--kind') opts.kind = value();
     else if (a === '--scope') opts.scope = value();
@@ -587,11 +592,40 @@ async function cmdState(opts: ParsedArgs) {
 async function cmdLearn(opts: ParsedArgs) {
   const root = opts.root || process.cwd();
   const minEvidence = Number.isFinite(opts.minEvidence) ? opts.minEvidence : undefined;
+  const proposalWindow = Number.isFinite(opts.proposalWindow) ? opts.proposalWindow : undefined;
+  const learnOpts = { ...(minEvidence !== undefined ? { minEvidence } : {}), ...(proposalWindow !== undefined ? { proposalWindow } : {}) };
+  if (opts.exportFile) {
+    const { exportLearningBundle } = await import('./adaptation.js');
+    try {
+      const bundle = exportLearningBundle(root, learnOpts);
+      writeFileSync(String(opts.exportFile), `${JSON.stringify(bundle, null, 2)}\n`);
+      process.stdout.write(`exported ${bundle.entries.length} signed lesson(s) to ${opts.exportFile} (fingerprint ${bundle.fingerprint}, chain head ${bundle.chainHead || 'empty'})\n`);
+    } catch (err) {
+      fail(`I couldn't export the learning bundle (${(err as Error).message})`, 1, 'Run `thaum audit --root .` to check the learning store, then try again.');
+    }
+    return;
+  }
+  if (opts.importFile) {
+    const { importLearningBundle } = await import('./adaptation.js');
+    let bundle: unknown;
+    try {
+      bundle = JSON.parse(readFileSync(String(opts.importFile), 'utf8'));
+    } catch (err) {
+      fail(`I couldn't read the learning bundle ${opts.importFile} (${(err as Error).message})`, 1, 'Check the file path and that it contains a JSON lesson bundle.');
+      return;
+    }
+    const imported = importLearningBundle(root, bundle, learnOpts);
+    if (opts.json) process.stdout.write(`${JSON.stringify(imported, null, 2)}\n`);
+    else if (!imported.ok) fail(`I couldn't import that lesson bundle: ${imported.errors.join('; ')}`, 1, 'Make sure the bundle was exported by `thaum learn --export` and was not modified.');
+    else process.stdout.write(`imported ${imported.accepted} lesson(s), skipped ${imported.skipped} already-present; signature verified (fingerprint ${imported.fingerprint})${imported.txn ? ` · transaction ${imported.txn}` : ''}\n`);
+    if (!imported.ok) process.exitCode = 1;
+    return;
+  }
   if (opts.accept) {
     const { accept } = await lazy.learn();
     let signed: Awaited<ReturnType<typeof accept>>;
     try {
-      signed = accept(root, opts.accept, { minEvidence });
+      signed = accept(root, opts.accept, learnOpts);
     } catch (err) {
       fail((err as Error).message, 1, 'Run `thaum learn` to inspect proposals and their proof checks; only proven proposals can be signed.');
       return;
@@ -607,7 +641,7 @@ async function cmdLearn(opts: ParsedArgs) {
     return;
   }
   const [{ propose, learnText }, { summary: metricsSummary }] = await Promise.all([lazy.learn(), lazy.metrics()]);
-  const proposals = propose(root, { minEvidence });
+  const proposals = propose(root, learnOpts);
   const total = metricsSummary(root).entries;
   if (opts.json) {
     process.stdout.write(`${JSON.stringify({ proposals, total }, null, 2)}\n`);
@@ -620,9 +654,24 @@ async function cmdFeedback(opts: ParsedArgs) {
   const value = String(opts._[1] || '').toLowerCase();
   if (value !== 'ok' && value !== 'bad') fail("feedback needs 'ok' or 'bad'");
   const root = opts.root || process.cwd();
+  const txn = opts.txn != null ? String(opts.txn) : '';
+  const call = opts.call != null ? String(opts.call) : '';
+  const reason = opts.reason != null ? String(opts.reason) : '';
+  if (txn) {
+    const { readJournal } = await import('./journal.js');
+    const found = readJournal(root).entries.some((e) => String(e.txn ?? '') === txn);
+    if (!found) {
+      fail(`I couldn't find transaction ${txn} in this repository's journal`, 1, 'Run `thaum audit --root . --json` to see the recorded transactions.');
+    }
+  }
   const { recordFeedback } = await lazy.metrics();
-  recordFeedback(value, 0, root);
-  process.stdout.write(`recorded feedback: ${value}\n`);
+  recordFeedback(value, 0, root, {}, {
+    ...(txn ? { txn } : {}),
+    ...(call ? { call } : {}),
+    ...(reason ? { reason } : {}),
+  });
+  const attrs = [txn ? `txn=${txn}` : '', call ? `call=${call}` : '', reason ? `reason=${reason}` : ''].filter(Boolean).join(' ');
+  process.stdout.write(`recorded feedback: ${value}${attrs ? ` (${attrs})` : ''}\n`);
 }
 
 async function cmdSecret(opts: ParsedArgs) {

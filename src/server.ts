@@ -94,6 +94,9 @@ function observeFeedback(
     recordFeedback(value, warnings, rootOf(cfg), cfg, {
       ...(turnId ? { turn: turnId } : {}),
       ...(sessionId ? { sessionId } : {}),
+      ...(req.headers['x-symbolic-feedback-reason'] ? { reason: String(req.headers['x-symbolic-feedback-reason']) } : {}),
+      ...(req.headers['x-symbolic-txn'] ? { txn: String(req.headers['x-symbolic-txn']) } : {}),
+      ...(req.headers['x-symbolic-call'] ? { call: String(req.headers['x-symbolic-call']) } : {}),
     });
   }
 }
@@ -845,6 +848,15 @@ async function handle(
           ? { turn: String(body.turnId ?? body.turn ?? req.headers['x-symbolic-turn'] ?? runtime.lastTurnId ?? '').trim() }
           : {}),
         sessionId: String(body.sessionId ?? body.session_id ?? reqCfg.sessionId ?? runtime.lastSessionId ?? 'default'),
+        ...(body.reason != null || body.reasonCode != null || req.headers['x-symbolic-feedback-reason'] != null
+          ? { reason: String(body.reason ?? body.reasonCode ?? req.headers['x-symbolic-feedback-reason'] ?? '') }
+          : {}),
+        ...(body.txn != null || body.txnId != null || req.headers['x-symbolic-txn'] != null
+          ? { txn: String(body.txn ?? body.txnId ?? req.headers['x-symbolic-txn'] ?? '') }
+          : {}),
+        ...(body.call != null || body.callId != null || req.headers['x-symbolic-call'] != null
+          ? { call: String(body.call ?? body.callId ?? req.headers['x-symbolic-call'] ?? '') }
+          : {}),
       },
     );
     return sendJson(res, 200, { recorded: value }, { 'X-Request-Id': requestId });

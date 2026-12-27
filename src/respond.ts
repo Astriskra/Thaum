@@ -25,13 +25,15 @@ import { requestProjectRoot } from './manifest.js';
 import { remember, rejectedPaths, activeRepoFacts } from './memory.js';
 import { cleanTurnId, turnIdFor } from './experience.js';
 import { learnedPathPolicy } from './profiles.js';
-import { resolveCase } from './cases.js';
+import { resolveCase, resolveNegativeCase } from './cases.js';
+import { deriveHarnessProfile, evaluateLearningRules } from './adaptation.js';
+import { languageInfoForPath } from './lang-profile.js';
 import {
   readVerdict, mutationKind, structuredFlag, classifyFailure as verdictClassifyFailure,
   type ToolKind, type ToolVerdict,
 } from './verdict.js';
 import { analyzeFailures, type FailureInsight } from './feedback.js';
-import { buildCertificates, certificateDigest } from './certificate.js';
+import { buildCertificates, certificateDigest, classifyEditRule } from './certificate.js';
 import { CallIdPrefix, callIdKind, turnPhaseOf, requestPhaseOf } from './turn-phase.js';
 import type { Op, Question } from './types.js';
 import { classifyInput, inputClassOf, type InputClassValue } from './input-class.js';
@@ -54,7 +56,7 @@ type WireMessage = Record<string, any>;
 
 /** What the history walk concluded about the turn so far. */
 interface History {
-  failures: Array<{ id?: string; path?: string | null; reason: string; content?: string; kind?: string }>;
+  failures: Array<{ id?: string; path?: string | null; reason: string; content?: string; kind?: string; context?: { lang?: string; tier?: string; rule?: string; shape?: string } }>;
   lastUserIdx: number;
   toolMsgs?: WireMessage[];
   mutatedPaths?: Set<string>;
@@ -94,7 +96,7 @@ import { isAbsolute, resolve } from 'node:path';
 import { auditOps } from './safety.js';
 import { reviewOps, reviewText } from './review.js';
 import {
-  rememberApplied, confirmAllPending, recordLandings, recordApplyOutcome,
+  rememberApplied, confirmAllPending, recordLandings, recordApplyOutcome, landingForCall,
 } from './history.js';
 import { createLru, hashText, configFingerprint } from './cache.js';
 import { config as symbolicConfig } from './config.js';
@@ -254,6 +256,41 @@ function callKind(name: unknown): string {
   return classifyToolName(name);
 }
 
+function callEditRule(args: Record<string, any>): string | undefined {
+  const oldS = args?.oldString ?? args?.old_string ?? args?.oldText ?? args?.old_text;
+  const newS = args?.newString ?? args?.new_string ?? args?.newText ?? args?.new_text;
+  if (typeof oldS !== 'string' && typeof newS !== 'string') return undefined;
+  const hasOld = typeof oldS === 'string' && oldS.length > 0;
+  const hasNew = typeof newS === 'string' && newS.length > 0;
+  if (!hasOld && hasNew) return 'insert';
+  if (hasOld && !hasNew) return 'delete';
+  if (hasOld && hasNew) return 'replace';
+  return undefined;
+}
+
+function verdictContext(call: WireMessage, id: string, kind: string): { rule?: string; shape?: string; tier?: string; candidates?: number } {
+  if (kind !== 'edit' && kind !== 'write' && kind !== 'patch') return {};
+  const out: { rule?: string; shape?: string; tier?: string; candidates?: number } = {};
+  const landing = landingForCall(id);
+  const op = landing?.find((o) => o.kind === 'update') as Extract<Op, { kind: 'update' }> | undefined;
+  const hunk = op?.hunks?.[0];
+  if (hunk) {
+    out.rule = classifyEditRule(hunk.changes);
+    out.shape = (hunk.changes || []).some((c) => c.type === 'ctx') ? 'anchored' : 'context-free';
+    if (hunk.receipt) {
+      out.tier = String(hunk.receipt.tier ?? '');
+      if (typeof hunk.receipt.candidates === 'number') out.candidates = hunk.receipt.candidates;
+    }
+  }
+  const args = (call.args || {}) as Record<string, any>;
+  if (!out.rule) out.rule = callEditRule(args);
+  if (!out.shape) {
+    const oldS = args?.oldString ?? args?.old_string ?? args?.oldText ?? args?.old_text;
+    out.shape = typeof oldS === 'string' && oldS.length > 0 ? 'anchored' : 'context-free';
+  }
+  return out;
+}
+
 /**
  * Does this call change files?
  *
@@ -382,6 +419,7 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
     // The harness's own verdict, read the way the harness meant it: a structured
     // flag first, and the text only for a tool whose output *is* a verdict.
     const verdict = readVerdict(m, judgementKind, id, call.name, pathOf(call.args));
+    Object.assign(verdict, verdictContext(call, id, String(call.kind || '')));
     verdicts.push(verdict);
     if (index > lastUserIdx) turnVerdicts.push(verdict);
     if (verdict.verdict === 'failed') {
@@ -390,6 +428,13 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
         kind: call.kind,
         path: pathOf(call.args) ? normalizePath(pathOf(call.args)) : null,
         reason: verdict.reason ?? 'unknown',
+        ...(verdict.rule || verdict.shape || verdict.tier ? {
+          context: {
+            ...(verdict.rule ? { rule: verdict.rule } : {}),
+            ...(verdict.shape ? { shape: verdict.shape } : {}),
+            ...(verdict.tier ? { tier: verdict.tier } : {}),
+          },
+        } : {}),
         // Only the harness's own explanation is kept. A payload that merely
         // travelled with the result is not a reason and must not be reported
         // as one.
@@ -941,7 +986,14 @@ function receiptsOf(ops: readonly Op[]): ReceiptInfo[] {
   for (const op of ops || []) {
     const hunks = op.kind === 'update' ? op.hunks || [] : [];
     for (const h of hunks) {
-      if (h.receipt) out.push({ path: op.path as string, ...h.receipt });
+      if (h.receipt) {
+        out.push({
+          path: op.path as string,
+          ...h.receipt,
+          rule: classifyEditRule(h.changes),
+          shape: (h.changes || []).some((c) => c.type === 'ctx') ? 'anchored' : 'context-free',
+        } as ReceiptInfo);
+      }
     }
   }
   return out;
@@ -1184,6 +1236,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     cacheHitRate: inTokens > 0 ? tokens.cached / inTokens : 0,
     cache: cached ? 'HIT' : 'MISS', outTokens: 0, variant,
     turnId,
+    harnessProfile: deriveHarnessProfile(tools, source),
     context: contextOf(inTokens, opts, model),
     // The harness's own verdicts for every call in this turn. They travel in
     // the meta so the boundary can count them in the ledger: a rejected edit
@@ -1211,6 +1264,21 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   for (const s of learnedPolicy.stale) {
     warnings.push(`learned path profile for ${s.path} is stale (file digest moved); ignoring it until re-learned`);
   }
+  if (runOpts.root && !runOpts.rootUnavailable) {
+    const ruleLang = profileTargets[0] ? languageInfoForPath(profileTargets[0], runOpts)?.id : undefined;
+    const ruleEval = evaluateLearningRules(runOpts.root, {
+      lang: ruleLang || 'unknown',
+      format: String((parsed as any).format || meta.format || 'unknown'),
+      intent: String((parsed as any).intent || meta.intent || 'unknown'),
+      harness: (meta as any).harnessProfile?.fingerprint,
+    }, runOpts);
+    if (ruleEval.error) warnings.push(`learned conditional rules could not be read (${ruleEval.error}); continuing with unlearned behaviour`);
+    if (ruleEval.patch.preflightRead === true) runOpts.preflightRead = true;
+    if (ruleEval.patch.verify === true) runOpts.verify = true;
+    if (ruleEval.patch.fuzzy === true) runOpts.fuzzy = true;
+    if (typeof ruleEval.patch.maxContext === 'number') runOpts.maxContext = ruleEval.patch.maxContext;
+    if (ruleEval.matched.length) (meta as any).learnedRules = ruleEval.matched;
+  }
   const bases = parsed.ops.some((o) => o.kind === 'update') ? preImageBases(runOpts) : null;
   const anchorOpts: Opts = {
     ...(bases ? { ...runOpts, bases } : runOpts),
@@ -1233,9 +1301,20 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
       kind: firstFailure.kind || 'unknown',
       reason: firstFailure.reason,
       path: firstFailure.path,
+      ...(firstFailure.context ? { context: firstFailure.context } : {}),
     }, runOpts);
     if (rc.status === 'active' && rc.case) {
       meta.learnedCase = { signature: rc.signature, verified: true, steps: rc.case.steps };
+    }
+    const neg = resolveNegativeCase(runOpts.root, {
+      kind: firstFailure.kind || 'unknown',
+      reason: firstFailure.reason,
+      path: firstFailure.path,
+      ...(firstFailure.context ? { context: firstFailure.context } : {}),
+    }, runOpts);
+    if (neg.status === 'active') {
+      meta.learnedNegativeCase = { signature: neg.signature, steps: neg.case?.steps || [] };
+      warnings.push(`a recorded negative case for ${neg.signature} says this repair path failed before; re-reading fresh bytes instead of repeating it`);
     }
   }
 

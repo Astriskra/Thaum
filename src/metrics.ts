@@ -15,10 +15,11 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync,
+  appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { Decision, Opts } from './types.js';
+import { languageInfoForPath } from './lang-profile.js';
 
 const BUCKETS = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000];
 const MAX_PENDING = 200;
@@ -32,6 +33,7 @@ const TAG_KEYS = new Set([
   'verdict', 'reason', 'kind',
   'turn', 'state', 'session', 'pathHash', 'artifact', 'rule', 'profile', 'case',
   'fact', 'proof', 'replay', 'quorum',
+  'size', 'candidates', 'shape', 'transition', 'txn', 'call', 'harness', 'budget',
 ]);
 
 const SAFE = /^[a-z0-9_:.+-]{1,40}$/;
@@ -96,6 +98,60 @@ function safePathHash(root: string | null, value: unknown): string | null {
   const raw = String(value ?? '').replace(/\\/g, '/').replace(/^\.\//, '').trim().normalize('NFC');
   if (!raw || raw.includes('\0')) return null;
   try { return hashTag(root, raw); } catch { return null; }
+}
+
+function sizeBucket(root: string | null, value: unknown): string | undefined {
+  if (!root) return undefined;
+  const raw = String(value ?? '').replace(/\\/g, '/').replace(/^\.\//, '').trim();
+  if (!raw || raw.includes('\0')) return undefined;
+  try {
+    const n = statSync(resolve(root, raw)).size;
+    return n < 4096 ? 'tiny' : n < 65536 ? 'small' : n < 1048576 ? 'medium' : 'large';
+  } catch {
+    return undefined;
+  }
+}
+
+function candidateBucket(value: unknown): string | undefined {
+  if (value == null || value === '') return undefined;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return undefined;
+  const v = Math.floor(n);
+  return v === 0 ? '0' : v === 1 ? '1' : v <= 3 ? '2_3' : v <= 10 ? '4_10' : '11plus';
+}
+
+function transitionOf(tier: unknown): string {
+  switch (String(tier ?? '').toLowerCase()) {
+    case 'exact': return 'exact';
+    case 'merge3': return 'stale_repaired';
+    case 'collapsed':
+    case 'unified':
+    case 'fuzzy': return 'exact_reanchored';
+    case 'stale': return 'stale';
+    case 'truncated': return 'truncated';
+    case 'append': return 'append';
+    default: return 'other';
+  }
+}
+
+/** Normalize a reason code to the fixed, short lowercase vocabulary. */
+export function reasonCode(value: unknown): string | undefined {
+  const token = String(value ?? '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 24);
+  return token || undefined;
+}
+
+/** Normalize an attribution id (txn/call) without ever storing raw free text. */
+function attributionId(root: string | null, value: unknown): string | undefined {
+  const raw = String(value ?? '').trim();
+  if (!raw) return undefined;
+  if (/^[A-Za-z0-9_:.+-]{1,40}$/.test(raw)) return raw.toLowerCase();
+  return root ? hashTag(root, raw) : createHash('sha1').update(raw).digest('hex').slice(0, 12);
+}
+
+function langOf(path: unknown, opts: Opts = {}): string | undefined {
+  if (!path) return undefined;
+  const info = languageInfoForPath(path, opts);
+  return info?.id && SAFE.test(info.id) ? info.id : undefined;
 }
 
 function canonical(tags: Record<string, unknown>): string {
@@ -334,6 +390,8 @@ export function recordOutcome(result: Decision, extra: Record<string, any> = {})
     ...(turn ? { turn } : {}),
     ...(sessionTag ? { session: sessionTag } : {}),
   };
+  const budgetTag = (meta.warnings || []).some((w: string) => /stopped at (?:its|the) .*budget|repo search stopped at its budget|walk stopped at its budget/i.test(String(w)))
+    ? 'search' : undefined;
   const tags = {
     format: meta.format,
     strategy: meta.strategy,
@@ -341,6 +399,8 @@ export function recordOutcome(result: Decision, extra: Record<string, any> = {})
     dialect: extra.dialect,
     cached: meta.cache,
     warnings: (meta.warnings || []).length,
+    budget: budgetTag,
+    harness: (meta as any).harnessProfile?.fingerprint,
     ...joinTags,
   };
   record('response', tags);
@@ -349,9 +409,16 @@ export function recordOutcome(result: Decision, extra: Record<string, any> = {})
   const verdicts = (meta.verdicts as Array<{ id?: string; verdict?: string; reason?: string; kind?: string; path?: string | null }> | undefined) || [];
   recordVerdicts(verdicts, root, extra.cfg || {}, joinTags);
   for (const r of meta.receipts || []) {
+    const receipt = r as any;
     const receiptTurnTags = {
       ...joinTags,
-      ...(root && (r as any).path ? { pathHash: safePathHash(root, (r as any).path) } : {}),
+      ...(root && receipt.path ? { pathHash: safePathHash(root, receipt.path) } : {}),
+      lang: langOf(receipt.path, extra.cfg || {}),
+      rule: receipt.rule,
+      shape: receipt.shape,
+      transition: transitionOf(receipt.tier),
+      size: sizeBucket(root, receipt.path),
+      candidates: candidateBucket(receipt.candidates),
     };
     record('anchor', { tier: r.tier, outcome: r.unique ? 'unique' : 'not-unique', ...receiptTurnTags });
     // How far the anchor sat from where the paste said it belonged, and how much
@@ -419,15 +486,21 @@ export function recordFeedback(
   warnings: unknown,
   root: string | null,
   opts: Opts = {},
-  join: { turn?: string; sessionId?: string } = {},
+  join: { turn?: string; sessionId?: string; reason?: string; reasonCode?: string; txn?: string; call?: string } = {},
 ): void {
   const turn = String(join.turn || '').trim();
   const sessionTag = root && join.sessionId ? hashTag(root, String(join.sessionId)) : '';
+  const code = reasonCode(join.reasonCode ?? join.reason);
+  const txn = attributionId(root, join.txn);
+  const call = attributionId(root, join.call);
   record('feedback', {
     ok: ok === 'bad' ? 'bad' : 'ok',
     warnings: Number(warnings) || 0,
     ...(turn ? { turn } : {}),
     ...(sessionTag ? { session: sessionTag } : {}),
+    ...(code ? { reason: code } : {}),
+    ...(txn ? { txn } : {}),
+    ...(call ? { call } : {}),
   });
   if (root) flush(root, opts);
 }
@@ -442,7 +515,10 @@ export function recordFeedback(
  * it.
  */
 export function recordVerdicts(
-  verdicts: readonly { id?: string; verdict?: string; reason?: string; kind?: string; path?: string | null }[] | null | undefined,
+  verdicts: readonly {
+    id?: string; verdict?: string; reason?: string; kind?: string; path?: string | null;
+    rule?: string; shape?: string; tier?: string; transition?: string; candidates?: number | string;
+  }[] | null | undefined,
   root: string | null = null,
   opts: Opts = {},
   join: { turn?: string; session?: string } = {},
@@ -464,6 +540,22 @@ export function recordVerdicts(
     if (join.session) tags.session = join.session;
     const pathHash = safePathHash(root, v?.path);
     if (pathHash) tags.pathHash = pathHash;
+    const call = attributionId(root, rawId);
+    if (call) tags.call = call;
+    const lang = langOf(v?.path, opts);
+    if (lang) tags.lang = lang;
+    const size = sizeBucket(root, v?.path);
+    if (size) tags.size = size;
+    if (v?.rule) tags.rule = String(v.rule).toLowerCase();
+    if (v?.shape) tags.shape = String(v.shape).toLowerCase();
+    if (v?.tier) {
+      tags.tier = String(v.tier).toLowerCase();
+      tags.transition = transitionOf(v.tier);
+    } else if (v?.transition) {
+      tags.transition = String(v.transition).toLowerCase();
+    }
+    const candidates = candidateBucket(v?.candidates);
+    if (candidates) tags.candidates = candidates;
     record('tool_verdict', tags);
   }
   if (root) flush(root, opts);

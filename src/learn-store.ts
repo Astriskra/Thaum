@@ -19,7 +19,11 @@ export type LearningCollection =
   | 'case'
   | 'fact'
   | 'calibration'
-  | 'rewrite-rule';
+  | 'rewrite-rule'
+  | 'rule'
+  | 'proposal'
+  | 'harness-profile'
+  | 'language-profile';
 
 export interface LearningRow {
   seq: number;
@@ -99,6 +103,45 @@ export function readLearning(root: string, opts: Opts = {}): LearningRow[] {
  * writing. `accept` uses this to land the append through applyOpsToDisk so the
  * learning store gets a normal journal row with parents and a reverse diff.
  */
+/** Preview several appends as one atomic next file (used by signed import). */
+export function previewAppendLearningMany(
+  root: string,
+  inputs: ReadonlyArray<{
+    collection: LearningCollection | string; id: string; value: unknown;
+    evidence?: readonly string[]; digest?: string; ttlMs?: number; supersedes?: string;
+    reason?: string; at?: string;
+  }>,
+  opts: Opts = {},
+): { rows: LearningRow[]; file: string; previous: Buffer | null; nextContent: string } {
+  const file = learningFile(root, opts);
+  const previous = existsSync(file) ? readFileSync(file) : null;
+  const raw = previous ? previous.toString('utf8') : '';
+  const existing = readLearning(root, opts);
+  let seq = existing.length ? existing[existing.length - 1]!.seq + 1 : 0;
+  let prev = existing.length ? existing[existing.length - 1]!.hash : '';
+  const built: LearningRow[] = [];
+  for (const input of inputs) {
+    const body: Omit<LearningRow, 'hash'> = {
+      seq: seq++, at: input.at || new Date().toISOString(), collection: String(input.collection), id: String(input.id), value: input.value,
+      ...(input.evidence && input.evidence.length ? { evidence: [...new Set(input.evidence.map(String))] } : {}),
+      ...(input.digest !== undefined ? { digest: input.digest } : {}),
+      ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
+      ...(input.supersedes ? { supersedes: input.supersedes } : {}),
+      ...(input.reason ? { reason: input.reason } : {}),
+      prev,
+    };
+    const hash = createHash('sha256').update(prev + JSON.stringify(body)).digest('hex');
+    const row: LearningRow = { ...body, hash };
+    built.push(row);
+    prev = hash;
+  }
+  const normalized = raw.replace(/\r\n?/g, '\n');
+  const prefix = normalized && !normalized.endsWith('\n') ? `${normalized}\n` : normalized;
+  const nextContent = `${prefix}${built.map((r) => `${JSON.stringify(r)}\n`).join('')}`;
+  return { rows: built, file, previous, nextContent };
+}
+
+/** Preview several appends as one atomic next file (used by signed import). */
 export function previewAppendLearning(
   root: string,
   input: {

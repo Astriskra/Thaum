@@ -57,6 +57,11 @@ export interface ToolVerdict {
   path?: string | null;
   /** What kind of failure this is, when it is one. */
   reason?: string;
+  /** Quantized, fixed-vocabulary context joined from the planned call. */
+  rule?: string;
+  shape?: string;
+  tier?: string;
+  candidates?: number;
 }
 
 /**

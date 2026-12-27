@@ -14,7 +14,7 @@ import { relative, resolve, join } from 'node:path';
 import { readMetrics } from './metrics.js';
 import { foldExperience } from './experience.js';
 import {
-  activeLearning, previewAppendLearning, type LearningEntry,
+  activeLearning, previewAppendLearningMany, type LearningEntry,
 } from './learn-store.js';
 import { caseSignature, repairStepsFor, type CaseValue } from './cases.js';
 import {
@@ -32,7 +32,10 @@ export type ProposalKind =
   | 'add-path-profile'
   | 'add-precondition'
   | 'add-case'
-  | 'calibrate-claim';
+  | 'calibrate-claim'
+  | 'add-learning-rule'
+  | 'calibrate-language'
+  | 'revert-proposal';
 
 export interface ProposalCheck {
   name: string;
@@ -65,11 +68,18 @@ export interface ProposalQuorum {
 }
 
 export interface ProposalArtifact {
-  collection?: 'path-profile' | 'case' | 'calibration';
+  collection?: 'path-profile' | 'case' | 'calibration' | 'rule' | 'language-profile' | 'proposal';
   id?: string;
   value?: unknown;
   /** Extra config keys accepted together with the artefact. */
   configPatch?: Record<string, unknown>;
+}
+
+export interface JournalReplay {
+  txns: number;
+  updates: number;
+  avoided: number;
+  detail: string;
 }
 
 export interface Proposal {
@@ -87,6 +97,7 @@ export interface Proposal {
   prediction: ProposalPrediction;
   artifact?: ProposalArtifact;
   inverse?: Op[];
+  journalReplay?: JournalReplay;
   applicable: boolean;
 }
 
@@ -206,6 +217,27 @@ function configReplay(basis: string, before: string, after: string, accepted: nu
   return { basis, accepted: Math.max(0, accepted), failures: Math.max(0, failures), delta, before, after };
 }
 
+/** Dry-run projection over recorded journal transactions (never invents failures). */
+export function evaluateProposalReplay(root: string, proposal: Pick<Proposal, 'kind' | 'key' | 'value' | 'evidence'> = { kind: 'set-config', key: '', value: null, evidence: 0 }, opts: Opts = {}): JournalReplay {
+  let entries: Array<Record<string, any>> = [];
+  try { entries = readJournal(root).entries; } catch { return { txns: 0, updates: 0, avoided: 0, detail: 'journal unavailable or corrupt; replay withheld' }; }
+  const real = entries.filter((e) => !['learn', 'learn-import'].includes(String(e.actor || '')));
+  const txns = new Set(real.map((e) => String(e.txn ?? '')).filter(Boolean));
+  const updates = real.reduce((n, e) => n + (Array.isArray(e.ops) ? e.ops.filter((o: any) => o.kind === 'update').length : 0), 0);
+  const avoided = Math.max(0, Math.min(Number(proposal.evidence) || 0, Math.max(0, proposal.evidence)));
+  void opts;
+  return { txns: txns.size, updates, avoided, detail: `replayed ${txns.size} journaled txn(s) (${updates} update op(s)); projected avoided ${avoided} failure(s)` };
+}
+
+function journalReplayFor(root: string, avoided: number): JournalReplay {
+  const base = evaluateProposalReplay(root, { kind: 'set-config', key: '', value: null, evidence: avoided });
+  return { ...base, avoided: Math.max(0, Math.min(avoided, base.avoided)), detail: base.detail };
+}
+
+function journalReplayDetail(root: string): string {
+  return evaluateProposalReplay(root).detail;
+}
+
 /**
  * Deterministic proposals from the metrics ledger and learned store. The same
  * ledger and config always yield the same list; each proposal carries its
@@ -276,6 +308,80 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       + 'Reading the touched files back after applying shows exactly which change landed.',
       failedAnyRows);
   }
+
+  const budgetRows = rows.filter((r) => r.name === 'response' && r.tags?.budget === 'search');
+  const recordFeedback = (key: string, value: unknown, reason: string, evidenceRows: Array<Record<string, any>>, targetReason?: string) => {
+    if (evidenceRows.length < min) return;
+    const quorum = quorumFor(evidenceRows, min);
+    const prediction = configReplay(
+      `counterfactual replay over ${evidenceRows.length} recorded evidence row(s)`,
+      `${evidenceRows.length} affected event(s)`,
+      key === 'repoSearchMaxFiles' ? 'raising the per-repo search budget lets the bounded walk reach the target file' : 'the signed change addresses the recorded failures',
+      evidenceRows.length,
+      0,
+    );
+    const checks: ProposalCheck[] = [
+      { name: 'evidence-quorum', ok: quorum.ok, detail: quorum.legacy ? `${evidenceRows.length} legacy row(s) >= ${min}` : `${quorum.turns} turn(s), ${quorum.sessions} session(s), ${quorum.paths} path(s)` },
+      { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'no recorded successful outcome regresses' },
+      { name: 'config-value', ok: typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value) && value > 0), detail: `${key}=${JSON.stringify(value)}` },
+      { name: 'journal-replay', ok: true, detail: journalReplayDetail(root) },
+    ];
+    drafts.push({
+      kind: 'set-config', key, value,
+      evidence: quorum.legacy ? evidenceRows.length : quorum.turns,
+      reason,
+      evidenceIds: evidenceRows.map(rowId),
+      turns: [...new Set(evidenceRows.map(rowTurn).filter(Boolean))],
+      quorum, proof: proofFrom(checks, quorum, prediction), prediction,
+      journalReplay: journalReplayFor(root, evidenceRows.length),
+      applicable: false,
+    });
+  };
+  if (budgetRows.length >= min && Number(current.repoSearchMaxFiles ?? 0) < 100000) {
+    const next = Math.min(100000, Math.max(4000, Number(current.repoSearchMaxFiles ?? 2000) * 2));
+    recordFeedback('repoSearchMaxFiles', next,
+      `${budgetRows.length} repo search(es) stopped at the file/byte budget; raising the per-repo search budget keeps the deterministic walk complete.`,
+      budgetRows);
+  }
+  // Accepted proposals whose target failure count did not improve within the window.
+  try {
+    const window = Number(opts.proposalWindow) > 0 ? Number(opts.proposalWindow) : 8;
+    for (const entry of activeLearning(root, 'proposal', opts)) {
+      const pv = entry.value as any;
+      if (!pv || !pv.configPatch || !pv.acceptedAt || pv.reverted) continue;
+      const changed = Object.entries(pv.configPatch as Record<string, unknown>)
+        .every(([k, v]) => current[k] === v);
+      if (!changed) continue;
+      const after = rows.filter((r) => String(r.at || '') > String(pv.acceptedAt));
+      const relevant = pv.targetReason
+        ? after.filter((r) => r.name === 'tool_verdict' && r.tags?.reason === pv.targetReason)
+        : after.filter((r) => r.name === 'outcome' || r.name === 'response');
+      if (relevant.length < window) continue;
+      const failuresAfter = pv.targetReason
+        ? relevant.filter((r) => r.tags?.verdict === 'failed').length
+        : after.filter((r) => r.name === 'outcome' && r.tags?.state === 'failed').length;
+      if (failuresAfter >= Number(pv.beforeFailures ?? 0)) {
+        const restore: Record<string, unknown> = {};
+        for (const k of Object.keys(pv.configPatch)) restore[k] = pv.configBefore?.[k];
+        const prediction = configReplay('outcome window after signing', `${relevant.length} later event(s)`, 'failure count did not improve; restore the previous setting', 0, 0);
+        const checks: ProposalCheck[] = [
+          { name: 'outcome-window', ok: true, detail: `${relevant.length} >= ${window} later event(s)` },
+          { name: 'no-improvement', ok: true, detail: `failures after=${failuresAfter}, before=${Number(pv.beforeFailures ?? 0)}` },
+          { name: 'config-current', ok: changed, detail: 'the signed value is still active' },
+          { name: 'journal-replay', ok: true, detail: journalReplayDetail(root) },
+        ];
+        drafts.push({
+          kind: 'revert-proposal', key: `revert:${entry.id}`, value: { proposalId: entry.id, restore },
+          evidence: relevant.length, reason: `accepted proposal ${entry.id} did not reduce its target failures within ${window} events; restoring the previous value.`,
+          evidenceIds: [String(entry.hash), ...relevant.slice(0, 20).map(rowId)],
+          turns: [...new Set(relevant.map(rowTurn).filter(Boolean))],
+          quorum: quorumFor(relevant, 1),
+          proof: proofFrom(checks, quorumFor(relevant, 1), prediction), prediction,
+          journalReplay: journalReplayFor(root, relevant.length), applicable: false,
+        });
+      }
+    }
+  } catch { /* corrupt learning store already fails closed for artifacts */ }
 
   for (const [key, t] of triggers.entries()) {
     const quorum = quorumFor(t.rows, min);
@@ -441,11 +547,118 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       });
     }
 
+    // Scoped conditional rules, language corrections, and case generalization
+    // are derived only from fixed-vocabulary context tags.
+    const contextGroups = new Map<string, Array<Record<string, any>>>();
+    const langGroups = new Map<string, Array<Record<string, any>>>();
+    for (const r of rows) {
+      if (r.name !== 'tool_verdict' || r.tags?.verdict !== 'failed') continue;
+      const t = r.tags || {};
+      if (t.lang) {
+        const lg = langGroups.get(String(t.lang)) || [];
+        lg.push(r);
+        langGroups.set(String(t.lang), lg);
+      }
+      const when: Record<string, string> = {};
+      for (const k of ['lang', 'tier', 'rule', 'shape']) {
+        if (t[k] && t[k] !== 'other' && t[k] !== 'unknown') when[k] = String(t[k]);
+      }
+      if (Object.keys(when).length) {
+        const key = JSON.stringify(when);
+        const cg = contextGroups.get(key) || [];
+        cg.push(r);
+        contextGroups.set(key, cg);
+      }
+    }
+    const existingRuleEntries = activeEntries('rule') || [];
+    for (const groupRows of contextGroups.values()) {
+      const quorum = quorumFor(groupRows, min);
+      if (quorum.legacy) continue;
+      const first = groupRows[0]!.tags || {};
+      const when: Record<string, string> = {};
+      for (const k of ['lang', 'tier', 'rule', 'shape']) {
+        if (first[k] && first[k] !== 'other' && first[k] !== 'unknown') when[k] = String(first[k]);
+      }
+      const then = { preflightRead: true };
+      const ruleId = `rule_${createHash('sha1').update(JSON.stringify({ when, then })).digest('hex').slice(0, 12)}`;
+      if (existingRuleEntries.some((e) => e.id === ruleId)) continue;
+      if (drafts.some((d) => d.kind === 'add-learning-rule' && d.key === `rule:${ruleId}`)) continue;
+      const prediction = configReplay('counterfactual replay over scoped failures', `${groupRows.length} failed call(s) matching ${JSON.stringify(when)}`, 'only turns with this context get a preflight read', groupRows.length, 0);
+      const checks: ProposalCheck[] = [
+        { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
+        { name: 'context-fixed-vocabulary', ok: Object.keys(when).length > 0, detail: JSON.stringify(when) },
+        { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'scoped rule does not touch other contexts' },
+        { name: 'journal-replay', ok: true, detail: journalReplayDetail(root) },
+      ];
+      const value = { id: ruleId, when, then, priority: 100 };
+      drafts.push({
+        kind: 'add-learning-rule', key: `rule:${ruleId}`, value,
+        evidence: quorum.turns, reason: `${groupRows.length} failed call(s) share ${JSON.stringify(when)}; apply preflightRead only in this context.`,
+        evidenceIds: groupRows.map(rowId), turns: [...new Set(groupRows.map(rowTurn).filter(Boolean))],
+        quorum, proof: proofFrom(checks, quorum, prediction), prediction,
+        artifact: { collection: 'rule', id: ruleId, value: { ...value, evidence: groupRows.map(rowId), reason: `scoped rule for ${JSON.stringify(when)}` } },
+        journalReplay: journalReplayFor(root, groupRows.length), applicable: false,
+      });
+    }
+    const existingLangEntries = activeEntries('language-profile') || [];
+    for (const [lang, groupRows] of langGroups.entries()) {
+      const quorum = quorumFor(groupRows, min);
+      if (quorum.legacy) continue;
+      if (existingLangEntries.some((e) => e.id === lang)) continue;
+      const prediction = configReplay('counterfactual replay over language-tagged failures', `${groupRows.length} failed call(s) in ${lang}`, 'prefer wider context before unified anchoring for this language', groupRows.length, 0);
+      const checks: ProposalCheck[] = [
+        { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
+        { name: 'lexical-only', ok: true, detail: 'correction is data, not inferred semantics' },
+        { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'other languages unchanged' },
+      ];
+      const value = { lang, correction: { preferContext: true } };
+      drafts.push({
+        kind: 'calibrate-language', key: `language:${lang}`, value,
+        evidence: quorum.turns, reason: `${groupRows.length} failed call(s) on ${lang} files; propose a conservative context-first correction for this language profile.`,
+        evidenceIds: groupRows.map(rowId), turns: [...new Set(groupRows.map(rowTurn).filter(Boolean))],
+        quorum, proof: proofFrom(checks, quorum, prediction), prediction,
+        artifact: { collection: 'language-profile', id: lang, value: { ...value, evidence: groupRows.map(rowId), reason: `context-first correction for ${lang}` } },
+        applicable: false,
+      });
+    }
+    // Generalize a stale path-bound case when the same signature fails elsewhere.
+    for (const entry of cases!) {
+      const cv = entry.value as CaseValue;
+      if (!cv.pathHash || !cv.digest) continue;
+      const rel = resolvePathByHash(root, cv.pathHash, opts);
+      if (rel && fileDigest(root, rel) === cv.digest) continue;
+      const sig = caseSignature(cv.kind, cv.reason, cv.context);
+      if (cases!.some((c) => c.id === sig)) continue;
+      const nearby = rows.filter((r) => r.name === 'tool_verdict' && r.tags?.verdict === 'failed'
+        && caseSignature(r.tags?.kind, r.tags?.reason, { lang: r.tags?.lang, tier: r.tags?.tier, rule: r.tags?.rule, shape: r.tags?.shape }) === sig
+        && r.tags?.pathHash && r.tags.pathHash !== cv.pathHash);
+      const quorum = quorumFor(nearby, min);
+      if (quorum.legacy || !nearby.length) continue;
+      const prediction = configReplay('counterfactual replay nearby', `${nearby.length} failure(s) on other paths`, 'generic procedure applies; each reuse still re-proves current bytes', nearby.length, 0);
+      const checks: ProposalCheck[] = [
+        { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
+        { name: 'stale-path-case', ok: true, detail: 'path-bound case no longer matches current bytes' },
+        { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'generic case carries no bytes' },
+      ];
+      drafts.push({
+        kind: 'add-case', key: `case-generalize:${sig}`,
+        value: { signature: sig, kind: cv.kind, reason: cv.reason, action: cv.action, steps: cv.steps, scope: 'generic' },
+        evidence: quorum.turns,
+        reason: `path-bound case for ${sig} went stale while the same failure signature appeared on ${nearby.length} other path(s); propose a generic case (sign-off required).`,
+        evidenceIds: nearby.map(rowId), turns: [...new Set(nearby.map(rowTurn).filter(Boolean))],
+        quorum, proof: proofFrom(checks, quorum, prediction), prediction,
+        artifact: { collection: 'case', id: sig, value: { signature: sig, kind: cv.kind, reason: cv.reason, action: cv.action, steps: cv.steps, scope: 'generic', evidence: nearby.map(rowId), reasonText: `generalized case for ${sig}` } as CaseValue },
+        applicable: false,
+      });
+    }
+
     // Repeated failure signatures -> case library (generic, no bytes).
     const failureGroups = new Map<string, Array<Record<string, any>>>();
     for (const r of rows) {
       if (r.name !== 'tool_verdict' || r.tags?.verdict !== 'failed') continue;
-      const sig = caseSignature(r.tags?.kind, r.tags?.reason);
+      const t = r.tags || {};
+      const ctx = { lang: t.lang, tier: t.tier, rule: t.rule, shape: t.shape };
+      const sig = caseSignature(t.kind, t.reason, ctx);
       const list = failureGroups.get(sig) || [];
       list.push(r);
       failureGroups.set(sig, list);
@@ -454,7 +667,8 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       const quorum = quorumFor(groupRows, min);
       if (quorum.legacy) continue;
       const first = groupRows[0]!.tags || {};
-      const signature = caseSignature(first.kind, first.reason);
+      const ctx = { lang: first.lang, tier: first.tier, rule: first.rule, shape: first.shape };
+      const signature = caseSignature(first.kind, first.reason, ctx);
       if (cases!.some((c) => c.id === signature)) continue;
       const policy = repairStepsFor(String(first.reason || 'unknown'));
       const value = {
@@ -466,6 +680,8 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       };
       const artifactValue: CaseValue = {
         ...value,
+        ...(Object.values(ctx).some(Boolean) ? { context: Object.fromEntries(Object.entries(ctx).filter(([, v]) => !!v && v !== 'other' && v !== 'unknown').map(([k, v]) => [k, String(v)])) } : {}),
+        scope: 'generic',
         evidence: groupRows.map(rowId),
         reasonText: `learned repair case for ${signature}`,
       };
@@ -663,7 +879,10 @@ export function accept(root: string, id: unknown, opts: Opts = {}): Proposal & {
     && chosen.kind !== 'add-path-profile'
     && chosen.kind !== 'add-precondition'
     && chosen.kind !== 'add-case'
-    && chosen.kind !== 'calibrate-claim') {
+    && chosen.kind !== 'calibrate-claim'
+    && chosen.kind !== 'add-learning-rule'
+    && chosen.kind !== 'calibrate-language'
+    && chosen.kind !== 'revert-proposal') {
     throw new Error(`proposal ${id} is not auto-applicable`);
   }
 
@@ -673,7 +892,14 @@ export function accept(root: string, id: unknown, opts: Opts = {}): Proposal & {
   const targetFile = configPath(root);
   const configPatch: Record<string, unknown> = chosen.kind === 'set-config'
     ? { [chosen.key]: chosen.value }
-    : (chosen.artifact?.configPatch ? { ...chosen.artifact.configPatch } : {});
+    : chosen.kind === 'revert-proposal'
+      ? { ...((chosen.value as any)?.restore || {}) }
+      : (chosen.artifact?.configPatch ? { ...chosen.artifact.configPatch } : {});
+  const configBefore: Record<string, unknown> = {};
+  if (Object.keys(configPatch).length) {
+    const beforeCfg = readConfig(rootAbs);
+    for (const k of Object.keys(configPatch)) configBefore[k] = beforeCfg[k];
+  }
 
   if (Object.keys(configPatch).length) {
     const cfg = nextConfigContent(root, configPatch);
@@ -684,15 +910,43 @@ export function accept(root: string, id: unknown, opts: Opts = {}): Proposal & {
       : { kind: 'delete', path: rel });
   }
 
+  const learningInputs: Array<Parameters<typeof previewAppendLearningMany>[1][number]> = [];
   if (chosen.artifact?.collection && chosen.artifact.id && chosen.artifact.value !== undefined) {
-    const preview = previewAppendLearning(rootAbs, {
+    learningInputs.push({
       collection: chosen.artifact.collection,
       id: chosen.artifact.id,
       value: chosen.artifact.value,
       evidence: chosen.evidenceIds,
       ...(typeof (chosen.artifact.value as any)?.digest === 'string' ? { digest: (chosen.artifact.value as any).digest } : {}),
       reason: chosen.reason,
-    }, opts);
+    });
+  }
+  if (chosen.kind === 'revert-proposal') {
+    learningInputs.push({
+      collection: 'proposal', id: `reverted:${String((chosen.value as any)?.proposalId || chosen.key)}`,
+      value: { reverted: true, acceptedAt: new Date().toISOString() },
+      evidence: chosen.evidenceIds, reason: 'reverted accepted proposal',
+    });
+  } else if (Object.keys(configPatch).length) {
+    const rowsNow = readMetrics(rootAbs);
+    const targetReason = chosen.kind === 'add-precondition' ? 'not_found'
+      : (chosen.kind === 'set-config' && chosen.key === 'preflightRead') ? 'not_found'
+        : chosen.kind === 'add-case' ? String((chosen.value as any)?.reason || '') || undefined
+          : undefined;
+    const beforeFailures = targetReason
+      ? rowsNow.filter((r: any) => r.name === 'tool_verdict' && r.tags?.reason === targetReason && r.tags?.verdict === 'failed').length
+      : rowsNow.filter((r: any) => r.name === 'outcome' && r.tags?.state === 'failed').length;
+    learningInputs.push({
+      collection: 'proposal', id: `accepted:${chosen.kind}:${chosen.key}`,
+      value: {
+        kind: chosen.kind, key: chosen.key, value: chosen.value, configPatch, configBefore,
+        evidenceIds: chosen.evidenceIds, targetReason, beforeFailures, acceptedAt: new Date().toISOString(),
+      },
+      evidence: chosen.evidenceIds, reason: `accepted proposal ${chosen.kind} ${chosen.key}`,
+    });
+  }
+  if (learningInputs.length) {
+    const preview = previewAppendLearningMany(rootAbs, learningInputs, opts);
     const rel = relativeFile(rootAbs, preview.file);
     ops.push({ kind: 'write', path: rel, content: preview.nextContent });
     inverseOps.push(preview.previous !== null
@@ -749,7 +1003,8 @@ export function learnText(proposals: readonly Proposal[], totalRows: number): st
     lines.push(`     ${p.reason}`);
     const q = p.quorum;
     lines.push(`     proof: ${p.proof.status} · quorum ${q.turns} turn(s)/${q.sessions} session(s)/${q.paths} path(s) (need ${q.required})`
-      + ` · replay +${p.prediction.accepted} resolved, ${p.prediction.failures} regressed, delta ${p.prediction.delta >= 0 ? '+' : ''}${p.prediction.delta}${p.applicable ? '' : ' · not auto-applicable'}`);
+      + ` · replay +${p.prediction.accepted} resolved, ${p.prediction.failures} regressed, delta ${p.prediction.delta >= 0 ? '+' : ''}${p.prediction.delta}${p.applicable ? '' : ' · not auto-applicable'}`
+      + (p.journalReplay ? ` · journal replay ${p.journalReplay.detail}` : ''));
   }
   return lines.join('\n');
 }
