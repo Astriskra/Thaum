@@ -73,6 +73,15 @@ interface History {
   authIssue?: string | null;
   /** A clear network failure classified from a command's output, if any. */
   networkIssue?: NetworkIssue | null;
+  /** Outcomes of non-mutating calls (read/list/grep/...) in this user turn. */
+  toolOutcomes?: Array<{
+    id?: string;
+    kind: string;
+    tool: string;
+    path?: string | null;
+    status: 'ok' | 'failed';
+    detail?: string;
+  }>;
   [k: string]: any;
 }
 import { preImages } from './apply.js';
@@ -329,15 +338,41 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
   }
 
   const failures: History['failures'] = [];
+  const toolOutcomes: NonNullable<History['toolOutcomes']> = [];
   const mutatedPaths = new Set<string>();
   let successfulMutations = 0;
   const verdicts: ToolVerdict[] = [];
   const okCalls: string[] = [];
-  for (const { m, id } of toolMsgs) {
+  for (const { m, id, index } of toolMsgs) {
     const call = callById.get(id);
     if (!call) continue;
     const judgementKind = verdictKindFor(call);
-    if (!judgementKind) continue;
+    if (!judgementKind) {
+      // A read/list/search call is not an edit, so its failure must not be
+      // reported as "nothing needed an edit". Structured flags are still the
+      // harness telling us outright whether the call worked, while output text
+      // stays data (a read result may legitimately mention the word "error").
+      const directKind = String(call.kind || '');
+      const isDirect = directKind === 'read' || directKind === 'grep' || directKind === 'glob'
+        || directKind === 'list' || directKind === 'bash' || directKind === 'webfetch'
+        || directKind === 'websearch' || directKind === 'other';
+      if (isDirect && index > lastUserIdx) {
+        const flag = structuredFlag(m);
+        const rawDetail = String(textOf(m) || '').replace(/\s+/g, ' ').trim();
+        const detail = rawDetail.length > 300 ? `${rawDetail.slice(0, 297)}…` : rawDetail;
+        if (flag === true || flag === false || detail) {
+          toolOutcomes.push({
+            id,
+            kind: directKind,
+            tool: String(call.name || ''),
+            path: pathOf(call.args) ? normalizePath(pathOf(call.args)) : null,
+            status: flag === true ? 'failed' : 'ok',
+            ...(flag === true && detail ? { detail } : {}),
+          });
+        }
+      }
+      continue;
+    }
     // The harness's own verdict, read the way the harness meant it: a structured
     // flag first, and the text only for a tool whose output *is* a verdict.
     const verdict = readVerdict(m, judgementKind, id, call.name, pathOf(call.args));
@@ -489,6 +524,7 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
     verdicts,
     editsAfterUser,
     toolResults: toolMsgs.length > 0,
+    toolOutcomes,
     errored: unresolved.length > 0,
     failures: unresolved,
     lastToolCallCount,
@@ -744,9 +780,47 @@ function testResultLine(tr: NonNullable<History['testResult']>): string {
   return `${label}${cmd}${detail}`;
 }
 
+function directToolOutcomeText(outcome: NonNullable<History['toolOutcomes']>[number]): string {
+  const where = outcome.path && outcome.path !== '.' ? ` \`${outcome.path}\`` : '';
+  if (outcome.status === 'failed') {
+    const detail = outcome.detail || 'the tool reported an error without a message';
+    const isDirectoryError = /EISDIR|illegal operation on a directory|is a directory/i.test(detail);
+    if (isDirectoryError && (outcome.kind === 'read' || outcome.kind === 'list' || outcome.kind === 'glob')) {
+      return `I couldn't read${where || ' that path'} — it's a folder, not a file. If you want what's inside, say \`ls${where ? ` ${outcome.path}` : ''}\` or point me at a file within it. Nothing was edited.`;
+    }
+    const action = outcome.kind === 'read'
+      ? `read${where || ' that path'}`
+      : outcome.kind === 'list'
+        ? `list${where || ' that folder'}`
+        : outcome.kind === 'glob' || outcome.kind === 'grep'
+          ? 'search for that'
+          : `run ${outcome.tool || 'that tool'}`;
+    return `I couldn't ${action} — ${detail}. Nothing was edited. Next: check the path and try again, or tell me a different one.`;
+  }
+  switch (outcome.kind) {
+    case 'read':
+      return `I read${where || ' the file'}; the result is in the tool output above. Nothing was edited.`;
+    case 'list':
+      return `I listed${where || ' the folder'}; the result is in the tool output above. Nothing was edited.`;
+    case 'glob':
+    case 'grep':
+      return `That search result is in the tool output above. Nothing was edited.`;
+    case 'bash':
+      return `The command output is in the tool output above. Nothing was edited.`;
+    case 'webfetch':
+    case 'websearch':
+      return `The web result is in the tool output above. Nothing was edited.`;
+    default:
+      return `The tool result is in the output above. Nothing was edited.`;
+  }
+}
+
 function terminalText(hist: History, feedback: FailureInsight[] = []): string {
   if (hist.errored) return failureText(hist, feedback);
   if (!hist.successfulMutations) {
+    const outcomes = Array.isArray(hist.toolOutcomes) ? hist.toolOutcomes : [];
+    const lastOutcome = outcomes.length ? outcomes[outcomes.length - 1] : null;
+    if (lastOutcome) return `${directToolOutcomeText(lastOutcome)}${turnIssueNotes(hist)}`;
     return `No changes were applied. Nothing in the last message needed an edit — send a diff whenever you're ready, or say \`help\` to see what I can do.${turnIssueNotes(hist)}`;
   }
   const body = `${appliedHead(hist)}${touchedSummary(hist)}`;

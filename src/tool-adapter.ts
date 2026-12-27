@@ -729,14 +729,26 @@ export function buildDirectToolCall(
   }
   const tool = pickTool(index, kind);
   if (!tool) {
-    // Directory listing can fall back to read on harnesses where read handles
-    // directories (opencode read does).
+    // Directory listing must never fall back to read: read promises file bytes
+    // and harnesses such as opencode reject directories with EISDIR. Prefer a
+    // real glob tool (opencode ships one) and only then a safely quoted `ls`.
     if (kind === 'list') {
-      const readT = pickTool(index, 'read');
-      if (readT) {
-        const args = buildArgs(readT, { path: direct.values.path ?? '.' }, notes);
-        return args ? { id: makeId('call'), name: readT.name, args } : null;
+      const target = String((direct.values || {}).path ?? '.');
+      const globT = pickTool(index, 'glob');
+      if (globT) {
+        const hasPath = findParam(globT, 'path') !== null;
+        const clean = target.replace(/\\/g, '/').replace(/\/+$/, '') || '.';
+        const pattern = hasPath ? '*' : (clean === '.' ? '*' : `${clean}/*`);
+        const args = buildArgs(globT, hasPath ? { pattern, path: target } : { pattern }, notes);
+        if (args) return { id: makeId('call'), name: globT.name, args };
       }
+      const bashT = pickTool(index, 'bash');
+      if (bashT) {
+        const args = buildArgs(bashT, { command: `ls -1Ap -- ${q(target)}` }, notes);
+        if (args) return { id: makeId('call'), name: bashT.name, args };
+      }
+      notes.push('no directory-listing tool (ls/list/glob/bash) is available for `ls`; nothing was sent to the harness');
+      return null;
     }
     notes.push(`no ${kind} tool available for this request`);
     return null;

@@ -114,8 +114,16 @@ test('OpenCode webfetch, websearch, todowrite and list directory work from natur
   const lsIntent = parseIntent(normalizeText('ls src'));
   assert.equal(lsIntent.intent, 'list');
   const lsCall = buildDirectToolCall(lsIntent.directTool!, OPENCODE_TOOLS, []);
-  assert.equal(lsCall!.name, 'read', 'OpenCode read falls back for a directory listing when ls is absent');
-  assert.equal((lsCall!.args as any).filePath, 'src');
+  assert.equal(lsCall!.name, 'glob', 'opencode has no ls tool, so listing uses glob instead of read');
+  assert.deepEqual(lsCall!.args, { pattern: '*', path: 'src' });
+
+  const bashOnly = [fn('read', { path: {} }, ['path']), fn('bash', { command: {} }, ['command'])];
+  const bashList = buildDirectToolCall({ kind: 'list', values: { path: 'a b' } }, bashOnly, []);
+  assert.equal(bashList!.name, 'bash');
+  assert.match(String((bashList!.args as any).command), /^ls -1Ap -- /);
+
+  const noTools = buildDirectToolCall({ kind: 'list', values: { path: '.' } }, [fn('read', { path: {} }, ['path'])], []);
+  assert.equal(noTools, null, 'a read tool alone must never be used for a directory listing');
 });
 
 test('todowrite is indexed as a todo tool and never selected as write/edit', () => {
