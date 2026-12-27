@@ -330,18 +330,19 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
     if (!hunk) hunk = { changes: [], header: null, startOld: null, startNew: null };
     return hunk;
   };
+  let usedOld = 0;
+  let usedNew = 0;
   const flushHunk = (): void => {
     if (hunk && hunk.changes.length) ensureCur().hunks.push(hunk);
     hunk = null;
+    usedOld = usedNew = 0;
   };
-  const usedOld = (h: Hunk): number => h.changes.reduce((n, c) => n + (c.type === 'add' ? 0 : 1), 0);
-  const usedNew = (h: Hunk): number => h.changes.reduce((n, c) => n + (c.type === 'del' ? 0 : 1), 0);
   /** True once the body has accounted for every line the header promised. */
   const hunkComplete = (h: Hunk): boolean => {
     const wantOld = h.oldCount ?? NaN;
     const wantNew = h.newCount ?? NaN;
     return Number.isFinite(wantOld) && Number.isFinite(wantNew)
-      && usedOld(h) >= wantOld && usedNew(h) >= wantNew;
+      && usedOld >= wantOld && usedNew >= wantNew;
   };
   const flushFile = (): void => {
     flushHunk();
@@ -419,7 +420,10 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
       sawHeader = true;
       continue;
     }
-    if (/^--- /.test(line)) {
+    // A removed "-- comment" or added "++ count" looks like a file header.
+    // While the corresponding side of a counted hunk still needs a line,
+    // let the body parser consume it without changing the target path.
+    if (/^--- /.test(line) && usedOld >= (hunk?.oldCount ?? 0)) {
       const p = pathFromHeader(line);
       const c = current();
       if (c && (c.hunks.length || (hunk ? hunk.changes.length : 0) > 0) && c.path && p && c.path !== p) flushFile();
@@ -428,7 +432,7 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
       sawHeader = true;
       continue;
     }
-    if (/^\+\+\+ /.test(line)) {
+    if (/^\+\+\+ /.test(line) && usedNew >= (hunk?.newCount ?? 0)) {
       const p = pathFromHeader(line);
       if (p === '/dev/null') ensureCur().isDeleted = true;
       else if (p) ensureCur().path = p;
@@ -477,6 +481,8 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
       if (c !== '+' && c !== '-' && hunkComplete(hunk)) { flushHunk(); continue; }
       const push = (type: ChangeType, text: string) => {
         hunk!.changes.push({ type, text });
+        if (type !== 'add') usedOld++;
+        if (type !== 'del') usedNew++;
         const c = current();
         if (c?.bare) c.runs.push({ type, text });
       };
