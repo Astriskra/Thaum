@@ -24,7 +24,7 @@ import {
   type CodeIndex,
   type CallSiteHit,
 } from './code-intel.js';
-import type { Op, Opts, Question } from './types.js';
+import type { Hunk, Op, Opts, Question } from './types.js';
 
 export interface ApiCallSite {
   file: string;
@@ -104,7 +104,7 @@ function oldLineCount(hunk: { changes: Array<{ type: string }> }): number {
   return hunk.changes.filter((c) => c.type !== 'add').length;
 }
 
-function editedFileFor(op: Op, root: string, opts: Opts): EditedFile | null {
+function editedFileFor(op: Op, root: string, opts: Opts, baseText?: string): EditedFile | null {
   if (op.kind === 'move') return null;
   const relPath = normalizePath(String(op.path ?? ''));
   if (!relPath) return null;
@@ -112,7 +112,11 @@ function editedFileFor(op: Op, root: string, opts: Opts): EditedFile | null {
   let override: unknown;
   if (overrideMap instanceof Map) override = overrideMap.get(relPath);
   else if (overrideMap && typeof overrideMap === 'object') override = (overrideMap as Record<string, unknown>)[relPath];
-  const oldText = typeof override === 'string' ? override : containedRead(root, relPath);
+  // An op that follows another op on the same path continues from that op's
+  // output, not from the original bytes.
+  const oldText = baseText !== undefined
+    ? baseText
+    : typeof override === 'string' ? override : containedRead(root, relPath);
   if (op.kind === 'add') {
     // A brand-new file introduces APIs but cannot break existing call sites yet.
     return null;
@@ -130,19 +134,19 @@ function editedFileFor(op: Op, root: string, opts: Opts): EditedFile | null {
   for (const h of op.hunks || []) {
     const oldCount = oldLineCount(h);
     if (oldCount <= 0) continue;
-    if (Number.isFinite(h.startOld) && h.startOld != null) {
-      ranges.push({ start: Number(h.startOld), end: Number(h.startOld) + oldCount - 1 });
-      continue;
-    }
-    const needle = hunkOld(h);
-    if (!needle) continue;
-    const at = oldText.indexOf(needle);
-    if (at >= 0) {
-      const start = lineNumberAt(oldText, at);
-      ranges.push({ start, end: start + oldCount - 1 });
-    }
+    const startLine = resolveOldStartLine(oldText, h);
+    if (startLine !== null) ranges.push({ start: startLine, end: startLine + oldCount - 1 });
   }
   return { path: relPath, oldText, newText: applied.text, oldRanges: ranges, wholeFile: false };
+}
+
+function resolveOldStartLine(oldText: string, h: Hunk): number | null {
+  if (Number.isFinite(h.startOld) && h.startOld != null) return Number(h.startOld);
+  const needle = hunkOld(h);
+  if (!needle) return null;
+  const at = oldText.indexOf(needle);
+  if (at < 0) return null;
+  return lineNumberAt(oldText, at);
 }
 
 function findContainer(symbols: SymbolDef[], sym: SymbolDef): SymbolDef | undefined {
@@ -164,12 +168,21 @@ function findContainer(symbols: SymbolDef[], sym: SymbolDef): SymbolDef | undefi
   return best;
 }
 
-function qualifiedSymbolKey(symbols: SymbolDef[], sym: SymbolDef): { key: string; parent?: string } {
+function qualifiedSymbolKey(
+  symbols: SymbolDef[],
+  sym: SymbolDef,
+  memo: Map<string, SymbolDef | undefined> = new Map(),
+): { key: string; parent?: string } {
   const chain: string[] = [sym.name];
   const visited = new Set<string>([sym.id]);
   let cur: SymbolDef | undefined = sym;
   while (cur) {
-    const parent = findContainer(symbols, cur);
+    let parent: SymbolDef | undefined;
+    if (memo.has(cur.id)) parent = memo.get(cur.id);
+    else {
+      parent = findContainer(symbols, cur);
+      memo.set(cur.id, parent);
+    }
     if (!parent || visited.has(parent.id)) break;
     visited.add(parent.id);
     chain.unshift(parent.name);
@@ -197,12 +210,13 @@ function pickPrimary(symbols: SymbolDef[]): SymbolDef {
 
 function apiGroups(analysis: FileAnalysis): Map<string, ApiGroup> {
   const out = new Map<string, ApiGroup>();
+  const containerMemo = new Map<string, SymbolDef | undefined>();
   for (const sym of analysis.symbols) {
     if (!API_KINDS.has(sym.kind)) continue;
     if (sym.kind === 'class' && sym.ownerClassId) {
       // nested classes are still API-shaped; keep them.
     }
-    const { key, parent } = qualifiedSymbolKey(analysis.symbols, sym);
+    const { key, parent } = qualifiedSymbolKey(analysis.symbols, sym, containerMemo);
     const existing = out.get(key);
     if (existing) {
       existing.symbols.push(sym);
@@ -361,10 +375,23 @@ export function analyzeApiImpact(ops: readonly Op[], opts: Opts = {}): ApiImpact
   }
   const root = resolve(String(rootRaw));
   const edits = new Map<string, EditedFile>();
+  // Ops on the same path compose: analyse the cumulative post-image, not each
+  // op in isolation against the original bytes.
+  const current = new Map<string, string>();
   for (const op of ops || []) {
-    const ed = editedFileFor(op, root, opts);
+    const key = op.kind === 'move' ? '' : normalizePath(String(op.path ?? ''));
+    const ed = editedFileFor(op, root, opts, key ? current.get(key) : undefined);
     if (!ed || ed.oldText === ed.newText) continue;
-    edits.set(ed.path, ed);
+    current.set(ed.path, ed.newText);
+    const prior = edits.get(ed.path);
+    edits.set(ed.path, prior
+      ? {
+        ...ed,
+        oldText: prior.oldText,
+        oldRanges: [...prior.oldRanges, ...ed.oldRanges],
+        wholeFile: prior.wholeFile || ed.wholeFile,
+      }
+      : ed);
   }
   const editedFiles = [...edits.keys()].sort();
   if (!edits.size) {

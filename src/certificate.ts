@@ -47,6 +47,11 @@ export interface HunkCertificate {
   /** sha256 of the newString the harness will receive. */
   newSha: string;
   anchor: AnchorProof | null;
+  /** True when the hunk is marked replaceAll; pinned so a plan cannot be
+   * replayed as a single-occurrence edit. */
+  replaceAll?: boolean;
+  /** True when the hunk is an end-of-file append. */
+  atEof?: boolean;
 }
 
 /** The certificate for one planned operation. */
@@ -81,7 +86,12 @@ export interface CertificateReport {
 }
 
 const sha256 = (text: unknown): string => createHash('sha256').update(String(text ?? '')).digest('hex');
-const lineCount = (text: string): number => (text ? text.split('\n').length : 0);
+const lineCount = (text: string): number => {
+  if (!text) return 0;
+  let n = 1;
+  for (let i = 0; i < text.length; i += 1) if (text.charCodeAt(i) === 10) n += 1;
+  return n;
+};
 
 /**
  * Which edit rule does this hunk express?
@@ -130,6 +140,8 @@ function hunkCertificate(hunk: Hunk, index: number): HunkCertificate {
         drift: receipt.drift == null ? null : Number(receipt.drift),
       }
       : null,
+    ...(hunk.replaceAll === true ? { replaceAll: true } : {}),
+    ...(hunk.atEof === true ? { atEof: true } : {}),
   };
 }
 
@@ -155,6 +167,8 @@ function canonicalBody(cert: Omit<PatchCertificate, 'sha256'> | PatchCertificate
       oldSha: h.oldSha,
       newSha: h.newSha,
       anchor: h.anchor ? [h.anchor.tier, h.anchor.unique, h.anchor.pad, h.anchor.drift] : null,
+      ...(h.replaceAll === true ? { ra: true } : {}),
+      ...(h.atEof === true ? { eof: true } : {}),
     })),
   });
 }

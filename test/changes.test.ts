@@ -44,6 +44,33 @@ test('no VCS repository gets an honest no-changes answer without writing', () =>
   assert.match(intent.reply!, /No git or jj repository/);
 });
 
+test('git summary keeps unicode paths unquoted and resolves brace rename stats', { skip: !GIT }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'thaum-changes-rename-'));
+  const git = (...args: string[]) => {
+    const res = spawnSync('git', ['-C', root, ...args], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout;
+  };
+  git('init', '-q');
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test');
+  writeFileSync(join(root, 'old.txt'), 'line\n'.repeat(20));
+  git('add', '.');
+  git('commit', '-q', '-m', 'init');
+
+  git('mv', 'old.txt', 'new.txt');
+  writeFileSync(join(root, 'new.txt'), `${'line\n'.repeat(20)}extra\n`);
+  writeFileSync(join(root, 'é.txt'), 'unicode\n');
+
+  const snap = collectWorkingChanges(root);
+  const unicode = snap.files.find((f) => f.path === 'é.txt');
+  assert.ok(unicode, `expected unquoted unicode path, got ${JSON.stringify(snap.files.map((f) => f.path))}`);
+  const renamed = snap.files.find((f) => f.path === 'new.txt');
+  assert.ok(renamed, `expected rename destination, got ${JSON.stringify(snap.files.map((f) => f.path))}`);
+  assert.equal(renamed!.added, 1, 'brace-form numstat path must map to the destination');
+  assert.equal(renamed!.deleted, 0);
+});
+
 test('git working-tree summary reports staged, unstaged, untracked and line counts', { skip: !GIT }, () => {
   const root = mkdtempSync(join(tmpdir(), 'thaum-changes-git-'));
   const git = (...args: string[]) => {

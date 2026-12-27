@@ -217,6 +217,36 @@ test('without an ask tool the API impact is surfaced as a warning and metadata',
   assert.equal(apiImpact.callSiteCount, 1);
 });
 
+test('same-path ops compose into one cumulative post-image for API impact', () => {
+  const root = makeRepo({
+    'src/util.ts': 'export function greet(name: string): string {\n  return name;\n}\n',
+    'src/app.ts': 'import { greet } from "./util";\nexport const x = greet("a");\n',
+  });
+  const ops = [
+    {
+      kind: 'update' as const, path: 'src/util.ts',
+      hunks: [{ header: null, startOld: 1, startNew: 1, changes: [
+        { type: 'del' as const, text: 'export function greet(name: string): string {' },
+        { type: 'add' as const, text: 'export function greet(name: number): string {' },
+      ] }],
+    },
+    {
+      kind: 'update' as const, path: 'src/util.ts',
+      hunks: [{ header: null, startOld: 1, startNew: 1, changes: [
+        { type: 'del' as const, text: 'export function greet(name: number): string {' },
+        { type: 'add' as const, text: 'export function greet(name: number, excited: boolean): string {' },
+      ] }],
+    },
+  ];
+  const report = analyzeApiImpact(ops, { root });
+  const change = report.changes.find((c) => c.kind === 'signature-changed');
+  assert.ok(change, 'cumulative post-image should detect the signature change');
+  assert.equal(change!.symbol, 'greet');
+  assert.deepEqual(change!.addedParams, [{ name: 'excited', required: true, type: 'boolean' }]);
+  assert.ok(change!.changedParams.some((p) => /name/.test(p)), 'first op parameter type change is preserved');
+  assert.equal(change!.callSites.length, 1);
+});
+
 test('Python signature changes find Python call sites through imports', () => {
   const root = makeRepo({
     'src/util.py': 'def greet(name):\n    return "hi " + name\n',

@@ -124,6 +124,36 @@ test('add and delete certificates hash their content or path', () => {
   assert.equal(verifyCertificate(copy).ok, false);
 });
 
+test('certificates pin replaceAll and atEof flags while legacy bodies still verify', () => {
+  const op: any = {
+    kind: 'update', path: 'src/app.js', replaceAll: true,
+    hunks: [{
+      header: null, startOld: null, startNew: null, replaceAll: true, atEof: true,
+      changes: [{ type: 'add', text: 'tail\n' }],
+    }],
+  };
+  const cert = buildCertificates([op])[0]!;
+  const h = cert.hunks[0]!;
+  assert.equal(h.replaceAll, true);
+  assert.equal(h.atEof, true);
+  assert.equal(verifyCertificate(cert).ok, true);
+
+  const tamperedRa = JSON.parse(JSON.stringify(cert));
+  delete tamperedRa.hunks[0].replaceAll;
+  assert.equal(verifyCertificate(tamperedRa).ok, false, 'removing replaceAll changes the pinned body');
+  const tamperedEof = JSON.parse(JSON.stringify(cert));
+  tamperedEof.hunks[0].atEof = false;
+  assert.equal(verifyCertificate(tamperedEof).ok, false, 'changing atEof changes the pinned body');
+
+  // A pre-change certificate body has neither field; it hashes and verifies
+  // exactly as before.
+  const legacy = JSON.parse(JSON.stringify(cert));
+  delete legacy.hunks[0].replaceAll;
+  delete legacy.hunks[0].atEof;
+  legacy.sha256 = certificateHash(legacy);
+  assert.equal(verifyCertificate(legacy).ok, true);
+});
+
 test('decide attaches verifiable certificates and the thinking block narrates them', () => {
   const req = { model: 'symbolic-edit', messages: [{ role: 'user', content: DIFF }], tools: TOOLS };
   const turn = decide(req, { prefer: 'auto', defaultPath: '', keepTrailingWs: false });

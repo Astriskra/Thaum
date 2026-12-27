@@ -115,21 +115,26 @@ function parseNumstat(text: string): Map<string, { added: number | null; deleted
     if (parts.length < 3) continue;
     let path = parts.slice(2).join('\t').trim();
     if (path.startsWith('"') && path.endsWith('"')) path = path.slice(1, -1);
-    // Renames in --numstat can appear as "old => new" or brace syntax; keep the
-    // displayed path from porcelain when possible and fall back to this text.
-    const dest = path.includes('=>') ? path.slice(path.lastIndexOf('=>') + 2).trim() : path;
-    const clean = dest.replace(/\s*}\s*$/, '');
+    // Renames in --numstat can appear as "old => new" or brace syntax
+    // ("dir/{old => new}.ts"); keep the displayed destination path.
+    const dest = renameDest(path);
     const added = /^\d+$/.test(parts[0]!) ? Number(parts[0]) : null;
     const deleted = /^\d+$/.test(parts[1]!) ? Number(parts[1]) : null;
     map.set(dest, { added, deleted });
-    if (clean !== dest) map.set(clean, { added, deleted });
   }
   return map;
 }
 
+function renameDest(path: string): string {
+  const m = /^(.*)\{(.*) => (.*)\}(.*)$/.exec(path);
+  if (m) return `${m[1]}${m[3]}${m[4]}`;
+  const arrow = path.lastIndexOf(' => ');
+  return arrow >= 0 ? path.slice(arrow + 4).trim() : path;
+}
+
 function gitChanges(root: string, vcs: VcsStatus): WorkingChanges {
   const base = vcs.root || resolve(root);
-  const statusRes = run('git', ['-C', base, 'status', '--porcelain=v1'], base);
+  const statusRes = run('git', ['-C', base, '-c', 'core.quotePath=false', 'status', '--porcelain=v1'], base);
   const notes: string[] = [];
   if (!statusRes.ok) {
     return {
@@ -139,11 +144,11 @@ function gitChanges(root: string, vcs: VcsStatus): WorkingChanges {
     };
   }
   const files = parsePorcelain(statusRes.stdout);
-  let numstat = run('git', ['-C', base, 'diff', 'HEAD', '--numstat'], base);
+  let numstat = run('git', ['-C', base, '-c', 'core.quotePath=false', 'diff', 'HEAD', '--numstat'], base);
   if (!numstat.ok) {
     // Unborn branch (no commits yet): show staged + unstaged separately.
-    const staged = run('git', ['-C', base, 'diff', '--cached', '--numstat'], base);
-    const unstaged = run('git', ['-C', base, 'diff', '--numstat'], base);
+    const staged = run('git', ['-C', base, '-c', 'core.quotePath=false', 'diff', '--cached', '--numstat'], base);
+    const unstaged = run('git', ['-C', base, '-c', 'core.quotePath=false', 'diff', '--numstat'], base);
     const merged = new Map<string, { added: number | null; deleted: number | null }>();
     for (const part of [staged, unstaged]) {
       if (!part.ok) continue;
@@ -270,8 +275,8 @@ export function describeWorkingChanges(root: string, opts: Opts = {}, userText?:
   const lines: string[] = [];
   const branch = snapshot.branch ? ` (${zh ? '分支' : 'branch'} ${snapshot.branch})` : '';
   const counts = zh
-    ? `${snapshot.files.length + (snapshot.truncated ? 0 : 0)} 个路径有改动${snapshot.truncated ? '（仅显示前 40 个）' : ''}：已暂存 ${snapshot.staged}，未暂存 ${snapshot.unstaged}，未跟踪 ${snapshot.untracked}；共 +${snapshot.additions} / -${snapshot.deletions} 行。`
-    : `${snapshot.files.length + (snapshot.truncated ? 0 : 0)} changed path${snapshot.files.length === 1 && !snapshot.truncated ? '' : 's'}${snapshot.truncated ? ' (showing first 40)' : ''}${branch}: ${snapshot.staged} staged, ${snapshot.unstaged} unstaged, ${snapshot.untracked} untracked; +${snapshot.additions} / -${snapshot.deletions} lines.`;
+    ? `${snapshot.files.length} 个路径有改动${snapshot.truncated ? '（仅显示前 40 个）' : ''}：已暂存 ${snapshot.staged}，未暂存 ${snapshot.unstaged}，未跟踪 ${snapshot.untracked}；共 +${snapshot.additions} / -${snapshot.deletions} 行。`
+    : `${snapshot.files.length} changed path${snapshot.files.length === 1 && !snapshot.truncated ? '' : 's'}${snapshot.truncated ? ' (showing first 40)' : ''}${branch}: ${snapshot.staged} staged, ${snapshot.unstaged} unstaged, ${snapshot.untracked} untracked; +${snapshot.additions} / -${snapshot.deletions} lines.`;
   lines.push(counts);
   for (const file of snapshot.files) {
     const label = statusLabel(file, zh);

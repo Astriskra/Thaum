@@ -245,7 +245,7 @@ export function calcExpression(input: unknown): CalcShape | null {
   // Bare expression body: charset gate (letters, commas, paths, fullwidth
   // digits fail it), then the digit+operator requirement, then the date
   // check. A trailing percent sign is an operator too.
-  if (!/^[0-9+\-*/×÷−(). %^％]+$/.test(body)) return null;
+  if (!CALC_BODY_RE.test(body)) return null;
   if (!/[0-9]/.test(body)) return null;
   if (!/[+\-*/×÷−^%％]/.test(body)) return null;
   if (isDateLike(body)) return null;
@@ -311,6 +311,27 @@ function isDateLike(s: string): boolean {
  * input always yields the same text.
  */
 export function evaluateArithmeticExpr(shape: CalcShape): CalcResult {
+  const key = `${shape.expr}\u0000${shape.rhs ?? ''}\u0000${shape.equation ? '1' : '0'}`;
+  const hit = RESULT_CACHE.get(key);
+  if (hit) {
+    // Refresh recency on hit so the bounded cache is a true LRU.
+    RESULT_CACHE.delete(key);
+    RESULT_CACHE.set(key, hit);
+    return hit;
+  }
+  const result = evaluateArithmeticExprUncached(shape);
+  if (RESULT_CACHE.size >= RESULT_CACHE_MAX) {
+    const oldest = RESULT_CACHE.keys().next();
+    if (!oldest.done) RESULT_CACHE.delete(oldest.value);
+  }
+  RESULT_CACHE.set(key, result);
+  return result;
+}
+
+const RESULT_CACHE = new Map<string, CalcResult>();
+const RESULT_CACHE_MAX = 64;
+
+function evaluateArithmeticExprUncached(shape: CalcShape): CalcResult {
   if (shape.rhs !== null) {
     // An equation with a literal rhs. Evaluate the lhs and compare.
     const lhsRes = evaluateExprOnly(shape.expr);
@@ -352,7 +373,11 @@ const TOKEN_CACHE_MAX = 16;
 
 function tokenizeCached(expr: string): Tok[] | typeof LIMIT | typeof MALFORMED {
   const hit = TOKEN_CACHE.get(expr);
-  if (hit !== undefined) return hit;
+  if (hit !== undefined) {
+    TOKEN_CACHE.delete(expr);
+    TOKEN_CACHE.set(expr, hit);
+    return hit;
+  }
   const toks = tokenize(expr);
   if (TOKEN_CACHE.size >= TOKEN_CACHE_MAX) {
     const oldest = TOKEN_CACHE.keys().next();
@@ -362,9 +387,20 @@ function tokenizeCached(expr: string): Tok[] | typeof LIMIT | typeof MALFORMED {
   return toks;
 }
 
+const ECHO_CACHE = new WeakMap<Tok[], string>();
+
+function echoCached(toks: Tok[]): string {
+  let text = ECHO_CACHE.get(toks);
+  if (text === undefined) {
+    text = echo(toks);
+    ECHO_CACHE.set(toks, text);
+  }
+  return text;
+}
+
 function echoOf(expr: string): string {
   const toks = tokenizeCached(expr);
-  return toks === LIMIT || toks === MALFORMED || toks.length === 0 ? truncate(expr) : echo(toks);
+  return toks === LIMIT || toks === MALFORMED || toks.length === 0 ? truncate(expr) : echoCached(toks);
 }
 
 function evaluateExprOnly(expr: string): CalcResult & { value?: CalcValue | null } {
@@ -384,7 +420,7 @@ function evaluateExprOnly(expr: string): CalcResult & { value?: CalcValue | null
     return { ok: false, reason: 'limit', text: 'Arithmetic expression too large for bounded evaluation (operator, digit or depth limit).' };
   }
   if (parsed.err === 'div-by-zero') {
-    return { ok: false, reason: 'div-by-zero', text: `Undefined: division by zero in "${echo(toks)}".` };
+    return { ok: false, reason: 'div-by-zero', text: `Undefined: division by zero in "${echoCached(toks)}".` };
   }
   if (parsed.err === 'malformed') {
     return { ok: false, reason: 'malformed', text: `Malformed arithmetic expression: "${truncate(expr)}".` };
@@ -395,7 +431,7 @@ function evaluateExprOnly(expr: string): CalcResult & { value?: CalcValue | null
   if (!parsed.value) {
     return { ok: false, reason: 'malformed', text: `Malformed arithmetic expression: "${truncate(expr)}".` };
   }
-  return { ok: true, text: formatCanonical(echo(toks), parsed.value), value: parsed.value };
+  return { ok: true, text: formatCanonical(echoCached(toks), parsed.value), value: parsed.value };
 }
 
 function truncate(s: string, max = 80): string {
@@ -491,7 +527,11 @@ function tokenize(expr: string): Tok[] | typeof LIMIT | typeof MALFORMED {
 function bitLength(n: bigint): number {
   const v = n < 0n ? -n : n;
   if (v === 0n) return 1;
-  return v.toString(2).length;
+  // toString(16) is ~4x shorter than toString(2); clz32 recovers the
+  // leading-zero count of the top nibble.
+  const hex = v.toString(16);
+  const lead = parseInt(hex[0]!, 16);
+  return (hex.length - 1) * 4 + (32 - Math.clz32(lead));
 }
 
 /** Is this rational larger than the exact-arithmetic budget? */
@@ -551,9 +591,13 @@ function powR(base: CalcValue, exp: CalcValue): CalcValue | { err: ParseErr } {
   if (projected > MAX_VALUE_BITS) return { err: 'limit' };
   const num = base.num ** n;
   const den = base.den ** n;
-  const value = negative ? { num: den, den: num } : { num, den };
-  // Negative base with an odd/even exponent is already handled by `**`.
-  return reduce(value.num, value.den);
+  // `base` is kept in lowest terms everywhere, so num^n and den^n are already
+  // coprime: the gcd pass in `reduce` is pure cost on huge integers. Only the
+  // sign can drift (negative base + odd exponent, especially after inversion).
+  let outNum = negative ? den : num;
+  let outDen = negative ? num : den;
+  if (outDen < 0n) { outNum = -outNum; outDen = -outDen; }
+  return { num: outNum, den: outDen };
 }
 
 function parseNumber(v: string): CalcValue {

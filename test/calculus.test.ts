@@ -251,6 +251,22 @@ test('commutativity is proven for disjoint paths, never guessed', () => {
   assert.equal(commutes(near1, near2, state).status, 'unknown', 'overlapping spans are not independent');
 });
 
+test('commutativity content proof runs without @@ priors when anchors are unique and disjoint', () => {
+  const content = 'l1\nl2\nl3\nl4\nl5\nl6\n';
+  const state = baseState({ 'src/a.js': content });
+  const noPriorA = updateOp('src/a.js', ['l1'], ['L1'], null);
+  const noPriorB = updateOp('src/a.js', ['l6'], ['L6'], null);
+  assert.equal(commutes(noPriorA, noPriorB, state).status, 'proven');
+
+  const sameA = updateOp('src/a.js', ['l2'], ['L2'], null);
+  const sameB = updateOp('src/a.js', ['l2'], ['L2b'], null);
+  assert.equal(commutes(sameA, sameB, state).status, 'unknown', 'overlapping content is still unproven');
+
+  const dupA = updateOp('src/a.js', ['l1'], ['L1'], null);
+  const dupB = updateOp('src/a.js', ['l1\nl2'], ['L1'], null);
+  assert.equal(commutes(dupA, dupB, state).status, 'unknown', 'overlapping unique anchors are unproven');
+});
+
 function addOpB(): Op {
   return { kind: 'add', path: 'src/b.js', content: 'b\n' };
 }

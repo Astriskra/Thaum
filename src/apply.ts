@@ -36,6 +36,8 @@ import {
 } from './journal.js';
 
 const sha1 = (buf: unknown): string => createHash('sha1').update(buf as any).digest('hex');
+// One decoder for every read: TextDecoder with these options is stateless.
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 let txnSeq = 0;
 
 export type FileHashState =
@@ -142,12 +144,6 @@ function expectationMap(value: unknown): Map<string, string> {
   return out;
 }
 
-/** Layer the file's language profile onto a resolution policy. */
-function withProfilePolicy(policy: ResolvePolicy, path: string, text: string, opts: Opts): ResolvePolicy {
-  const profile = detectProfile(path, text, opts);
-  return profile ? { ...policy, profile } : policy;
-}
-
 /**
  * Resolve a repo-relative path and refuse anything that escapes the root,
  * including through a symlinked ancestor.
@@ -202,8 +198,13 @@ export interface ReadText {
 }
 
 function detectEol(text: string): string {
-  const crlf = (text.match(/\r\n/g) || []).length;
-  const lf = (text.match(/\n/g) || []).length - crlf;
+  let crlf = 0;
+  let lf = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) !== 10) continue;
+    if (i > 0 && text.charCodeAt(i - 1) === 13) crlf += 1;
+    else lf += 1;
+  }
   return crlf > 0 && crlf >= lf ? '\r\n' : '\n';
 }
 
@@ -212,7 +213,7 @@ function readTextFile(abs: string): ReadText {
   if (buf.includes(0)) return { binary: true, buf };
   let decoded: string;
   try {
-    decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf);
+    decoded = UTF8_DECODER.decode(buf);
   } catch {
     return { binary: true, buf, invalidUtf8: true };
   }
@@ -1412,15 +1413,18 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
         const mode = modeNumber(op.modeChange.new);
         if (mode != null && mode !== st.mode) { st.mode = mode; modeChanged = true; mark(st); }
       }
+      // Index and language profile are per text version, not per hunk: a new
+      // FileIndex is only needed after a hunk actually changed the text.
+      let index = indexOf(text);
+      let profile = detectProfile(op.path ?? '', text, opts);
       for (const h of op.hunks || []) {
-        const index = indexOf(text);
         const policy: ResolvePolicy = {
           ...(fuzzy ? { fuzzy: true } : {}),
           ...(Number.isFinite(h.startOld) ? { startOld: Number(h.startOld) } : {}),
           replaceAll: op.replaceAll === true,
+          ...(profile ? { profile } : {}),
         };
-        const withProfile = withProfilePolicy(policy, op.path ?? '', text, opts);
-        const res = resolveHunk(index, h, withProfile);
+        const res = resolveHunk(index, h, policy);
         const out = applyResolution(index, res, { replaceAll: op.replaceAll === true });
         if (!out.ok) {
           if (res.kind === 'ambiguous') {
@@ -1436,8 +1440,12 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
           }
           continue;
         }
-        if (out.changed) { text = out.text; changed += 1; }
-        else {
+        if (out.changed) {
+          text = out.text;
+          changed += 1;
+          index = indexOf(text);
+          profile = detectProfile(op.path ?? '', text, opts);
+        } else {
           already += 1;
           if (res.kind === 'already-applied') {
             results.push({ kind: 'update', path: op.path, action: 'already-applied' });
@@ -1603,10 +1611,15 @@ interface PlanRow {
     // permission, a name collision) leaves the tree exactly as it was instead of
     // half-applied.
     const staged = [];
+    const ensuredDirs = new Set<string>();
     try {
       for (const p of plan) {
         if (!p.nextBuf || p.symlinkTarget !== undefined) continue;
-        mkdirSync(dirname(p.target) || '.', { recursive: true });
+        const dir = dirname(p.target) || '.';
+        if (!ensuredDirs.has(dir)) {
+          mkdirSync(dir, { recursive: true });
+          ensuredDirs.add(dir);
+        }
         const tmp = `${p.target}.thaum-${process.pid}-${Date.now()}.tmp`;
         p.tmp = tmp;
         // Stage with the mode the file already had, and fsync before the rename:
@@ -1694,6 +1707,16 @@ interface PlanRow {
         if (p.st.mode != null) {
           try { chmodSync(p.target, p.st.mode); } catch { /* chmod is best-effort on some filesystems */ }
         }
+      }
+      // Durability of the renames above: fsync each directory once, not each
+      // file. N files in one directory share one directory-entry update.
+      const dirs = new Set<string>();
+      for (const p of plan) dirs.add(dirname(p.target) || '.');
+      for (const dir of dirs) {
+        try {
+          const fd = openSync(dir, 'r');
+          try { fsyncSync(fd); } finally { closeSync(fd); }
+        } catch { /* directory fsync is best effort on some platforms */ }
       }
       appendTxnState(rootAbs, txn, 'committed');
     } catch (err) {

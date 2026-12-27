@@ -212,6 +212,9 @@ test('calc: integer powers are exact and bounded', () => {
   assert.equal(calc('2^3^2'), '2 ^ 3 ^ 2 = 512');
   assert.equal(calc('-2^2'), '-2 ^ 2 = -4');
   assert.equal(calc('2^-2'), '2 ^ -2 = 1/4 (0.25)');
+  assert.equal(calc('(-2)^-3'), '(-2) ^ -3 = -1/8 (-0.125)');
+  assert.equal(calc('(-2)^-2'), '(-2) ^ -2 = 1/4 (0.25)');
+  assert.equal(calc('(123456789^50)^3'), calc('(123456789^50)^3'));
   const nonInt = evaluateArithmeticExpr(calcExpression('2^0.5')!);
   assert.equal(nonInt.ok, false);
   if (!nonInt.ok) assert.equal(nonInt.reason, 'unsupported');

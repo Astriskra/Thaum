@@ -106,6 +106,8 @@ interface GutterTally {
   prev: number;
   monotonic: boolean;
   first: boolean;
+  /** Per line: matched prefix length, or -1 when this dialect did not match. */
+  lens: Int32Array;
 }
 
 /**
@@ -119,17 +121,20 @@ interface GutterTally {
  * starts with a miss can still reach 80% coverage by the end; killing it early
  * on the ratio seen so far would reject text the old code stripped correctly.
  */
-function numberedForm(lines: readonly string[]): Gutter | null {
+function numberedForm(lines: readonly string[]): { gutter: Gutter; lens: Int32Array } | null {
   const taps: GutterTally[] = GUTTERS.map((gutter) => ({
     gutter, hits: 0, total: 0, prev: 0, monotonic: true, first: true,
+    lens: new Int32Array(lines.length).fill(-1),
   }));
-  for (const line of lines) {
+  for (let li = 0; li < lines.length; li += 1) {
+    const line = lines[li]!;
     if (!line.trim()) continue;
     for (const tap of taps) {
       tap.total += 1;
       const m = tap.gutter.re.exec(line);
       if (!m) continue;
       tap.hits += 1;
+      tap.lens[li] = m[0].length;
       const n = Number(m[1]);
       if (!tap.first && n !== tap.prev + 1) tap.monotonic = false;
       tap.first = false;
@@ -138,7 +143,7 @@ function numberedForm(lines: readonly string[]): Gutter | null {
   }
   for (const tap of taps) {
     if (tap.total === 0) continue;
-    if (tap.hits / tap.total >= 0.8 && tap.monotonic) return tap.gutter;
+    if (tap.hits / tap.total >= 0.8 && tap.monotonic) return { gutter: tap.gutter, lens: tap.lens };
   }
   return null;
 }
@@ -151,12 +156,14 @@ function numberedForm(lines: readonly string[]): Gutter | null {
 export function stripLineNumbers(text: unknown): string | null {
   const raw = String(text ?? '');
   const lines = raw.split('\n');
-  const gutter = numberedForm(lines);
-  if (!gutter) return null;
+  const verdict = numberedForm(lines);
+  if (!verdict) return null;
+  const { lens } = verdict;
   const out = new Array<string>(lines.length);
   for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    out[i] = gutter.re.test(line) ? line.replace(gutter.re, '') : line;
+    const line = lines[i]!;
+    const n = lens[i]!;
+    out[i] = n >= 0 ? line.slice(n) : line;
   }
   return out.join('\n');
 }
@@ -245,11 +252,17 @@ function pickText(
 }
 
 /** Build the policy for one path from the ambient options. */
-function policyForPath(path: string, text: string, opts: Opts, extra: Partial<ResolvePolicy> = {}): ResolvePolicy {
-  const profile = detectProfile(path, text, opts);
+function policyForPath(
+  path: string,
+  text: string,
+  opts: Opts,
+  extra: Partial<ResolvePolicy> = {},
+  profile?: ReturnType<typeof detectProfile>,
+): ResolvePolicy {
+  const p = profile === undefined ? detectProfile(path, text, opts) : profile;
   return {
     ...extra,
-    ...(profile ? { profile } : {}),
+    ...(p ? { profile: p } : {}),
     ...(opts.fuzzy ? { fuzzy: true } : {}),
     ...(opts.unify === false ? { unify: false } : {}),
     ...(Number.isFinite(opts.maxContext) ? { maxContext: Number(opts.maxContext) } : {}),
@@ -273,6 +286,11 @@ export function anchorOps(ops: readonly Op[], fileTexts: FileTexts, opts: Opts =
   const warnings: string[] = [];
   const out: Op[] = [];
   const refused: Array<{ path: string; reason: string }> = [];
+  // Indexes are per candidate text, and every op on the same path reads the
+  // same texts: build each path's indexes once for the whole plan instead of
+  // once per op (O(paths x files) instead of O(ops x files)).
+  const indexCache = new Map<string, Array<{ text: string; index: FileIndex }>>();
+  const profileCache = new Map<string, ReturnType<typeof detectProfile>>();
   for (const op of ops || []) {
     if (op.kind !== 'update' || !Array.isArray(op.hunks)) { out.push(op); continue; }
     // A pathless hunk has no read to anchor against, so nothing is looked up.
@@ -282,7 +300,6 @@ export function anchorOps(ops: readonly Op[], fileTexts: FileTexts, opts: Opts =
     // Pre-images of this path from the journal: the three-way base for merging a
     // paste that is older than the file. Absent unless the caller supplies them.
     const bases = textsFor(opts.bases, path).filter((t) => !isTruncated(t));
-    const profile = detectProfile(path, texts[0] || '', opts);
     if (!texts.length) {
       // No read at all is fine — the harness's own edit tool will check the
       // oldString. A read that came back cut off is not: anchoring against the
@@ -296,9 +313,17 @@ export function anchorOps(ops: readonly Op[], fileTexts: FileTexts, opts: Opts =
       continue;
     }
 
-    // One index per candidate read for the whole operation.
-    const candidates = texts.map((text) => ({ text, index: indexOf(text) }));
-    const primary = candidates[0].index;
+    let candidates = indexCache.get(path);
+    if (!candidates) {
+      candidates = texts.map((text) => ({ text, index: indexOf(text) }));
+      indexCache.set(path, candidates);
+    }
+    const primary = candidates[0]!.index;
+    let profile = profileCache.get(path);
+    if (!profileCache.has(path)) {
+      profile = detectProfile(path, texts[0] || '', opts);
+      profileCache.set(path, profile);
+    }
     const hunks: Hunk[] = [];
     for (const h of op.hunks) {
       const old = hunkOld(h);
@@ -309,7 +334,7 @@ export function anchorOps(ops: readonly Op[], fileTexts: FileTexts, opts: Opts =
         bases,
         ...(Number.isFinite(h.startOld) ? { startOld: Number(h.startOld) } : {}),
       };
-      const basePolicy = policyForPath(path, texts[0], opts, extra);
+      const basePolicy = policyForPath(path, texts[0], opts, extra, profile);
 
       let index = primary;
       let policy = basePolicy;
@@ -487,7 +512,6 @@ export function verifyOps(ops: readonly Op[], fileTexts: FileTexts, opts: Opts =
     // that verification is not allowed to see reads as "newString missing", and
     // a verifier that false-fails trains everyone to ignore it.
     const local: Opts = { ...opts, ...(profile ? { profile } : {}) };
-    const policy = policyForPath(path, texts[0] || '', opts);
     const indexes = texts.map((t) => indexOf(t));
 
     const presence = () => {
@@ -548,9 +572,6 @@ export function verifyOps(ops: readonly Op[], fileTexts: FileTexts, opts: Opts =
 
     const p = presence();
     if (p.ok) { confirmed.push(path); if (p.already) applied.push(path); }
-    // `policy` and `presence` share the same locate options; keeping the binding
-    // makes that explicit for the next reader.
-    void policy;
   }
   return { problems, confirmed, applied };
 }
@@ -575,14 +596,14 @@ export function applyOpsToText(fileText: unknown, ops: readonly Op[], opts: Opts
   for (const op of ops || []) {
     if (op.kind !== 'update') continue;
     const path = op.path ?? '';
-    const profile = detectProfile(path, text, opts);
-    const local: Opts = { ...opts, ...(profile ? { profile } : {}) };
+    let profile = detectProfile(path, text, opts);
+    let local: Opts = { ...opts, ...(profile ? { profile } : {}) };
     let index = indexOf(text);
     for (const h of op.hunks || []) {
       const policy = policyForPath(path, index.text, local, {
         ...(Number.isFinite(h.startOld) ? { startOld: Number(h.startOld) } : {}),
         replaceAll: op.replaceAll === true,
-      });
+      }, profile);
       const res = resolveHunk(index, h, policy);
       const out = applyResolution(index, res, { replaceAll: op.replaceAll === true });
       if (!out.ok) {
@@ -596,6 +617,8 @@ export function applyOpsToText(fileText: unknown, ops: readonly Op[], opts: Opts
       if (out.text !== index.text) {
         text = out.text;
         index = indexOf(text);
+        profile = detectProfile(path, text, opts);
+        local = { ...opts, ...(profile ? { profile } : {}) };
       }
     }
   }

@@ -108,10 +108,22 @@ test('D21: commutes locates every active hunk, not just the last', () => {
   assert.equal(commutes(twoHunks, otherFar, stateOf({ 'a.js': file })).status, 'proven');
 });
 
-test('D21: a hunk without a line prior still blocks the claim', () => {
+test('D21: a hunk without a line prior is proven when unique content offsets are disjoint', () => {
+  const state = stateOf({ 'a.js': 'one\ntwo\nthree\nfour\nfive\n' });
   const noPrior: Op = update('a.js', ['one'], ['ONE'], null);
   const other: Op = update('a.js', ['five'], ['5'], 5);
-  assert.equal(commutes(noPrior, other, stateOf({ 'a.js': 'one\ntwo\nthree\nfour\nfive\n' })).status, 'unknown');
+  assert.equal(commutes(noPrior, other, state).status, 'proven');
+
+  // A region that is not unique still blocks the claim.
+  const ambiguous: Op = {
+    kind: 'update', path: 'a.js',
+    hunks: [{
+      header: null, startOld: null, startNew: null,
+      changes: [{ type: 'del', text: 'two' }, { type: 'add', text: 'TWO' }],
+    }],
+  };
+  const overlapping: Op = update('a.js', ['two'], ['2'], null);
+  assert.equal(commutes(ambiguous, overlapping, state).status, 'unknown');
 });
 
 test('an insert-only hunk has no fixed span to commute', () => {

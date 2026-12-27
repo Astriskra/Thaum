@@ -14,8 +14,7 @@
 
 import { createHash } from 'node:crypto';
 import { hunkOld, hunkNew } from './diff-parser.js';
-import { locate } from './anchors.js';
-import { indexOf } from './file-index.js';
+import { locateIn, indexOf } from './file-index.js';
 import { resolveHunk, type ResolvePolicy } from './hunk-resolution.js';
 import { detectProfile } from './lang-profile.js';
 import { reverseHunks } from './reverse.js';
@@ -57,12 +56,31 @@ function lookup<K, V>(source: Record<string, V> | Map<string, V> | null | undefi
     : { hit: false };
 }
 
+const digestMemo = new WeakMap<object, Map<string, { text: string; digest: string }>>();
+
 export function snapshotOf(state: CalculusState | undefined, path: string): Snapshot {
-  const files = lookup(state?.files, path);
+  const filesSource = state?.files;
+  const files = lookup(filesSource, path);
   if (files.hit) {
     const value = files.value;
     if (value === null) return { known: true, exists: false };
-    if (typeof value === 'string') return { known: true, exists: true, text: value, digest: sha256(value) };
+    if (typeof value === 'string') {
+      if (filesSource && typeof filesSource === 'object') {
+        let memo = digestMemo.get(filesSource);
+        if (!memo) { memo = new Map(); digestMemo.set(filesSource, memo); }
+        const hit = memo.get(path);
+        if (hit && hit.text === value) {
+          return { known: true, exists: true, text: value, digest: hit.digest };
+        }
+      }
+      const digest = sha256(value);
+      if (filesSource && typeof filesSource === 'object') {
+        let memo = digestMemo.get(filesSource);
+        if (!memo) { memo = new Map(); digestMemo.set(filesSource, memo); }
+        memo.set(path, { text: value, digest });
+      }
+      return { known: true, exists: true, text: value, digest };
+    }
     return { known: false, exists: false };
   }
   const hashes = lookup(state?.hashes, path);
@@ -400,8 +418,6 @@ export function commutes(a: Op, b: Op, state?: CalculusState): Claim<boolean> {
       });
     const spansA = spansOf(ha);
     const spansB = spansOf(hb);
-    // A no-op update touches nothing; otherwise every active hunk needs a line
-    // prior — a null span is an unknown region, not an empty one.
     const noopA = ha.every((h) => h.old === h.next);
     const noopB = hb.every((h) => h.old === h.next);
     if (noopA || noopB) {
@@ -411,14 +427,16 @@ export function commutes(a: Op, b: Op, state?: CalculusState): Claim<boolean> {
         note: 'a no-op update touches nothing',
       }], { about });
     }
-    if (spansA.some((s) => s === null) || spansB.some((s) => s === null)) {
-      return unknown(`an update on ${overlap[0]} has a hunk without an @@ line prior, so its affected region is not fixed`, { about });
-    }
+    // Line spans are the cheapest evidence, but a hunk without an @@ prior is
+    // not a dead end: the content proof below (unique location + disjoint
+    // offsets) is the real evidence, and the line spans only short-circuit it.
     const activeA = spansA.filter((s): s is [number, number] => s !== null);
     const activeB = spansB.filter((s): s is [number, number] => s !== null);
-    const disjoint = activeA.every(([a0, a1]) => activeB.every(([b0, b1]) => a1 < b0 || b1 < a0));
-    if (!disjoint) {
-      return unknown(`the updates touch overlapping line spans on ${overlap[0]}`, { about });
+    if (activeA.length && activeB.length) {
+      const disjoint = activeA.every(([a0, a1]) => activeB.every(([b0, b1]) => a1 < b0 || b1 < a0));
+      if (!disjoint) {
+        return unknown(`the updates touch overlapping line spans on ${overlap[0]}`, { about });
+      }
     }
     // Line spans are only meaningful against the same snapshot, and an update
     // that changes line count could shift a later line-addressed hunk. Prove
@@ -431,11 +449,12 @@ export function commutes(a: Op, b: Op, state?: CalculusState): Claim<boolean> {
     }
     // Every *active* hunk has to locate, not just the last one: overwriting a
     // single offset per side made this check meaningless for multi-hunk updates.
+    const snapIndex = indexOf(snap.text as string);
     const offsetsOf = (hs: HunkText[]): number[] | null => {
       const out: number[] = [];
       for (const h of hs) {
         if (!h.old || h.old === h.next) continue;
-        const loc = locate(snap.text as string, h.old, { unify: false, fuzzy: false });
+        const loc = locateIn(snapIndex, h.old, { unify: false, fuzzy: false });
         if (loc.count !== 1 || loc.indices.length !== 1) return null;
         out.push(loc.indices[0]);
       }
@@ -452,7 +471,7 @@ export function commutes(a: Op, b: Op, state?: CalculusState): Claim<boolean> {
         kind: 'disjoint-ranges',
         id: path,
         digest: snap.digest,
-        note: 'the @@ line spans are disjoint and both old texts locate uniquely in the snapshot',
+        note: 'both old texts locate uniquely in the snapshot and their offsets are disjoint',
       }], { about });
     }
     return unknown(`the updates on ${path} could touch the same region`, { about });
@@ -563,7 +582,8 @@ export function compose(a: Op, b: Op, state?: CalculusState): ComposeResult {
           if (firstA >= 0 && (firstB < 0 || firstB >= firstA)) {
             // Also require A itself to occur only once (both updates are
             // first-occurrence replacements, so uniqueness makes the identity exact).
-            const aCount = locate(before, ra.old, { unify: false, fuzzy: false }).count;
+            const beforeIndex = indexOf(before);
+            const aCount = locateIn(beforeIndex, ra.old, { unify: false, fuzzy: false }).count;
             if (aCount === 1) {
               const reducedHunk: Hunk = {
                 ...ua.hunks[0],
