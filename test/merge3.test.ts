@@ -47,3 +47,13 @@ test('a one-sided change is taken as-is from whichever side moved', () => {
   assert.equal(theirsChanged.ok, true);
   assert.equal(theirsChanged.text, 'a\nB\n');
 });
+
+test('a large one-sided insertion merges without exceeding the argument limit', () => {
+  const base = 'start\nend';
+  const inserted = 'x\n'.repeat(200_000);
+  const ours = 'start\n' + inserted + 'end';
+  const merged = merge3(base, ours, base);
+  assert.equal(merged.ok, true);
+  assert.equal(merged.conflicts, 0);
+  assert.equal(merged.text, ours);
+});
