@@ -216,7 +216,8 @@ export function merge3(
   const emit = (bEnd: number, oEnd: number, tEnd: number) => {
     const res = resolveChunk(base.slice(b, bEnd), ours.slice(o, oEnd), theirs.slice(t, tEnd), labels);
     if (res.conflict) conflicts += 1;
-    out.push(...res.lines);
+    // A large chunk can exceed the engine's call-argument limit if spread into push().
+    for (const line of res.lines) out.push(line);
     b = bEnd;
     o = oEnd;
     t = tEnd;
