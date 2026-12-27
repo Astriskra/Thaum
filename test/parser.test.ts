@@ -37,6 +37,36 @@ test('unified diff with two hunks -> one update op, exact old/new strings', () =
   assert.equal(hunkOld(hunksOf(ops[0])[1]), 'function f() {\n  return 1;\n}');
 });
 
+test('unified hunks retain header-shaped changes and stop at the next file', () => {
+  const diff = [
+    '--- a/notes.txt',
+    '+++ b/notes.txt',
+    '@@ -1,2 +1,2 @@',
+    ' context',
+    '--- old comment',
+    '+++ new comment',
+    '--- a/next.txt',
+    '+++ b/next.txt',
+    '@@ -1 +1 @@',
+    '-before',
+    '+after',
+  ].join('\n');
+
+  const { ops, warnings } = parseAny(diff);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(ops.map((op) => op.path), ['notes.txt', 'next.txt']);
+  assert.equal(hunkOld(hunksOf(ops[0])[0]), 'context\n-- old comment');
+  assert.equal(hunkNew(hunksOf(ops[0])[0]), 'context\n++ new comment');
+  assert.equal(hunkNew(hunksOf(ops[1])[0]), 'after');
+});
+
+test('a header-shaped insertion cannot change the target of a zero-context hunk', () => {
+  const { ops } = parseAny('--- a/count.c\n+++ b/count.c\n@@ -0,0 +1 @@\n+++ count;');
+  assert.equal(ops.length, 1);
+  assert.equal(ops[0].path, 'count.c');
+  assert.equal(hunkNew(hunksOf(ops[0])[0]), '++ count;');
+});
+
 test('a hunk body stops at the header counts; trailing prose is not context', () => {
   // Absorbing the tail used to append text the file never had to oldString, so
   // a correct hunk came back from the harness as "could not find oldString".
