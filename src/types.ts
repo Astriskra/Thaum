@@ -482,6 +482,10 @@ export interface Opts extends Record<string, any> {
   _?: string[];
   dryRun?: boolean;
   json?: boolean;
+  /** Recover: select a specific journal transaction instead of the latest. */
+  txn?: string;
+  /** Recover: complete recorded post-images instead of rolling back. */
+  rollForward?: boolean;
   printDiff?: boolean;
   printConfig?: boolean;
   version?: boolean;

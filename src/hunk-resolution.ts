@@ -400,6 +400,9 @@ export function resolveHunk(index: FileIndex, hunk: Hunk, policy: ResolvePolicy 
 
   const opts = locateOpts(policy);
   const loc = locateIn(index, old, opts);
+  if (policy.replaceAll === true && (loc.count > 1 || (loc.candidates ?? 0) > 1)) {
+    return { kind: 'exact', rewrite: { changes: hunk.changes, old, new: want, unique: false }, loc, replaceAll: true };
+  }
 
   if (loc.count === 1) {
     const rewrite: Rewrite = {

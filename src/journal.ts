@@ -161,25 +161,91 @@ function readLines(
 /**
  * Read the whole journal: sealed segments oldest first, then the active file.
  * Bad lines are collected in `errors` and the rest are returned.
+ *
+ * Parsed results are cached by file signature; callers get fresh top-level
+ * containers so one caller cannot mutate another's snapshot.
  */
+interface JournalReadCacheEntry {
+  sig: string;
+  read: JournalRead;
+}
+const journalReadCache = new Map<string, JournalReadCacheEntry>();
+const JOURNAL_READ_CACHE_LIMIT = 16;
+
 export function readJournal(root: string): JournalRead {
+  const dir = journalDir(root);
+  const candidates = [...segmentFiles(root), join(dir, ACTIVE)];
+  const sig = candidates.map((file) => `${file}:${fileStamp(file)}`).join('|');
+  const cacheKey = `${resolve(root)}|${dir}`;
+  const cached = journalReadCache.get(cacheKey);
+  if (cached && cached.sig === sig) {
+    return {
+      entries: [...cached.read.entries],
+      errors: [...cached.read.errors],
+      truncatedTail: cached.read.truncatedTail,
+      files: [...cached.read.files],
+    };
+  }
   const entries: JournalRow[] = [];
   const errors: JournalRead['errors'] = [];
   const files: string[] = [];
   let truncatedTail = false;
-  for (const file of [...segmentFiles(root), join(journalDir(root), ACTIVE)]) {
+  for (const file of candidates) {
     if (!existsSync(file)) continue;
     files.push(file);
     const isActive = file.endsWith(ACTIVE) && !file.includes(SEGMENTS);
     const tail = readLines(file, entries, errors, { tailMayBeTruncated: isActive });
     if (tail) truncatedTail = true;
   }
+  const read: JournalRead = {
+    entries: [...entries],
+    errors: [...errors],
+    truncatedTail,
+    files: [...files],
+  };
+  if (!journalReadCache.has(cacheKey) && journalReadCache.size >= JOURNAL_READ_CACHE_LIMIT) {
+    const oldest = journalReadCache.keys().next().value as string | undefined;
+    if (oldest != null) journalReadCache.delete(oldest);
+  }
+  journalReadCache.set(cacheKey, { sig, read });
   return { entries, errors, truncatedTail, files };
 }
 
 /** Backwards-compatible accessor: the rows, as before. */
 export function journalEntries(root: string): JournalRow[] {
   return readJournal(root).entries;
+}
+
+/**
+ * Visit journal rows newest-first without parsing sealed history that is not
+ * needed. `visit` may return false to stop early. Unreadable files or malformed
+ * lines are skipped here just as callers like preImages historically ignored
+ * journal read errors; chain verification still belongs to readJournal/audit.
+ */
+export function scanJournalRowsReverse(root: string, visit: (row: JournalRow) => boolean | void): void {
+  const files = [join(journalDir(root), ACTIVE), ...segmentFiles(root).reverse()];
+  for (const file of files) {
+    if (!existsSync(file)) continue;
+    let raw: string;
+    try {
+      raw = readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    const lines = raw.split('\n');
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const text = lines[i];
+      if (!text) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        continue;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      if (visit(parsed as JournalRow) === false) return;
+    }
+  }
 }
 
 export function readHead(root: string): JournalHead | null {
@@ -267,8 +333,8 @@ export interface AuditResult {
 }
 
 /** Walk the journal and check every link in the hash chain. */
-export function auditJournal(root: string): AuditResult {
-  const read = readJournal(root);
+export function auditJournal(root: string, preloaded?: JournalRead): AuditResult {
+  const read = preloaded ?? readJournal(root);
   if (read.errors.length) {
     // A journal we cannot fully read is not a journal that verifies. Reporting
     // `ok: true` for the rows that happened to parse is the failure mode this
@@ -310,36 +376,83 @@ export function auditJournal(root: string): AuditResult {
   };
 }
 
+/** Stat signature of one file, or `absent` when it does not exist. */
+function fileStamp(file: string): string {
+  try {
+    const s = statSync(file);
+    return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
+  } catch {
+    return 'absent';
+  }
+}
+
+/**
+ * Cheap change detector for everything a journal scan depends on: the active
+ * file, sealed segments, and the transaction-state sidecar. Used by callers
+ * that cache derived scans (preImages); content is still re-read whenever any
+ * of these files changes.
+ */
+export function journalSignature(root: string): string {
+  const dir = journalDir(root);
+  const files = [
+    ...segmentFiles(root),
+    join(dir, ACTIVE),
+    join(dir, 'txns.jsonl'),
+  ];
+  return files.map((file) => `${file}:${fileStamp(file)}`).join('|');
+}
+
 /**
  * The transaction that already applied this ops hash, from the small side index.
  *
  * Reading `idem.jsonl` costs a fraction of re-reading every journal row (whose
- * payloads carry whole patches) and is what keeps a retried patch cheap.
+ * payloads carry whole patches) and is what keeps a retried patch cheap. Its
+ * parsed map is cached by file signature, so repeated lookups do not re-read or
+ * re-parse the growing index.
  */
+interface IdemCacheEntry {
+  sig: string;
+  map: Map<string, { txn: string; seq: number }>;
+}
+const idemCache = new Map<string, IdemCacheEntry>();
+const IDEM_CACHE_LIMIT = 16;
+
 export function lookupIdem(root: string, idem: string): { txn: string; seq: number } | null {
   if (!idem) return null;
   const file = join(journalDir(root), IDEM);
-  if (!existsSync(file)) return null;
-  let raw: string;
-  try {
-    raw = readFileSync(file, 'utf8');
-  } catch {
-    return null;
-  }
-  let seq = -1;
-  let found: string | null = null;
-  for (const line of raw.split('\n')) {
-    if (!line) continue;
-    seq += 1;
+  const sig = fileStamp(file);
+  if (sig === 'absent') return null;
+  let cached = idemCache.get(root);
+  if (!cached || cached.sig !== sig) {
+    let raw: string;
     try {
-      const row = JSON.parse(line);
-      if (row && row.idem === idem) found = String(row.txn ?? '');
+      raw = readFileSync(file, 'utf8');
     } catch {
-      // A damaged index line only costs a miss; the journal itself is the truth
-      // and `replayOf` falls back to scanning it.
+      return null;
     }
+    const map = new Map<string, { txn: string; seq: number }>();
+    let seq = -1;
+    for (const line of raw.split('\n')) {
+      if (!line) continue;
+      seq += 1;
+      try {
+        const row = JSON.parse(line);
+        if (row && typeof row.idem === 'string') {
+          map.set(row.idem, { txn: String(row.txn ?? ''), seq });
+        }
+      } catch {
+        // A damaged index line only costs a miss; the journal itself is the truth
+        // and `replayOf` falls back to scanning it.
+      }
+    }
+    cached = { sig, map };
+    if (!idemCache.has(root) && idemCache.size >= IDEM_CACHE_LIMIT) {
+      const oldest = idemCache.keys().next().value as string | undefined;
+      if (oldest != null) idemCache.delete(oldest);
+    }
+    idemCache.set(root, cached);
   }
-  return found == null ? null : { txn: found, seq };
+  return cached.map.get(idem) ?? null;
 }
 
 /** Record an idem -> txn mapping in the side index. */
@@ -348,6 +461,7 @@ export function recordIdem(root: string, idem: string, txn: string): void {
   const dir = journalDir(root);
   mkdirSync(dir, { recursive: true });
   appendDurable(join(dir, IDEM), `${JSON.stringify({ idem, txn, at: new Date().toISOString() })}\n`);
+  idemCache.delete(root);
 }
 
 /** Total rows recorded, without parsing them (the head file, else a read). */

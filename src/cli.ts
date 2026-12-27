@@ -8,7 +8,7 @@
 //                          [--print-diff] [--json] [--force]
 //   thaum reverse patch.diff [--json]
 //   thaum undo [--apply] [--root .] [--json]
-//   thaum recover [--root .]
+//   thaum recover [--txn <id>] [--roll-forward] [--force] [--root .]
 //   thaum normalize messy.txt [--explain]
 //   thaum parse patch.diff [--explain] [--json]
 //   thaum review patch.diff [--json]
@@ -72,7 +72,8 @@ usage:
   thaum apply <file|-> [options]          parse, review and apply a diff on disk
   thaum reverse <file|->                  print the reverse patch
   thaum undo [--apply]                    invert the last confirmed patch
-  thaum recover [--force]                 restore the last apply (refuses to clobber newer work)
+  thaum recover [--txn <id>] [--roll-forward] [--force]
+                                          recover the last/selected apply (rollback by default; --roll-forward completes post-state)
   thaum audit                             verify the journal and metrics hash chains
   thaum replay                            re-derive every journaled edit from its backup
   thaum stats [--json]                    show the local metrics ledger summary
@@ -154,6 +155,8 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (a === '--actor') opts.actor = value();
     else if (a === '--request') opts.request = value();
     else if (a === '--session') opts.sessionId = value();
+    else if (a === '--txn') opts.txn = value();
+    else if (a === '--roll-forward' || a === '--forward') opts.rollForward = true;
     else if (a === '--kind') opts.kind = value();
     else if (a === '--scope') opts.scope = value();
     else if (a === '--value') opts.value = value();
@@ -443,18 +446,24 @@ function cmdUndo(opts: ParsedArgs) {
 
 function cmdRecover(opts: ParsedArgs) {
   const root = opts.root || process.cwd();
-  // `recover --force` is the deliberate rollback: it restores pre-images even
-  // when the file moved since the transaction that would be undone.
-  const result = recoverLast(root, { force: opts.force === true });
+  // Default recovery rolls back pre-images; --force allows clobbering newer
+  // work, --txn selects an older transaction, and --roll-forward completes the
+  // recorded post-state instead.
+  const result = recoverLast(root, {
+    force: opts.force === true,
+    ...(opts.txn == null ? {} : { txn: String(opts.txn) }),
+    rollForward: opts.rollForward === true,
+  });
   if (opts.json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } else {
     for (const r of result.results) process.stdout.write(`  ${r.action} ${r.path}\n`);
     for (const d of result.drift) {
-      process.stdout.write(`  drift ${d.path}: the journal recorded ${d.expected ?? '(absent)'}, the file is ${d.actual ?? '(absent)'}\n`);
+      const why = d.unreadable ? `unreadable (${d.unreadable})` : `the journal recorded ${d.expected ?? '(absent)'}, the file is ${d.actual ?? '(absent)'}`;
+      process.stdout.write(`  drift ${d.path}: ${why}\n`);
     }
     for (const e of result.errors) process.stderr.write(`error: ${e}\n`);
-    process.stdout.write(`recovered ${result.restored} file(s)${result.txn ? ` from transaction ${result.txn}` : ''}${result.forced ? ' (forced)' : ''}\n`);
+    process.stdout.write(`recovered ${result.restored} file(s)${result.txn ? ` from transaction ${result.txn}` : ''}${result.rollForward ? ' (rolled forward)' : ''}${result.forced ? ' (forced)' : ''}\n`);
   }
   if (result.errors.length) process.exit(1);
 }

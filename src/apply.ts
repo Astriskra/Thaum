@@ -15,8 +15,10 @@
 import {
   readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, renameSync,
   chmodSync, realpathSync, unlinkSync, linkSync, lstatSync, openSync, fsyncSync, closeSync,
+  readlinkSync, symlinkSync, statSync,
 } from 'node:fs';
-import { resolve, dirname, relative, isAbsolute, basename, join } from 'node:path';
+import { resolve, dirname, relative, isAbsolute, basename, join, sep } from 'node:path';
+import { uptime as osUptime } from 'node:os';
 import { createHash } from 'node:crypto';
 import { applyOpsToText } from './anchors.js';
 import { indexOf } from './file-index.js';
@@ -29,19 +31,40 @@ import {
 } from './file-role.js';
 import { reviewOps } from './review.js';
 import {
-  journalDir, journalEntries, auditJournal, readJournal, appendJournal, lookupIdem, recordIdem,
+  journalDir, journalEntries, auditJournal, readJournal, appendJournal, lookupIdem, recordIdem, journalSignature,
+  scanJournalRowsReverse,
 } from './journal.js';
 
 const sha1 = (buf: unknown): string => createHash('sha1').update(buf as any).digest('hex');
 let txnSeq = 0;
 
-/** sha1 of a file's bytes, or null when it does not exist. */
-export function fileHash(abs: string): string | null {
+export type FileHashState =
+  | { status: 'present'; hash: string }
+  | { status: 'absent' }
+  | { status: 'unreadable'; code: string; message: string };
+
+/**
+ * Read a file's hash without conflating absence with permission/IO errors.
+ * `ENOENT`/`ENOTDIR` means absent; EACCES/EISDIR/other errors are unreadable.
+ */
+export function fileHashState(abs: string): FileHashState {
   try {
-    return sha1(readFileSync(abs));
-  } catch {
-    return null;
+    return { status: 'present', hash: sha1(readFileSync(abs)) };
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException;
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return { status: 'absent' };
+    return { status: 'unreadable', code: e.code || 'ERROR', message: e.message };
   }
+}
+
+/** sha1 of a file's bytes, or null when it does not exist. Throws on unreadable. */
+export function fileHash(abs: string): string | null {
+  const state = fileHashState(abs);
+  if (state.status === 'present') return state.hash;
+  if (state.status === 'absent') return null;
+  const err = new Error(`cannot read ${abs}: ${state.code || state.message}`) as NodeJS.ErrnoException;
+  err.code = state.code;
+  throw err;
 }
 
 /** The hash a plan recorded for a file it read, or null when it did not exist. */
@@ -58,13 +81,14 @@ export function preImageHash(original: Buffer | null): string | null {
  * `recover`: whichever of the two finishes the job, the bytes end up the same.
  */
 export function restorePreImages(
-  rows: ReadonlyArray<{ abs: string; rel: string; original: Buffer | null }>,
+  rows: ReadonlyArray<{ abs: string; rel: string; original: Buffer | null; mode?: number | null }>,
 ): string[] {
   const failed: string[] = [];
   for (const row of rows) {
     try {
-      if (row.original) writeAtomic(row.abs, row.original);
-      else if (existsSync(row.abs)) rmSync(row.abs, { force: true });
+      if (row.original) {
+        writeAtomic(row.abs, row.original, row.mode ?? null);
+      } else if (existsSync(row.abs)) rmSync(row.abs, { force: true });
     } catch {
       failed.push(row.rel);
     }
@@ -77,9 +101,11 @@ export interface ApplyConflict {
   path: string;
   /** The pre-image hash the plan was made against, or `absent`. */
   expected: string;
-  /** The hash found now, or null when the file is gone. */
+  /** The hash found now, or null when the file is gone/unreadable. */
   actual: string | null;
-  reason: 'changed-since-plan' | 'changed-since-read';
+  reason: 'changed-since-plan' | 'changed-since-read' | 'unreadable';
+  /** Filesystem error code/detail when reason is `unreadable`. */
+  unreadable?: string;
 }
 
 /** What `applyOpsToDisk` reports, whether it wrote or refused. */
@@ -107,10 +133,10 @@ function expectationMap(value: unknown): Map<string, string> {
     ? [...(value as Map<string, unknown>)]
     : Object.entries(value as Record<string, unknown>);
   for (const [rawPath, rawWant] of entries) {
-    if (typeof rawPath !== 'string' || !rawPath) continue;
+    if (typeof rawPath !== 'string' || !rawPath || rawPath.includes('\0')) continue;
     const want = String(rawWant ?? '').trim().toLowerCase();
     if (!want) continue;
-    const path = rawPath.replace(/\\/g, '/').replace(/^\.\//, '');
+    const path = canonicalRelPath(rawPath);
     out.set(path, want === 'absent' || want === 'missing' || want === 'none' ? 'absent' : want);
   }
   return out;
@@ -126,11 +152,22 @@ function withProfilePolicy(policy: ResolvePolicy, path: string, text: string, op
  * Resolve a repo-relative path and refuse anything that escapes the root,
  * including through a symlinked ancestor.
  */
+function isEscapeRel(rel: string): boolean {
+  return rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
+}
+
+/** Canonical repo-relative key for expectation/hash joins (NFC, slash, no ./). */
+function canonicalRelPath(value: unknown): string {
+  return String(value ?? '').normalize('NFC').replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
 export function containedPath(root: string, p: string): string | null {
+  const raw = String(p ?? '');
+  if (!raw || raw.includes('\0')) return null;
   const base = resolve(root);
-  const abs = resolve(base, p);
+  const abs = resolve(base, raw);
   const rel = relative(base, abs);
-  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null;
+  if (!rel || isEscapeRel(rel)) return null;
 
   let probe = abs;
   const tail = [];
@@ -150,7 +187,7 @@ export function containedPath(root: string, p: string): string | null {
   }
   const realAbs = tail.length ? resolve(realProbe, ...tail) : realProbe;
   const realRel = relative(realBase, realAbs);
-  if (!realRel || realRel.startsWith('..') || isAbsolute(realRel)) return null;
+  if (!realRel || isEscapeRel(realRel)) return null;
   return abs;
 }
 
@@ -161,6 +198,7 @@ export interface ReadText {
   text?: string;
   bom?: boolean;
   eol?: string;
+  invalidUtf8?: boolean;
 }
 
 function detectEol(text: string): string {
@@ -172,9 +210,14 @@ function detectEol(text: string): string {
 function readTextFile(abs: string): ReadText {
   const buf = readFileSync(abs);
   if (buf.includes(0)) return { binary: true, buf };
-  let text = buf.toString('utf8');
-  const bom = text.charCodeAt(0) === 0xfeff;
-  if (bom) text = text.slice(1);
+  let decoded: string;
+  try {
+    decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf);
+  } catch {
+    return { binary: true, buf, invalidUtf8: true };
+  }
+  const bom = decoded.charCodeAt(0) === 0xfeff;
+  const text = bom ? decoded.slice(1) : decoded;
   return { binary: false, buf, text: text.replace(/\r\n?/g, '\n'), bom, eol: detectEol(text) };
 }
 
@@ -206,21 +249,26 @@ function writeAtomic(abs: string, content: string | Buffer, mode?: number | null
   } catch { /* target does not exist yet: nothing to preserve */ }
 
   const tmp = `${target}.thaum-${process.pid}-${Date.now()}.tmp`;
-  const fd = openSync(tmp, 'w', originalMode == null ? 0o666 : originalMode);
   try {
-    writeFileSync(fd, content);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
+    const fd = openSync(tmp, 'w', originalMode == null ? 0o666 : originalMode);
+    try {
+      writeFileSync(fd, content);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    if (originalMode != null) {
+      try { chmodSync(tmp, originalMode); } catch { /* best effort: ownership */ }
+    }
+    renameSync(tmp, target);
+    try {
+      const dirFd = openSync(dirname(target) || '.', 'r');
+      try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+    } catch { /* directory fsync is best effort on some platforms */ }
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch { /* already gone */ }
+    throw err;
   }
-  if (originalMode != null) {
-    try { chmodSync(tmp, originalMode); } catch { /* best effort: ownership */ }
-  }
-  renameSync(tmp, target);
-  try {
-    const dirFd = openSync(dirname(target) || '.', 'r');
-    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
-  } catch { /* directory fsync is best effort on some platforms */ }
 }
 
 /**
@@ -292,21 +340,112 @@ function backupBuffer(root: string, buf: Buffer): string {
  * three-way merge: base = pre-image, current = the file now, desired = the patch.
  * @returns {Map<string, string>} repo-relative path -> file text
  */
+function verifiedBackupPath(root: string, name: string): { file: string; ok: boolean } {
+  const file = join(journalDir(root), 'backups', String(name ?? ''));
+  try {
+    if (!name || !existsSync(file)) return { file, ok: false };
+    const buf = readFileSync(file);
+    return { file, ok: sha1(buf) === String(name) };
+  } catch {
+    return { file, ok: false };
+  }
+}
+
+type TxnState = 'begun' | 'committed' | 'aborted';
+
+function txnStateFile(root: string): string {
+  return join(journalDir(root), 'txns.jsonl');
+}
+
+function appendTxnState(root: string, txn: string, state: TxnState): void {
+  const dir = journalDir(root);
+  mkdirSync(dir, { recursive: true });
+  const fd = openSync(txnStateFile(root), 'a');
+  try {
+    writeFileSync(fd, `${JSON.stringify({ txn, state, at: new Date().toISOString() })}\n`);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Last recorded lifecycle state per transaction (legacy journals have none). */
+export function readTxnStates(root: string): Map<string, TxnState> {
+  const out = new Map<string, TxnState>();
+  try {
+    const raw = readFileSync(txnStateFile(root), 'utf8');
+    for (const line of raw.split('\n')) {
+      if (!line) continue;
+      try {
+        const row = JSON.parse(line);
+        if (row && typeof row.txn === 'string' && (row.state === 'begun' || row.state === 'committed' || row.state === 'aborted')) {
+          out.set(row.txn, row.state);
+        }
+      } catch { /* a damaged sidecar line is ignored; legacy rows remain committed-by-default */ }
+    }
+  } catch { /* no sidecar: legacy journal rows are treated as committed */ }
+  return out;
+}
+
+interface PreImageCacheEntry {
+  sig: string;
+  limit: number;
+  entries: Array<{ path: string; text: string; backupName: string; backupFile: string; backupStamp: string }>;
+}
+const preImagesCache = new Map<string, PreImageCacheEntry>();
+const PREIMAGES_CACHE_LIMIT = 16;
+
+function fileStamp(file: string): string {
+  try {
+    const s = statSync(file);
+    return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
+  } catch {
+    return 'absent';
+  }
+}
+
 export function preImages(root: string, opts: Opts = {}): Map<string, string> {
   const limit = Number.isFinite(opts.limit) && opts.limit > 0 ? Number(opts.limit) : 16;
+  const cacheKey = `${resolve(root)}|${journalDir(root)}`;
+  const sig = journalSignature(root);
+  const cached = preImagesCache.get(cacheKey);
+  if (cached && cached.sig === sig && cached.limit >= limit) {
+    if (cached.entries.every((e) => fileStamp(e.backupFile) === e.backupStamp)) {
+      // Return a fresh Map so callers cannot mutate the cached snapshot.
+      return new Map(cached.entries.slice(0, limit).map((e) => [e.path, e.text]));
+    }
+  }
   const out = new Map<string, string>();
-  const { entries } = readJournal(root);
-  for (let i = entries.length - 1; i >= 0 && out.size < limit; i -= 1) {
-    const e = entries[i];
-    if (!e.backup || out.has(String(e.path))) continue;
+  const entriesOut: PreImageCacheEntry['entries'] = [];
+  const states = readTxnStates(root);
+  const seen = new Set<string>();
+  scanJournalRowsReverse(root, (e) => {
+    const state = states.get(String(e.txn ?? ''));
+    if (state != null && state !== 'committed') return;
+    const path = String(e.path ?? '');
+    if (!path || seen.has(path)) return;
+    seen.add(path);
+    // The newest row for a deleted path has no useful base (the file is absent).
+    if (!e.backup || e.op === 'delete' || e.after == null) return;
+    const backupName = String(e.backup);
+    const backup = verifiedBackupPath(root, backupName);
+    if (!backup.ok) return;
     try {
-      const buf = readFileSync(join(journalDir(root), 'backups', String(e.backup)));
-      if (buf.includes(0)) continue; // binary files are not merge bases
-      out.set(String(e.path), buf.toString('utf8'));
+      const pre = readTextFile(backup.file);
+      if (pre.binary) return;
+      const text = pre.text ?? '';
+      out.set(path, text);
+      entriesOut.push({ path, text, backupName, backupFile: backup.file, backupStamp: fileStamp(backup.file) });
     } catch {
       // A pruned backup is not an error: the hunk simply stays stale.
     }
+    if (out.size >= limit) return false;
+  });
+  if (!preImagesCache.has(cacheKey) && preImagesCache.size >= PREIMAGES_CACHE_LIMIT) {
+    const oldest = preImagesCache.keys().next().value as string | undefined;
+    if (oldest != null) preImagesCache.delete(oldest);
   }
+  preImagesCache.set(cacheKey, { sig, limit, entries: entriesOut });
   return out;
 }
 
@@ -336,7 +475,7 @@ export interface ReplayReport {
   skipped: number;
   rows: ReplayRow[];
   /** Files whose current bytes disagree with the last recorded post-image. */
-  drift: Array<{ path: string; expected: string; actual: string | null }>;
+  drift: Array<{ path: string; expected: string; actual: string | null; modeExpected?: number | null; modeActual?: number | null; unreadable?: string }>;
   /** Lines of the journal that could not be read. Never silent. */
   errors: Array<{ file: string; line: number; reason: string }>;
 }
@@ -353,8 +492,12 @@ export interface ReplayReport {
  */
 export function replayJournal(root: string): ReplayReport {
   const read = readJournal(root);
-  const entries = read.entries;
-  const chain = auditJournal(root).ok;
+  const txnStates = readTxnStates(root);
+  const entries = read.entries.filter((e) => {
+    const state = txnStates.get(String(e.txn ?? ''));
+    return state == null || state === 'committed';
+  });
+  const chain = auditJournal(root, read).ok;
   const rows: ReplayRow[] = [];
   const drift: Array<{ path: string; expected: string; actual: string | null }> = [];
 
@@ -368,15 +511,21 @@ export function replayJournal(root: string): ReplayReport {
 
   let checked = 0;
   let skipped = 0;
-  const lastByPath = new Map<string, string>();
+  const lastByPath = new Map<string, Record<string, any>>();
 
   for (const group of groups) {
     const recorded = group.rows.find((r) => Array.isArray(r.ops))?.ops as Op[] | undefined;
+    const moveFromTo = new Map<string, string>();
+    const moveToFrom = new Map<string, string>();
+    for (const o of recorded || []) {
+      if (o.kind === 'move') { moveFromTo.set(o.from, o.to); moveToFrom.set(o.to, o.from); }
+    }
+    const applyPolicy = group.rows.find((r) => r.applyOpts)?.applyOpts || {};
     for (const row of group.rows) {
       const path = String(row.path ?? '');
       const op = String(row.op ?? '');
       const expected = String(row.outputHash ?? row.after ?? 'absent');
-      lastByPath.set(path, expected);
+      lastByPath.set(path, row);
 
       const skip = (note: string): void => {
         skipped += 1;
@@ -390,11 +539,35 @@ export function replayJournal(root: string): ReplayReport {
       let text: string | null = null;
       let bom = false;
       let eol = '\n';
-      if (op !== 'create') {
+      const moveSource = moveToFrom.get(path);
+      if (moveSource && op !== 'delete') {
+        const sourceRow = group.rows.find((r) => String(r.path ?? '') === moveSource && r.op !== 'move');
+        const sourceBackup = String(sourceRow?.backup ?? '');
+        if (!sourceBackup) { skip('move source backup is missing, so this row cannot be verified'); continue; }
+        const verified = verifiedBackupPath(root, sourceBackup);
+        if (!verified.ok) {
+          rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: 'backup content does not match its content address' });
+          continue;
+        }
+        let pre: ReadText;
+        try { pre = readTextFile(verified.file); } catch {
+          skip('move source backup is unreadable'); continue;
+        }
+        if (pre.binary) { skip('binary file; the journal records only its hash'); continue; }
+        text = pre.text ?? '';
+        bom = pre.bom === true;
+        eol = pre.eol || '\n';
+      } else if (op !== 'create' && op !== 'delete') {
         const name = String(row.backup ?? row.before ?? '');
+        const verified = verifiedBackupPath(root, name);
+        if (!name || !verified.ok) {
+          if (!name) { skip('pre-image backup is missing, so this row cannot be verified'); continue; }
+          rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: 'backup content does not match its content address' });
+          continue;
+        }
         let pre: ReadText;
         try {
-          pre = readTextFile(join(journalDir(root), 'backups', name));
+          pre = readTextFile(verified.file);
         } catch {
           skip('pre-image backup is missing, so this row cannot be verified');
           continue;
@@ -405,47 +578,74 @@ export function replayJournal(root: string): ReplayReport {
         eol = pre.eol || '\n';
       }
 
-      // Apply the recorded ops for this path, in order, exactly as a write would.
-      const pathOps = recorded.filter((o) => (o.kind === 'move' ? o.from === path || o.to === path : o.path === path));
-      let failure: string | undefined;
-      for (const o of pathOps) {
-        if (o.kind === 'write' || o.kind === 'add') {
-          text = String(o.content ?? '').replace(/\r\n?/g, '\n');
+      // Move source rows are deletions. Other ops for the path are applied in
+      // order; move ops themselves are structural and never replayed as text.
+      if (moveFromTo.has(path) && op === 'delete') {
+        text = null;
+      } else {
+        const pathOps = recorded.filter((o) => o.kind !== 'move' && o.path === path);
+        let failure: string | undefined;
+        for (const o of pathOps) {
+          if (o.kind === 'write' || o.kind === 'add') {
+            text = String(o.content ?? '').replace(/\r\n?/g, '\n');
+            continue;
+          }
+          if (o.kind === 'delete') { text = null; continue; }
+          if (o.kind !== 'update') { failure = `cannot replay a ${o.kind} op`; break; }
+          if (text == null) { failure = 'an update targets a file with no pre-image'; break; }
+          const profile = detectProfile(path, text, applyPolicy);
+          let applied = applyOpsToText(text, [o], { ...applyPolicy, ...(profile ? { profile } : {}) });
+          // The writer may have needed fuzzy re-anchoring to land this edit; the
+          // replay gets the same allowance before its result is called a mismatch.
+          if (!applied.ok) applied = applyOpsToText(text, [o], { ...applyPolicy, ...(profile ? { profile } : {}), fuzzy: true });
+          if (!applied.ok) { failure = `the recorded edit no longer applies: ${applied.reason}`; break; }
+          text = applied.text;
+        }
+        if (failure) {
+          rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: failure });
           continue;
         }
-        if (o.kind === 'delete') { text = null; continue; }
-        if (o.kind !== 'update') { failure = `cannot replay a ${o.kind} op`; break; }
-        if (text == null) { failure = 'an update targets a file with no pre-image'; break; }
-        const profile = detectProfile(path, text, {});
-        let applied = applyOpsToText(text, [o], profile ? { profile } : {});
-        // The writer may have needed fuzzy re-anchoring to land this edit; the
-        // replay gets the same allowance before its result is called a mismatch.
-        if (!applied.ok) applied = applyOpsToText(text, [o], profile ? { profile, fuzzy: true } : { fuzzy: true });
-        if (!applied.ok) { failure = `the recorded edit no longer applies: ${applied.reason}`; break; }
-        text = applied.text;
-      }
-      if (failure) {
-        rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: failure });
-        continue;
       }
 
       const replayed = text == null ? null : sha1(Buffer.from(encodeText(text, { bom, eol }), 'utf8'));
-      const ok = expected === 'absent' ? replayed == null : replayed === expected;
+      let ok = expected === 'absent' ? replayed == null : replayed === expected;
+      let note: string | undefined;
+      if (ok && row.modeChanged && row.mode != null && process.platform !== 'win32') {
+        const actualMode = statModeOf(resolveWriteTarget(join(root, path)));
+        if (actualMode != null && actualMode !== modeNumber(row.mode)) {
+          ok = false;
+          note = `mode mismatch: journal recorded ${Number(row.mode).toString(8)}, file is ${actualMode.toString(8)}`;
+        }
+      }
       checked += 1;
-      rows.push({ txn: group.txn, path, op, expected, replayed, ok });
+      rows.push({ txn: group.txn, path, op, expected, replayed, ok, ...(note ? { note } : {}) });
     }
   }
 
   // Drift: what the worktree holds now versus the journal's last word on it.
-  for (const [path, expected] of lastByPath) {
-    const actual = fileHash(join(root, path));
-    if (expected === 'absent' ? actual != null : actual !== expected) {
-      drift.push({ path, expected, actual });
+  for (const [path, row] of lastByPath) {
+    const expected = String(row.outputHash ?? row.after ?? 'absent');
+    const state = fileHashState(join(root, path));
+    const actual = state.status === 'present' ? state.hash : null;
+    let modeDrift = false;
+    let modeExpected: number | null = null;
+    let modeActual: number | null = null;
+    if (state.status !== 'unreadable' && row.modeChanged && row.mode != null && process.platform !== 'win32') {
+      modeExpected = modeNumber(row.mode);
+      modeActual = statModeOf(join(root, path));
+      modeDrift = modeActual != null && modeExpected != null && modeActual !== modeExpected;
+    }
+    if (state.status === 'unreadable' || (expected === 'absent' ? actual != null : actual !== expected) || modeDrift) {
+      drift.push({
+        path, expected, actual,
+        ...(state.status === 'unreadable' ? { unreadable: state.code } : {}),
+        ...(modeDrift ? { modeExpected, modeActual } : {}),
+      });
     }
   }
 
   return {
-    ok: chain && rows.every((r) => r.ok) && drift.length === 0,
+    ok: chain && rows.every((r) => r.ok) && drift.length === 0 && (groups.length === 0 || checked > 0),
     chain,
     txns: groups.length,
     checked,
@@ -456,31 +656,108 @@ export function replayJournal(root: string): ReplayReport {
   };
 }
 
+function deriveRowPostImage(
+  root: string,
+  groupRows: Array<Record<string, any>>,
+  row: Record<string, any>,
+): { ok: boolean; kind?: 'file' | 'delete' | 'symlink'; buf?: Buffer; target?: string; error?: string } {
+  const path = String(row.path ?? '');
+  const op = String(row.op ?? '');
+  if (op === 'symlink' || typeof row.symlink === 'string') {
+    const target = String(row.symlink ?? '');
+    if (!target) return { ok: false, error: 'symlink target is missing from the journal row' };
+    if (row.after != null && sha1(Buffer.from(`symlink:${target}`, 'utf8')) !== String(row.after)) {
+      return { ok: false, error: 'symlink post-image hash does not match the journal' };
+    }
+    return { ok: true, kind: 'symlink', target };
+  }
+  if (op === 'delete' || row.after == null) return { ok: true, kind: 'delete' };
+  const recorded = groupRows.find((r) => Array.isArray(r.ops))?.ops as Op[] | undefined;
+  if (!recorded) return { ok: false, error: 'no transformation recorded (journal predates provenance)' };
+  const applyPolicy = groupRows.find((r) => r.applyOpts)?.applyOpts || {};
+  const moveToFrom = new Map<string, string>();
+  const moveFromTo = new Map<string, string>();
+  for (const o of recorded) {
+    if (o.kind === 'move') { moveToFrom.set(o.to, o.from); moveFromTo.set(o.from, o.to); }
+  }
+  if (moveFromTo.has(path)) return { ok: true, kind: 'delete' };
+
+  let text: string | null = null;
+  let bom = false;
+  let eol = '\n';
+  const moveSource = moveToFrom.get(path);
+  if (moveSource) {
+    const sourceRow = groupRows.find((r) => String(r.path ?? '') === moveSource && r.op !== 'move');
+    const name = String(sourceRow?.backup ?? '');
+    if (!name) return { ok: false, error: 'move source backup is missing' };
+    const verified = verifiedBackupPath(root, name);
+    if (!verified.ok) return { ok: false, error: 'move source backup does not match its content address' };
+    let pre: ReadText;
+    try { pre = readTextFile(verified.file); } catch { return { ok: false, error: 'move source backup is unreadable' }; }
+    if (pre.binary) return { ok: false, error: 'binary file; cannot derive post-image' };
+    text = pre.text ?? '';
+    bom = pre.bom === true;
+    eol = pre.eol || '\n';
+  } else if (op === 'create') {
+    text = '';
+  } else {
+    const name = String(row.backup ?? row.before ?? '');
+    if (!name) return { ok: false, error: 'pre-image backup is missing' };
+    const verified = verifiedBackupPath(root, name);
+    if (!verified.ok) return { ok: false, error: 'pre-image backup does not match its content address' };
+    let pre: ReadText;
+    try { pre = readTextFile(verified.file); } catch { return { ok: false, error: 'pre-image backup is unreadable' }; }
+    if (pre.binary) return { ok: false, error: 'binary file; cannot derive post-image' };
+    text = pre.text ?? '';
+    bom = pre.bom === true;
+    eol = pre.eol || '\n';
+  }
+
+  const pathOps = recorded.filter((o) => o.kind !== 'move' && o.path === path);
+  for (const o of pathOps) {
+    if (o.kind === 'write' || o.kind === 'add') {
+      text = String(o.content ?? '').replace(/\r\n?/g, '\n');
+      continue;
+    }
+    if (o.kind === 'delete') { text = null; continue; }
+    if (o.kind !== 'update') return { ok: false, error: `cannot derive post-image for a ${o.kind} op` };
+    if (text == null) return { ok: false, error: 'an update targets a file with no pre-image' };
+    const profile = detectProfile(path, text, applyPolicy);
+    let applied = applyOpsToText(text, [o], { ...applyPolicy, ...(profile ? { profile } : {}) });
+    if (!applied.ok) applied = applyOpsToText(text, [o], { ...applyPolicy, ...(profile ? { profile } : {}), fuzzy: true });
+    if (!applied.ok) return { ok: false, error: `the recorded edit no longer applies: ${applied.reason}` };
+    text = applied.text;
+  }
+  if (text == null) return { ok: true, kind: 'delete' };
+  const buf = Buffer.from(encodeText(text, { bom, eol }), 'utf8');
+  if (row.after != null && sha1(buf) !== String(row.after)) {
+    return { ok: false, error: `derived post-image hash does not match the journal record for ${path}` };
+  }
+  return { ok: true, kind: 'file', buf };
+}
+
 /**
- * Restore the most recent apply transaction (all journal rows sharing a txn).
- *
- * Recovery refuses to clobber work it did not write. If a restored file's bytes
- * no longer match the post-image the journal recorded for it, something edited
- * that file *after* the transaction, and restoring would silently discard it —
- * so the row is reported as `drift` and left alone unless `force` is set. This is
- * the same optimistic-concurrency rule `apply` already enforces; running it
- * inconsistently here was a data-loss path disguised as a recovery command.
+ * Recover a journal transaction. By default this rolls the selected transaction
+ * back to its pre-images (most recent transaction unless `opts.txn` selects one).
+ * With `opts.rollForward` it instead brings the tree to the recorded post-state
+ * by re-deriving each post-image from the backup + recorded ops. Drift (work
+ * that changed after the transaction) is refused unless `force` is set.
  */
 export function recoverLast(root: string, opts: Opts = {}): {
   txn?: unknown;
   restored: number;
   results: Array<Record<string, unknown>>;
   errors: string[];
-  drift: Array<{ path: string; expected: string | null; actual: string | null }>;
+  drift: Array<{ path: string; expected: string | null; actual: string | null; modeExpected?: number | null; modeActual?: number | null; unreadable?: string }>;
   forced: boolean;
+  rollForward: boolean;
 } {
   const force = opts.force === true;
+  const rollForward = opts.rollForward === true;
+  const requestedTxn = opts.txn == null || opts.txn === '' ? null : String(opts.txn);
   const read = readJournal(root);
   const entries = read.entries;
-  const drift: Array<{ path: string; expected: string | null; actual: string | null }> = [];
-  // A journal we cannot fully read may not end where we think it ends, so the
-  // "last transaction" is not a fact we can act on. Refuse rather than restore a
-  // pre-image from a log with holes in it.
+  const drift: Array<{ path: string; expected: string | null; actual: string | null; modeExpected?: number | null; modeActual?: number | null; unreadable?: string }> = [];
   if (read.errors.length && !force) {
     return {
       restored: 0,
@@ -488,54 +765,237 @@ export function recoverLast(root: string, opts: Opts = {}): {
       errors: [`the journal could not be read (${read.errors.length} bad line(s), first at line ${read.errors[0].line}); refusing to recover rather than restore from a log with holes in it — run \`thaum audit\`, then re-run with force if you are sure`],
       drift,
       forced: false,
+      rollForward,
     };
   }
   if (!entries.length) {
-    return { restored: 0, results: [], errors: ['no journal entries to recover'], drift, forced: force };
+    return { restored: 0, results: [], errors: ['no journal entries to recover'], drift, forced: force, rollForward };
   }
-  const txn = entries[entries.length - 1].txn;
-  const slice = entries.filter((e) => e.txn === txn).reverse();
+  const txnStates = readTxnStates(root);
+  let txn: unknown;
+  if (requestedTxn) {
+    const match = entries.find((e) => String(e.txn) === requestedTxn);
+    if (!match) {
+      return { restored: 0, results: [], errors: [`no journal entries for transaction ${requestedTxn}`], drift, forced: force, rollForward };
+    }
+    txn = match.txn;
+  } else {
+    const recoverable = entries.filter((e) => txnStates.get(String(e.txn ?? '')) !== 'aborted');
+    if (!recoverable.length) {
+      return { restored: 0, results: [], errors: [], drift, forced: force, rollForward };
+    }
+    txn = recoverable[recoverable.length - 1].txn;
+  }
+  const txnId = String(txn);
+  const state = txnStates.get(txnId);
+  const uncommitted = state === 'begun';
+  const groupRows = entries.filter((e) => e.txn === txn);
+  const slice = rollForward ? groupRows : [...groupRows].reverse();
   const results: Array<Record<string, unknown>> = [];
   const errors: string[] = [];
+
   for (const e of slice) {
     const abs = containedPath(root, String(e.path));
     if (!abs) { errors.push(`refusing path outside root: ${e.path}`); continue; }
-    const recordedAfter = e.after == null ? null : String(e.after);
-    const actual = fileHash(abs);
-    const moved = recordedAfter === null ? actual != null : actual !== recordedAfter;
-    if (moved && !force) {
-      drift.push({ path: String(e.path), expected: recordedAfter, actual });
-      errors.push(`${e.path} changed since that transaction (expected ${recordedAfter ?? '(absent)'}, found ${actual ?? '(absent)'}); refusing to overwrite newer work — re-run with force to roll it back anyway`);
+    const currentState = fileHashState(abs);
+    if (currentState.status === 'unreadable') {
+      errors.push(`cannot read ${e.path}: ${currentState.code}; refusing to recover it`);
+      drift.push({ path: String(e.path), expected: e.after == null ? null : String(e.after), actual: null, unreadable: currentState.code });
       continue;
     }
-    if (moved) drift.push({ path: String(e.path), expected: recordedAfter, actual });
-    if (!e.backup) {
-      if (existsSync(abs)) { rmSync(abs, { force: true }); results.push({ path: e.path, action: 'removed' }); }
+    const actual = currentState.status === 'present' ? currentState.hash : null;
+
+    if (!rollForward) {
+      const recordedAfter = e.after == null ? null : String(e.after);
+      const contentMoved = recordedAfter === null ? actual != null : actual !== recordedAfter;
+      let modeMoved = false;
+      let modeExpected: number | null = null;
+      let modeActual: number | null = null;
+      if (!contentMoved && e.modeChanged && e.mode != null && process.platform !== 'win32') {
+        modeExpected = modeNumber(e.mode);
+        modeActual = statModeOf(resolveWriteTarget(abs));
+        modeMoved = modeActual != null && modeExpected != null && modeActual !== modeExpected;
+      }
+      const moved = !uncommitted && (contentMoved || modeMoved);
+      if (moved && !force) {
+        drift.push({ path: String(e.path), expected: recordedAfter, actual, ...(modeMoved ? { modeExpected, modeActual } : {}) });
+        const detail = modeMoved
+          ? `file mode changed since that transaction (expected ${modeExpected?.toString(8)}, found ${modeActual?.toString(8)})`
+          : `expected ${recordedAfter ?? '(absent)'}, found ${actual ?? '(absent)'}`;
+        errors.push(`${e.path} changed since that transaction (${detail}); refusing to overwrite newer work — re-run with force to roll it back anyway`);
+        continue;
+      }
+      if (moved) drift.push({ path: String(e.path), expected: recordedAfter, actual, ...(modeMoved ? { modeExpected, modeActual } : {}) });
+      if (!e.backup) {
+        try { lstatSync(abs); rmSync(abs, { force: true }); results.push({ path: e.path, action: 'removed' }); } catch { /* absent */ }
+        continue;
+      }
+      const backup = verifiedBackupPath(root, String(e.backup));
+      if (!backup.ok) { errors.push(`backup ${e.backup} for ${e.path} does not match its content address`); continue; }
+      mkdirSync(dirname(abs) || '.', { recursive: true });
+      const rowMode = modeNumber(e.beforeMode ?? e.mode);
+      writeAtomic(abs, readFileSync(backup.file), rowMode);
+      results.push({ path: e.path, action: 'restored' });
       continue;
     }
-    const file = join(journalDir(root), 'backups', String(e.backup));
-    if (!existsSync(file)) { errors.push(`missing backup ${e.backup} for ${e.path}`); continue; }
+
+    // Roll-forward: verify current state is the pre-state or already the
+    // post-state, then write the journal's recorded post-state.
+    const postHash = e.after == null ? null : String(e.after);
+    const preHash = e.backup == null ? null : String(e.backup);
+    if (e.symlink != null) {
+      const target = String(e.symlink);
+      let already = false;
+      try {
+        already = lstatSync(abs).isSymbolicLink() && readlinkSync(abs) === target;
+      } catch { already = false; }
+      if (already) {
+        results.push({ path: e.path, action: 'already-applied' });
+        continue;
+      }
+      const preExpected = preHash;
+      const moved = actual != null && preExpected != null && actual !== preExpected
+        && (postHash == null || actual !== postHash);
+      if (moved && !force) {
+        drift.push({ path: String(e.path), expected: postHash, actual });
+        errors.push(`${e.path} changed since that transaction (expected ${postHash ?? '(absent)'}, found ${actual ?? '(absent)'}); refusing to roll forward — re-run with force to overwrite newer work`);
+        continue;
+      }
+      try { lstatSync(abs); rmSync(abs, { force: true }); } catch { /* absent */ }
+      symlinkSync(target, abs);
+      results.push({ path: e.path, action: 'forwarded' });
+      continue;
+    }
+    const derived = deriveRowPostImage(root, groupRows, e);
+    if (!derived.ok) { errors.push(`${e.path}: ${derived.error}`); continue; }
+    if (derived.kind === 'delete') {
+      const preExpected = e.backup == null ? null : String(e.backup);
+      const moved = uncommitted ? false : (preExpected === null ? actual != null : actual != null && actual !== preExpected);
+      if (moved && !force) {
+        drift.push({ path: String(e.path), expected: null, actual });
+        errors.push(`${e.path} changed since that transaction (expected absent, found ${actual ?? '(absent)'}); refusing to roll forward — re-run with force to overwrite newer work`);
+        continue;
+      }
+      try { lstatSync(abs); rmSync(abs, { force: true }); results.push({ path: e.path, action: 'removed' }); } catch { results.push({ path: e.path, action: 'already-applied' }); }
+      continue;
+    }
+    if (derived.kind !== 'file' || !derived.buf) { errors.push(`${e.path}: post-image could not be derived`); continue; }
+    const post = sha1(derived.buf);
+    if (actual === post) {
+      if (e.modeChanged && e.mode != null && process.platform !== 'win32') {
+        const wanted = modeNumber(e.mode);
+        const target = resolveWriteTarget(abs);
+        if (wanted != null && statModeOf(target) !== wanted) {
+          try { chmodSync(target, wanted); } catch { /* best effort */ }
+        }
+      }
+      results.push({ path: e.path, action: 'already-applied' });
+      continue;
+    }
+    const preMatches = e.op === 'create' || (e.op === 'symlink' && e.backup == null)
+      ? actual == null
+      : e.backup != null && actual === String(e.backup);
+    if (!preMatches && !uncommitted && !force) {
+      drift.push({ path: String(e.path), expected: post, actual });
+      errors.push(`${e.path} changed since that transaction (expected ${post}, found ${actual ?? '(absent)'}); refusing to roll forward — re-run with force to overwrite newer work`);
+      continue;
+    }
+    if (!preMatches && !force) {
+      drift.push({ path: String(e.path), expected: post, actual });
+      errors.push(`${e.path} changed since that transaction (expected ${post}, found ${actual ?? '(absent)'}); refusing to roll forward — re-run with force to overwrite newer work`);
+      continue;
+    }
     mkdirSync(dirname(abs) || '.', { recursive: true });
-    const rowMode = modeNumber(e.mode);
-    writeAtomic(abs, readFileSync(file), rowMode);
-    results.push({ path: e.path, action: 'restored' });
+    writeAtomic(abs, derived.buf, modeNumber(e.mode));
+    results.push({ path: e.path, action: 'forwarded' });
   }
-  return { txn, restored: results.length, results, errors, drift, forced: force };
+  if (uncommitted && !errors.length) {
+    appendTxnState(root, txnId, rollForward ? 'committed' : 'aborted');
+  }
+  return { txn, restored: results.length, results, errors, drift, forced: force, rollForward };
 }
 
 /* ----------------------------------- lock --------------------------------- */
+
+interface LockLease {
+  pid: number;
+  bootId: string | null;
+  startTime: string | null;
+  token?: string;
+  at?: number;
+  /** Pre-lease lock files contained only the decimal pid. */
+  legacy?: boolean;
+}
+
+/** Boot identity where the OS exposes one (Linux boot_id; otherwise a stable
+ * boot-epoch bucket derived from OS uptime). */
+export function currentBootId(): string | null {
+  try {
+    const raw = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    if (raw) return raw;
+  } catch { /* not Linux */ }
+  try {
+    const boot = Date.now() - Math.floor(osUptime() * 1000);
+    return `uptime:${Math.round(boot / 10000)}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Kernel start-time stamp for a pid (Linux /proc/<pid>/stat field 22), or null. */
+export function processStartTime(pid: number): string | null {
+  try {
+    const raw = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const close = raw.lastIndexOf(')');
+    if (close < 0) return null;
+    const fields = raw.slice(close + 2).trim().split(/\s+/);
+    return fields[19] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function parseLockLease(raw: string): LockLease | null {
+  const text = raw.trim();
+  if (!text) return null;
+  if (/^\d+$/.test(text)) {
+    const pid = Number(text);
+    return pid > 0 ? { pid, bootId: null, startTime: null, legacy: true } : null;
+  }
+  try {
+    const row = JSON.parse(text);
+    const pid = Number(row?.pid);
+    if (!row || typeof row !== 'object' || !Number.isInteger(pid) || pid <= 0) return null;
+    return {
+      pid,
+      bootId: typeof row.bootId === 'string' && row.bootId ? row.bootId : null,
+      startTime: typeof row.startTime === 'string' && row.startTime ? row.startTime : null,
+      ...(typeof row.token === 'string' ? { token: row.token } : {}),
+      ...(typeof row.at === 'number' ? { at: row.at } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
 
 function withLock<T>(root: string, fn: () => T): T {
   const dir = journalDir(root);
   mkdirSync(dir, { recursive: true });
   const lock = join(dir, 'lock');
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    // Create the lock atomically WITH its pid: write a private temp file, then
+    // Create the lock atomically WITH its lease: write a private temp file, then
     // hard-link it into place. A racing process either sees no lock or sees a
     // complete one, so a half-written lock can no longer be stolen.
     const tmp = `${lock}.${process.pid}.${Date.now().toString(36)}.tmp`;
     try {
-      writeFileSync(tmp, String(process.pid));
+      const lease: LockLease = {
+        pid: process.pid,
+        bootId: currentBootId(),
+        startTime: processStartTime(process.pid),
+        token: `${process.pid}-${Date.now().toString(36)}`,
+        at: Date.now(),
+      };
+      writeFileSync(tmp, JSON.stringify(lease));
       try {
         linkSync(tmp, lock);
       } finally {
@@ -544,21 +1004,42 @@ function withLock<T>(root: string, fn: () => T): T {
     } catch (err) {
       try { unlinkSync(tmp); } catch { /* temp already gone */ }
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      let pid = 0;
+      let beforeStat;
+      try { beforeStat = lstatSync(lock); } catch { continue; }
+      let lease: LockLease | null = null;
       let readable = false;
       try {
-        const raw = readFileSync(lock, 'utf8').trim();
-        if (/^\d+$/.test(raw)) { pid = Number(raw); readable = true; }
+        lease = parseLockLease(readFileSync(lock, 'utf8'));
+        readable = lease !== null;
       } catch { readable = false; }
+      let pid = lease?.pid ?? 0;
       let alive = false;
       if (readable && pid > 0) {
         try { process.kill(pid, 0); alive = true; } catch (e) {
           alive = (e as NodeJS.ErrnoException).code === 'EPERM';
         }
+        if (alive && lease && !lease.legacy) {
+          const boot = currentBootId();
+          if (lease.bootId && boot && lease.bootId !== boot) {
+            alive = false;
+          } else if (lease.startTime) {
+            const actualStart = processStartTime(pid);
+            if (actualStart && actualStart !== lease.startTime) {
+              alive = false;
+            }
+          }
+        }
       }
-      // An unreadable or empty lock is treated as held, never stolen.
+      // An unreadable or empty lock is treated as held, never stolen. A live
+      // lease whose boot/start identity matches is held too; a pid that is alive
+      // but belongs to another boot/process is a reused pid, not the owner.
       if (!readable || alive) {
         throw new Error(`another apply is running in ${root}${readable ? ` (pid ${pid})` : ''}`);
+      }
+      let afterStat;
+      try { afterStat = lstatSync(lock); } catch { continue; }
+      if (beforeStat.ino !== afterStat.ino || beforeStat.dev !== afterStat.dev || beforeStat.mtimeMs !== afterStat.mtimeMs) {
+        throw new Error(`apply lock in ${root} changed while checking staleness; refusing to steal it`);
       }
       try { unlinkSync(lock); } catch { /* stale lock already gone */ }
       continue;
@@ -608,6 +1089,11 @@ function replayOf(root: string, idem: unknown, loaded?: ReadonlyArray<Record<str
     } else {
       try {
         if (sha1(readFileSync(abs)) !== row.after) return null;
+        if (row.modeChanged && row.mode != null && process.platform !== 'win32') {
+          const actualMode = statModeOf(resolveWriteTarget(abs));
+          const wanted = modeNumber(row.mode);
+          if (actualMode != null && wanted != null && actualMode !== wanted) return null;
+        }
       } catch {
         return null;
       }
@@ -625,11 +1111,16 @@ interface FileState {
   abs: string;
   original: Buffer | null;
   binary: boolean;
+  invalidUtf8: boolean;
   text: string | null;
   bom: boolean;
   eol: string;
   deleted: boolean;
   mode: number | null;
+  originalMode: number | null;
+  isSymlink: boolean;
+  symlinkTarget?: string;
+  dangling: boolean;
   /** Set once a staged temp file exists for this path. */
   tmp?: string;
 }
@@ -655,33 +1146,64 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   // exception with a stack trace instead of the documented `errors` contract.
   const getState = (abs: string): FileState | null => {
     if (state.has(abs)) return state.get(abs) as FileState;
-    if (existsSync(abs)) {
-      let read: ReadText;
+    let lst;
+    try {
+      lst = lstatSync(abs);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        const absent: FileState = {
+          abs, original: null, binary: false, invalidUtf8: false, text: null,
+          bom: false, eol: '\n', deleted: false, mode: null, originalMode: null,
+          isSymlink: false, dangling: false,
+        };
+        state.set(abs, absent);
+        return absent;
+      }
+      errors.push(`cannot read ${relative(rootAbs, abs) || abs}: ${code || (err as Error).message}`);
+      return null;
+    }
+    if (lst.isFIFO() || lst.isSocket() || lst.isCharacterDevice() || lst.isBlockDevice()) {
+      errors.push(`cannot read ${relative(rootAbs, abs) || abs}: it is a special file (FIFO/socket/device)`);
+      return null;
+    }
+    if (lst.isDirectory()) {
+      errors.push(`cannot read ${relative(rootAbs, abs) || abs}: it is a directory`);
+      return null;
+    }
+    const isSymlink = lst.isSymbolicLink();
+    let symlinkTarget: string | undefined;
+    let dangling = false;
+    if (isSymlink) {
+      try { symlinkTarget = readlinkSync(abs); } catch { /* unreadable link */ }
+      try { realpathSync(abs); } catch { dangling = true; }
+    }
+    let read: ReadText | null = null;
+    if (!dangling) {
       try {
         read = readTextFile(abs);
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
-        errors.push(`cannot read ${relative(rootAbs, abs) || abs}: ${code === 'EISDIR' ? 'it is a directory' : code || (err as Error).message}`);
+        errors.push(`cannot read ${relative(rootAbs, abs) || abs}: ${code || (err as Error).message}`);
         return null;
       }
-      const st: FileState = {
-        abs,
-        original: read.buf,
-        binary: read.binary,
-        text: read.text ?? null,
-        bom: read.bom ?? false,
-        eol: read.eol ?? '\n',
-        deleted: false,
-        // The bytes are not the only thing a write must preserve: a 0755 script
-        // or a 0600 key would come back 0644 because the temp file was created
-        // with the process umask.
-        mode: statModeOf(abs),
-      };
-      state.set(abs, st);
-      return st;
     }
+    const modePath = isSymlink && !dangling ? resolveWriteTarget(abs) : abs;
+    const mode = statModeOf(modePath);
     const st: FileState = {
-      abs, original: null, binary: false, text: null, bom: false, eol: '\n', deleted: false, mode: null,
+      abs,
+      original: read?.buf ?? null,
+      binary: read?.binary === true,
+      invalidUtf8: read?.invalidUtf8 === true,
+      text: read?.text ?? null,
+      bom: read?.bom ?? false,
+      eol: read?.eol ?? '\n',
+      deleted: false,
+      mode,
+      originalMode: mode,
+      isSymlink,
+      ...(symlinkTarget !== undefined ? { symlinkTarget } : {}),
+      dangling,
     };
     state.set(abs, st);
     return st;
@@ -699,40 +1221,78 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   const blocked = (list: ApplyConflict[]): ApplyResult => ({
     applied: 0,
     dryRun,
-    results: [],
-    errors: list.map((c) => `CONFLICT ${c.path}: expected ${c.expected}, found ${c.actual ?? '(absent)'}; nothing was written`),
+    results: [...results],
+    errors: list.map((c) => c.reason === 'unreadable'
+      ? `cannot read ${c.path}: ${c.unreadable || 'unreadable'}; nothing was written`
+      : `CONFLICT ${c.path}: expected ${c.expected}, found ${c.actual ?? '(absent)'}; nothing was written`),
     blocked: true,
     conflicts: list,
   });
 
   for (const [rel, expected] of expectationMap(opts.expectHashes)) {
     const abs = containedPath(rootAbs, rel);
-    const actual = abs ? fileHash(abs) : null;
+    if (!abs) {
+      conflicts.push({ path: rel, expected, actual: null, reason: 'unreadable', unreadable: 'path is outside root or root is unavailable' });
+      continue;
+    }
+    const state = fileHashState(abs);
+    if (state.status === 'unreadable') {
+      conflicts.push({ path: rel, expected, actual: null, reason: 'unreadable', unreadable: state.message || state.code });
+      continue;
+    }
+    const actual = state.status === 'present' ? state.hash : null;
     const stale = expected === 'absent' ? actual != null : actual !== expected;
     if (stale) conflicts.push({ path: rel, expected, actual, reason: 'changed-since-plan' });
   }
   if (conflicts.length) return blocked(conflicts);
 
   if (review) {
-    const report = reviewOps(ops, {});
+    const reviewable = (ops || []).filter((op) => {
+      const primary = op.kind === 'move' ? op.from : op.path;
+      if (!primary) return true;
+      const rel = canonicalRelPath(primary);
+      const claim = classifyFileRole(rel, { ...opts, root: rootAbs });
+      const value = claim.value;
+      return !(value && isExcludedFileRole(value.role) && !isExplicitlyAllowedTarget(rel, opts));
+    });
+    const report = reviewOps(reviewable, opts);
     if (!report.ok) {
       return {
         applied: 0,
         dryRun,
-        results: [],
+        results: [...results],
         errors: report.issues.filter((i) => i.level === 'error').map((i) => i.message),
         blocked: true,
       };
     }
   }
 
+  const targetOwners = new Map<string, string>();
+  const claimTarget = (absPath: string, relForError: string): boolean => {
+    let target = resolve(absPath);
+    try {
+      const ls = lstatSync(absPath);
+      if (ls.isSymbolicLink()) target = realpathSync(absPath);
+    } catch { /* absent target keeps lexical path */ }
+    const key = process.platform === 'win32' ? target.toLowerCase() : target;
+    const owner = targetOwners.get(key);
+    if (owner && owner !== absPath) {
+      errors.push(`duplicate real target ${relForError} (already targeted via ${owner})`);
+      return false;
+    }
+    targetOwners.set(key, absPath);
+    return true;
+  };
+
   for (const op of ops || []) {
     const primary = op.kind === 'move' ? op.from : op.path;
     if (!primary) { errors.push(`operation ${op.kind} has no path`); continue; }
+    if (String(primary).includes('\0')) { errors.push(`invalid path contains NUL byte`); continue; }
     const abs = containedPath(rootAbs, primary);
     if (!abs) { errors.push(`refusing path outside root: ${primary}`); continue; }
 
-    const relPath = String(primary).replace(/\\/g, '/').replace(/^\.\//, '');
+    const relPath = canonicalRelPath(primary);
+    if (!claimTarget(abs, relPath)) continue;
     const roleClaim = classifyFileRole(relPath, { ...opts, root: rootAbs });
     const roleValue = roleClaim.value;
     if (roleValue && isExcludedFileRole(roleValue.role) && !isExplicitlyAllowedTarget(relPath, opts)) {
@@ -756,24 +1316,34 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     if (op.kind === 'add' || op.kind === 'write') {
       const st = getState(abs);
       if (!st) continue;
+      if (st.invalidUtf8) { errors.push(`${op.path} is not valid UTF-8 text; refusing to write`); continue; }
+      if (st.dangling) { errors.push(`${op.path} is a dangling symlink; refusing to write`); continue; }
       if (st.binary) { errors.push(`${op.path} is a binary file; refusing to write`); continue; }
-      if (op.kind === 'add' && st.original && !force) {
+      if (op.kind === 'add' && (st.original != null || st.isSymlink) && !force) {
         errors.push(`${op.path} already exists; use force to overwrite an existing file`);
         continue;
       }
       st.text = String(op.content ?? '');
       st.deleted = false;
+      st.isSymlink = false;
+      delete st.symlinkTarget;
       const declared = modeNumber(op.mode);
       if (declared != null) st.mode = declared;
+      const modeChanged = st.mode != null && st.originalMode != null && st.mode !== st.originalMode;
+      const nextBuf = Buffer.from(encodeText(st.text, { bom: st.bom, eol: st.eol }), 'utf8');
+      if (st.original != null && st.original.equals(nextBuf) && !modeChanged) {
+        results.push({ kind: op.kind, path: op.path, action: 'unchanged' });
+        continue;
+      }
       mark(st);
-      results.push({ kind: op.kind, path: op.path, action: op.kind === 'add' && !st.original ? 'create' : 'write' });
+      results.push({ kind: op.kind, path: op.path, action: op.kind === 'add' && st.original == null && !st.isSymlink ? 'create' : 'write' });
       continue;
     }
 
     if (op.kind === 'delete') {
       const st = getState(abs);
       if (!st) continue;
-      if (st.original == null) { errors.push(`cannot delete ${op.path}: file does not exist`); continue; }
+      if (st.original == null && !st.dangling && !st.isSymlink) { errors.push(`cannot delete ${op.path}: file does not exist`); continue; }
       st.text = null;
       st.deleted = true;
       mark(st);
@@ -782,18 +1352,39 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     }
 
     if (op.kind === 'move') {
+      if (String(op.to).includes('\0')) { errors.push('invalid move target contains NUL byte'); continue; }
       const toAbs = containedPath(rootAbs, op.to);
       if (!toAbs) { errors.push(`refusing move target outside root: ${op.to}`); continue; }
+      if (abs === toAbs || canonicalRelPath(relative(rootAbs, abs)) === canonicalRelPath(relative(rootAbs, toAbs))) {
+        errors.push(`cannot move ${primary} onto itself`);
+        continue;
+      }
+      if (!claimTarget(toAbs, canonicalRelPath(op.to))) continue;
       const from = getState(abs);
       const to = getState(toAbs);
       if (!from || !to) continue;
-      if (from.original == null) { errors.push(`cannot move ${primary}: file does not exist`); continue; }
-      if (to.original && !force) { errors.push(`move target ${op.to} already exists; use force to overwrite`); continue; }
-      to.text = from.text;
-      to.deleted = false;
-      to.bom = from.bom;
-      to.eol = from.eol;
-      to.mode = from.mode;
+      if (from.original == null && !from.dangling && !from.isSymlink) { errors.push(`cannot move ${primary}: file does not exist`); continue; }
+      if ((to.original != null || to.dangling || to.isSymlink) && !force) { errors.push(`move target ${op.to} already exists; use force to overwrite`); continue; }
+      if (from.isSymlink) {
+        to.isSymlink = true;
+        to.symlinkTarget = from.symlinkTarget;
+        to.original = null;
+        to.text = null;
+        to.deleted = false;
+        to.dangling = false;
+        to.mode = from.mode;
+        to.originalMode = from.originalMode;
+      } else {
+        to.isSymlink = false;
+        delete to.symlinkTarget;
+        to.text = from.text;
+        to.deleted = false;
+        to.dangling = false;
+        to.bom = from.bom;
+        to.eol = from.eol;
+        to.mode = from.mode;
+        to.originalMode = from.originalMode;
+      }
       from.text = null;
       from.deleted = true;
       mark(from);
@@ -805,6 +1396,8 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     if (op.kind === 'update') {
       const st = getState(abs);
       if (!st) continue;
+      if (st.invalidUtf8) { errors.push(`${op.path} is not valid UTF-8 text; refusing to edit`); continue; }
+      if (st.dangling) { errors.push(`${op.path} is a dangling symlink; refusing to edit`); continue; }
       if (st.binary) { errors.push(`${op.path} is a binary file; refusing to edit`); continue; }
       if (st.original == null) {
         if (dryRun) { results.push({ kind: 'update', path: op.path, action: 'would-edit', missing: true }); continue; }
@@ -814,13 +1407,12 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       let text = st.text ?? '';
       let changed = 0;
       let already = 0;
+      let modeChanged = false;
       if (op.modeChange?.new) {
         const mode = modeNumber(op.modeChange.new);
-        if (mode != null) { st.mode = mode; mark(st); }
+        if (mode != null && mode !== st.mode) { st.mode = mode; modeChanged = true; mark(st); }
       }
       for (const h of op.hunks || []) {
-        // One index per hunk application: the text may change under us, and the
-        // index is what makes the *next* hunk cost nothing.
         const index = indexOf(text);
         const policy: ResolvePolicy = {
           ...(fuzzy ? { fuzzy: true } : {}),
@@ -831,8 +1423,6 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
         const res = resolveHunk(index, h, withProfile);
         const out = applyResolution(index, res, { replaceAll: op.replaceAll === true });
         if (!out.ok) {
-          // The refusal text is part of the error contract; the *decision* is
-          // the resolution's, not a re-derivation here.
           if (res.kind === 'ambiguous') {
             errors.push(op.replaceAll === true
               ? `oldString matches ${res.count} regions in ${op.path}`
@@ -857,9 +1447,13 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       if (changed) {
         st.text = text;
         mark(st);
-        results.push({ kind: 'update', path: op.path, action: 'edit', hunks: changed });
+        results.push({ kind: 'update', path: op.path, action: 'edit', hunks: changed, ...(modeChanged ? { modeChanged: true } : {}) });
       } else if (already && !results.some((r) => r.path === op.path && r.action === 'already-applied')) {
         results.push({ kind: 'update', path: op.path, action: 'already-applied' });
+      }
+      if (modeChanged && !changed) {
+        mark(st);
+        results.push({ kind: 'update', path: op.path, action: 'chmod', mode: st.mode });
       }
       continue;
     }
@@ -868,23 +1462,55 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   }
 
   const applied = results.filter((r) => (
-    r.action !== 'already-applied' && r.action !== 'would-edit' && r.action !== 'excluded'
+    r.action !== 'already-applied' && r.action !== 'would-edit' && r.action !== 'excluded' && r.action !== 'unchanged'
   )).length;
+  const journalPath = join(journalDir(rootAbs), 'journal.jsonl');
+  if (dryRun && !errors.length) {
+    const previewRead = readJournal(rootAbs);
+    if (previewRead.errors.length) {
+      return {
+        applied: 0, dryRun, results: [...results], blocked: true, journal: journalPath,
+        errors: [`the journal at ${journalPath} could not be read (${previewRead.errors[0]!.file}:${previewRead.errors[0]!.line}: ${previewRead.errors[0]!.reason}); refusing a dry-run plan over a corrupt journal`],
+      };
+    }
+  }
   if (errors.length || dryRun) {
     return { applied, dryRun, results, errors, ...(excluded.length ? { excluded } : {}) };
   }
+  if (!ops || !ops.length) {
+    return { applied: 0, dryRun: false, results: [], errors: [] };
+  }
 
-  const journalPath = join(journalDir(rootAbs), 'journal.jsonl');
-  // Hash of the ops themselves: an agent that retries the same patch is
-  // recognized as already applied at the transaction level, instead of writing a
-  // duplicate transaction (and a duplicate backup) on every retry.
-  const idem = sha1(JSON.stringify(ops || []));
+  // Canonical hash over op semantics (sorted keys, NFC/slash paths, normalized
+  // mode spellings) so equivalent retries replay instead of applying twice.
+  const canonicalOps = (value: unknown): string => {
+    const walk = (v: unknown, key?: string): unknown => {
+      if (Array.isArray(v)) return v.map((x) => walk(x));
+      if (v && typeof v === 'object') {
+        const out: Record<string, unknown> = {};
+        for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+          const val = (v as Record<string, unknown>)[k];
+          if (val !== undefined) out[k] = walk(val, k);
+        }
+        return out;
+      }
+      if (typeof v === 'string' && (key === 'path' || key === 'from' || key === 'to' || key === 'moveTo')) {
+        return canonicalRelPath(v);
+      }
+      if (key === 'mode' && v != null) return modeNumber(v);
+      return v;
+    };
+    return JSON.stringify(walk(value));
+  };
+  const idem = sha1(canonicalOps(ops));
   const txn = `${Date.now().toString(36)}-${process.pid}-${(++txnSeq).toString(36)}`;
   let commitFailure: string | null = null;
   let replayed: ApplyResult | null = null;
   let journalBlocked: string | null = null;
+  let lockError: string | null = null;
 
-  withLock(rootAbs, () => {
+  try {
+    withLock(rootAbs, () => {
     // One read of the journal per transaction, not four: the rows are needed for
     // the replay check, for the chain head, and for nothing else. A read error is
     // fatal here — a journal we cannot parse is not a journal that says "nothing
@@ -920,6 +1546,8 @@ interface PlanRow {
   rel: string;
   st: FileState;
   nextBuf: Buffer | null;
+  symlinkTarget?: string;
+  modeChanged?: boolean;
   tmp?: string;
 }
 
@@ -928,11 +1556,21 @@ interface PlanRow {
       const st = state.get(abs);
       if (!st) continue;
       const rel = relative(rootAbs, abs).replace(/\\/g, '/');
+      if (st.deleted) {
+        // Delete/move of a symlink acts on the link itself, not its target.
+        const target = st.isSymlink ? abs : (st.original ? resolveWriteTarget(abs) : abs);
+        plan.push({ abs, target, rel, st, nextBuf: null });
+        continue;
+      }
+      if (st.isSymlink && st.symlinkTarget !== undefined) {
+        plan.push({ abs, target: abs, rel, st, nextBuf: null, symlinkTarget: st.symlinkTarget });
+        continue;
+      }
       const target = st.original ? resolveWriteTarget(abs) : abs;
-      if (st.deleted) { plan.push({ abs, target, rel, st, nextBuf: null }); continue; }
       const nextBuf = Buffer.from(encodeText(st.text ?? '', { bom: st.bom, eol: st.eol }), 'utf8');
-      if (st.original && st.original.equals(nextBuf)) continue;
-      plan.push({ abs, target, rel, st, nextBuf });
+      const modeChanged = st.mode != null && st.originalMode != null && st.mode !== st.originalMode;
+      if (st.original && st.original.equals(nextBuf) && !modeChanged) continue;
+      plan.push({ abs, target, rel, st, nextBuf, ...(modeChanged ? { modeChanged: true } : {}) });
     }
 
     // The read that produced the plan happened before this lock was taken; that
@@ -940,13 +1578,25 @@ interface PlanRow {
     // now with the bytes the plan was computed from, and refuse the whole
     // transaction if anything moved. Nothing is staged or journaled yet.
     for (const p of plan) {
-      const current = fileHash(p.abs);
+      const currentState = fileHashState(p.abs);
+      const current = currentState.status === 'present' ? currentState.hash : null;
       const recorded = preImageHash(p.st.original);
+      if (currentState.status === 'unreadable') {
+        conflicts.push({ path: p.rel, expected: recorded ?? 'absent', actual: null, reason: 'unreadable', unreadable: currentState.code });
+        continue;
+      }
+      const rechecked = containedPath(rootAbs, p.rel);
+      const liveTarget = p.st.isSymlink ? p.abs : (p.st.original ? resolveWriteTarget(p.abs) : p.abs);
+      if (!rechecked || resolve(liveTarget) !== resolve(p.target)) {
+        conflicts.push({ path: p.rel, expected: recorded ?? 'absent', actual: current, reason: 'changed-since-read' });
+        continue;
+      }
       if (current !== recorded) {
         conflicts.push({ path: p.rel, expected: recorded ?? 'absent', actual: current, reason: 'changed-since-read' });
       }
     }
     if (conflicts.length) return;
+    appendTxnState(rootAbs, txn, 'begun');
 
     // Phase 1: stage every new body next to its target. Nothing in the worktree
     // changes until all of them are staged, so a failure here (disk full, a
@@ -955,7 +1605,7 @@ interface PlanRow {
     const staged = [];
     try {
       for (const p of plan) {
-        if (!p.nextBuf) continue;
+        if (!p.nextBuf || p.symlinkTarget !== undefined) continue;
         mkdirSync(dirname(p.target) || '.', { recursive: true });
         const tmp = `${p.target}.thaum-${process.pid}-${Date.now()}.tmp`;
         p.tmp = tmp;
@@ -974,9 +1624,10 @@ interface PlanRow {
         staged.push(p);
       }
     } catch (err) {
-      for (const s of staged) {
-        if (s.tmp) { try { rmSync(s.tmp, { force: true }); } catch { /* temp already gone */ } }
+      for (const p of plan) {
+        if (p.tmp) { try { rmSync(p.tmp, { force: true }); } catch { /* temp already gone */ } }
       }
+      appendTxnState(rootAbs, txn, 'aborted');
       throw err;
     }
 
@@ -989,25 +1640,31 @@ interface PlanRow {
     let firstRow = true;
     for (const p of plan) {
       const backup = p.st.original ? backupBuffer(rootAbs, p.st.original) : null;
-      const after = p.nextBuf ? sha1(p.nextBuf) : null;
+      const symlinkHash = p.symlinkTarget !== undefined ? sha1(Buffer.from(`symlink:${p.symlinkTarget}`, 'utf8')) : null;
+      const after = p.symlinkTarget !== undefined ? symlinkHash : p.nextBuf ? sha1(p.nextBuf) : null;
+      const rowModeChanged = p.symlinkTarget === undefined && p.st.mode != null && p.st.originalMode != null && p.st.mode !== p.st.originalMode;
       prevHash = appendJournal(rootAbs, {
         txn,
         idem,
         at,
-        op: p.nextBuf ? (p.st.original ? 'write' : 'create') : 'delete',
+        op: p.symlinkTarget !== undefined ? 'symlink' : p.nextBuf ? (p.st.original ? 'write' : 'create') : 'delete',
         path: p.rel,
         before: backup,
         after,
         backup,
         mode: p.st.mode,
+        beforeMode: p.st.originalMode,
+        ...(rowModeChanged ? { modeChanged: true } : {}),
+        ...(p.symlinkTarget !== undefined ? { symlink: p.symlinkTarget } : {}),
         actor,
         request,
         inputHash: backup ?? 'absent',
         outputHash: after ?? 'absent',
         ...(parents.length ? { parents } : {}),
-        // The transformation itself, recorded once per transaction so a replay
-        // can re-derive the post-image instead of merely trusting it.
-        ...(firstRow ? { ops: ops || [] } : {}),
+        ...(firstRow ? {
+          ops: ops || [],
+          applyOpts: { fuzzy, keepTrailingWs: opts.keepTrailingWs, lang: opts.lang },
+        } : {}),
       }, prevHash);
       firstRow = false;
     }
@@ -1020,7 +1677,17 @@ interface PlanRow {
     const committed: PlanRow[] = [];
     try {
       for (const p of plan) {
-        if (!p.nextBuf) { if (existsSync(p.target)) rmSync(p.target, { force: true }); committed.push(p); continue; }
+        if (p.symlinkTarget !== undefined) {
+          try { lstatSync(p.abs); rmSync(p.abs, { force: true }); } catch { /* absent */ }
+          symlinkSync(p.symlinkTarget, p.abs);
+          committed.push(p);
+          continue;
+        }
+        if (!p.nextBuf) {
+          try { lstatSync(p.target); rmSync(p.target, { force: true }); } catch { /* absent */ }
+          committed.push(p);
+          continue;
+        }
         if (!p.tmp) throw new Error(`staged write for ${p.rel} has no temp file`);
         renameSync(p.tmp, p.target);
         committed.push(p);
@@ -1028,20 +1695,35 @@ interface PlanRow {
           try { chmodSync(p.target, p.st.mode); } catch { /* chmod is best-effort on some filesystems */ }
         }
       }
+      appendTxnState(rootAbs, txn, 'committed');
     } catch (err) {
       const unrestored = restorePreImages(
-        [...committed].reverse().map((p) => ({ abs: p.target, rel: p.rel, original: p.st.original })),
+        [...committed].reverse().map((p) => ({ abs: p.target, rel: p.rel, original: p.st.original, mode: p.st.originalMode })),
       );
       for (const p of plan) {
         if (p.tmp && !committed.includes(p)) { try { rmSync(p.tmp, { force: true }); } catch { /* already gone */ } }
       }
+      if (!unrestored.length) appendTxnState(rootAbs, txn, 'aborted');
       commitFailure = unrestored.length
         ? `${(err as Error).message}; could not restore ${unrestored.join(', ')} — run \`thaum recover\` to restore from the journal`
         : `${(err as Error).message}; rolled back ${committed.length} file(s), nothing was left half-applied`;
     }
   });
+  } catch (err) {
+    const message = (err as Error).message || String(err);
+    // Existing contract: a held/changed lock is an exception (the caller must
+    // retry or inspect the live lock). Failures inside the locked apply are
+    // reported through the documented errors result instead.
+    if (/another apply is running|apply lock in .* changed while checking staleness|could not acquire the apply lock/.test(message)) {
+      throw err;
+    }
+    lockError = message;
+  }
 
   if (replayed) return replayed;
+  if (lockError) {
+    return { applied: 0, dryRun: false, results: [...results], errors: [lockError], blocked: true, journal: journalPath };
+  }
   if (journalBlocked) {
     return { applied: 0, dryRun: false, results: [], errors: [journalBlocked], blocked: true, journal: journalPath };
   }
