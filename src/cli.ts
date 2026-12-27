@@ -42,6 +42,7 @@ import { lastConfirmed, rememberApplied, confirmAllPending, undoTargets } from '
 import { pickFreePort, portCandidates } from './ports.js';
 import { parseReleaseRequest } from './release.js';
 import { friendlyCliFailure, friendlySnag, logText, statusLine } from './voice.js';
+import { auditLearning } from './learn-store.js';
 
 /**
  * The command modules are loaded on demand.
@@ -495,7 +496,8 @@ async function cmdAudit(opts: ParsedArgs) {
   const journal = auditJournal(root);
   const { auditMetrics } = await lazy.metrics();
   const metrics = auditMetrics(root);
-  const ok = journal.ok && metrics.ok;
+  const learning = auditLearning(root);
+  const ok = journal.ok && metrics.ok && learning.ok;
   const entries = journalEntries(root);
   const last = entries.length ? entries[entries.length - 1] : null;
   const lastTxn = last
@@ -508,7 +510,7 @@ async function cmdAudit(opts: ParsedArgs) {
     }
     : null;
   if (opts.json) {
-    process.stdout.write(`${JSON.stringify({ ...journal, journal, metrics, ok, lastTxn }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...journal, journal, metrics, learning, ok, lastTxn }, null, 2)}\n`);
   } else {
     const readErrors = journal.errors?.length || 0;
     process.stdout.write(`journal: ${journal.ok
@@ -517,13 +519,14 @@ async function cmdAudit(opts: ParsedArgs) {
         ? `UNREADABLE (${readErrors} bad line(s), first at ${journal.errors?.[0]?.file}:${journal.errors?.[0]?.line})`
         : `BROKEN at entry ${journal.at}`}\n`);
     process.stdout.write(`metrics: ${metrics.ok ? `ok (${metrics.entries} entries)` : `BROKEN at entry ${metrics.at}`}\n`);
+    process.stdout.write(`learning: ${learning.ok ? `ok (${learning.entries} entries)` : `BROKEN (${learning.error || 'corrupt learning store'})`}\n`);
     if (lastTxn) {
       const request = lastTxn.request ? ` for ${lastTxn.request}` : '';
       process.stdout.write(`last txn: ${lastTxn.txn} by ${lastTxn.actor}${request} (${lastTxn.files} file(s), ${lastTxn.at})\n`);
     }
   }
   if (!ok) {
-    process.stderr.write(`${statusLine('warn', '  Try: `thaum audit --root . --json` shows the first broken entry; inspect `.thaum/journal.jsonl` and `.thaum/metrics.jsonl` before applying again.', process.stderr)}\n`);
+    process.stderr.write(`${statusLine('warn', '  Try: `thaum audit --root . --json` shows the first broken entry; inspect `.thaum/journal.jsonl`, `.thaum/metrics.jsonl` and `.thaum/learning.jsonl` before applying again.', process.stderr)}\n`);
     process.exit(1);
   }
 }
@@ -586,8 +589,21 @@ async function cmdLearn(opts: ParsedArgs) {
   const minEvidence = Number.isFinite(opts.minEvidence) ? opts.minEvidence : undefined;
   if (opts.accept) {
     const { accept } = await lazy.learn();
-    const signed = accept(root, opts.accept, { minEvidence });
+    let signed: Awaited<ReturnType<typeof accept>>;
+    try {
+      signed = accept(root, opts.accept, { minEvidence });
+    } catch (err) {
+      fail((err as Error).message, 1, 'Run `thaum learn` to inspect proposals and their proof checks; only proven proposals can be signed.');
+      return;
+    }
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(signed, null, 2)}\n`);
+      return;
+    }
     process.stdout.write(`accepted proposal ${signed.id}: ${signed.key}=${JSON.stringify(signed.value)} -> ${signed.file}\n`);
+    if (signed.txn) {
+      process.stdout.write(`transaction ${signed.txn} recorded by learn (${signed.inverse?.length || 0} inverse op(s); \`thaum recover --root .\` can roll it back)\n`);
+    }
     return;
   }
   const [{ propose, learnText }, { summary: metricsSummary }] = await Promise.all([lazy.learn(), lazy.metrics()]);

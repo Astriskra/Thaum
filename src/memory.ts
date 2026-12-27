@@ -13,7 +13,11 @@
 // duplicates, keeps the newest value for a key, and caps the ring. Nothing is
 // invented and nothing is sent anywhere.
 
+import { createHash } from 'node:crypto';
 import { createLru } from './cache.js';
+import { appendLearning, foldLearning, readLearning, type LearningEntry } from './learn-store.js';
+import { fileDigest, normalizeRepoPath } from './profiles.js';
+import type { Opts } from './types.js';
 
 export type MemoryKind = 'edit' | 'choice' | 'note' | 'fact';
 
@@ -298,4 +302,120 @@ export function rejectedPaths(session?: string, limit = 8): string[] {
 export function resetMemory(): void {
   sessions.clear();
   seq = 0;
+}
+
+/* ------------------------- repo-scoped semantic facts -------------------- */
+
+export interface RepoFactInput {
+  id?: string;
+  text: string;
+  path?: string;
+  digest?: string;
+  ttlMs?: number;
+  evidence?: readonly string[];
+}
+
+export type RepoFactStatus = 'active' | 'stale' | 'expired' | 'superseded';
+
+export interface RepoFact {
+  id: string;
+  text: string;
+  path?: string;
+  digest?: string;
+  status: RepoFactStatus;
+  entry: LearningEntry;
+}
+
+function factId(text: string): string {
+  return `fact_${createHash('sha1').update(text).digest('hex').slice(0, 12)}`;
+}
+
+/**
+ * Add a repo-scoped semantic fact. Facts are expectations, not automatic
+ * commands: when `path` + `digest` are given, the fact becomes `stale` as soon
+ * as the file bytes move. The store is local-only and append-only; a repeated
+ * id supersedes the previous value instead of erasing it.
+ */
+export function rememberRepoFact(
+  root: string,
+  input: RepoFactInput,
+  opts: Opts = {},
+  at?: string,
+): LearningEntry {
+  const text = String(input.text ?? '').trim().slice(0, 300);
+  if (!text) throw new Error('a repo fact needs non-empty text');
+  const id = input.id ? String(input.id) : factId(text);
+  const rel = input.path ? normalizeRepoPath(root, input.path) : null;
+  if (input.path && !rel) throw new Error(`repo fact path is outside the repository root: ${input.path}`);
+  const digest = input.digest || (rel ? fileDigest(root, rel) : undefined);
+  const value = {
+    text,
+    ...(rel ? { path: rel } : {}),
+    ...(digest ? { digest } : {}),
+    evidence: [...new Set((input.evidence || []).map(String))],
+  };
+  const row = appendLearning(root, {
+    collection: 'fact',
+    id,
+    value,
+    evidence: value.evidence,
+    ...(digest ? { digest } : {}),
+    ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
+    reason: 'learned repository fact',
+    ...(at ? { at } : {}),
+  }, opts);
+  return { ...row, status: 'active' };
+}
+
+/** Active facts after TTL and digest checks; stale facts are reported, not used. */
+export function repoFacts(root: string, opts: Opts = {}, now = Date.now()): RepoFact[] {
+  const entries = foldLearning(readLearning(root, opts), now)
+    .filter((e) => e.collection === 'fact');
+  const out: RepoFact[] = [];
+  for (const entry of entries) {
+    const value = (entry.value || {}) as Record<string, any>;
+    const text = String(value.text ?? '');
+    if (!text) continue;
+    let status: RepoFactStatus = entry.status === 'expired' ? 'expired'
+      : entry.status === 'superseded' ? 'superseded' : 'active';
+    const path = typeof value.path === 'string' ? value.path : undefined;
+    const digest = typeof value.digest === 'string' ? value.digest : undefined;
+    if (status === 'active' && path && digest && fileDigest(root, path) !== digest) status = 'stale';
+    if (entry.status === 'superseded' && out.some((f) => f.id === entry.id && f.status !== 'superseded')) continue;
+    out.push({
+      id: String(entry.id),
+      text,
+      ...(path ? { path } : {}),
+      ...(digest ? { digest } : {}),
+      status,
+      entry,
+    });
+  }
+  return out;
+}
+
+/** Active, non-stale repo facts as plain entries (for runtime meta / state). */
+export function activeRepoFacts(root: string, opts: Opts = {}, now = Date.now()): RepoFact[] {
+  try {
+    return repoFacts(root, opts, now).filter((f) => f.status === 'active');
+  } catch {
+    // Fail closed: a corrupt semantic store contributes no facts. Callers that
+    // need to surface the corruption use auditLearning directly.
+    return [];
+  }
+}
+
+/** Human-readable summary for `state`/diagnostics. */
+export function describeRepoFacts(root: string, opts: Opts = {}): string {
+  try {
+    const facts = repoFacts(root, opts);
+    const active = facts.filter((f) => f.status === 'active');
+    const stale = facts.filter((f) => f.status === 'stale');
+    if (!facts.length) return 'No repo facts learned yet.';
+    const lines = active.slice(-10).map((f) => `- [${f.status}] ${f.text}${f.path ? ` (${f.path})` : ''}`);
+    const staleLine = stale.length ? `\n(${stale.length} stale fact(s) withheld until re-verified)` : '';
+    return `${active.length} active repo fact(s):\n${lines.join('\n')}${staleLine}`;
+  } catch (err) {
+    return `Repo facts unavailable: ${(err as Error).message}`;
+  }
 }

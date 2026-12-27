@@ -30,6 +30,8 @@ const TAG_KEYS = new Set([
   'tier', 'outcome', 'format', 'strategy', 'intent', 'dialect', 'lang',
   'cached', 'warnings', 'ok', 'action', 'code', 'le',
   'verdict', 'reason', 'kind',
+  'turn', 'state', 'session', 'pathHash', 'artifact', 'rule', 'profile', 'case',
+  'fact', 'proof', 'replay', 'quorum',
 ]);
 
 const SAFE = /^[a-z0-9_:.+-]{1,40}$/;
@@ -87,6 +89,14 @@ function recentRing(n: number): MetricRow[] {
  * process. The ids are random per call, so this cannot collide.
  */
 const countedCalls = new Set<string>();
+const countedOutcomes = new Set<string>();
+
+function safePathHash(root: string | null, value: unknown): string | null {
+  if (!root) return null;
+  const raw = String(value ?? '').replace(/\\/g, '/').replace(/^\.\//, '').trim().normalize('NFC');
+  if (!raw || raw.includes('\0')) return null;
+  try { return hashTag(root, raw); } catch { return null; }
+}
 
 function canonical(tags: Record<string, unknown>): string {
   return Object.keys(tags || {}).sort().map((k) => `${k}=${tags[k]}`).join(',');
@@ -317,6 +327,13 @@ export function hashTag(root: string, value: unknown): string {
 /** Record the verdicts already computed for a response. */
 export function recordOutcome(result: Decision, extra: Record<string, any> = {}): void {
   const meta = result?.meta || ({} as Decision['meta']);
+  const turn = String(meta.turnId || extra.turnId || '').trim();
+  const root = extra.root ? String(extra.root) : null;
+  const sessionTag = (root && extra.sessionId) ? hashTag(root, String(extra.sessionId)) : '';
+  const joinTags = {
+    ...(turn ? { turn } : {}),
+    ...(sessionTag ? { session: sessionTag } : {}),
+  };
   const tags = {
     format: meta.format,
     strategy: meta.strategy,
@@ -324,29 +341,94 @@ export function recordOutcome(result: Decision, extra: Record<string, any> = {})
     dialect: extra.dialect,
     cached: meta.cache,
     warnings: (meta.warnings || []).length,
+    ...joinTags,
   };
   record('response', tags);
   // The harness's verdicts for the calls this turn made. Each call is counted
   // once, however many later turns quote it.
-  const verdicts = (meta.verdicts as Array<{ id?: string; verdict?: string; reason?: string; kind?: string }> | undefined) || [];
-  recordVerdicts(verdicts);
+  const verdicts = (meta.verdicts as Array<{ id?: string; verdict?: string; reason?: string; kind?: string; path?: string | null }> | undefined) || [];
+  recordVerdicts(verdicts, root, extra.cfg || {}, joinTags);
   for (const r of meta.receipts || []) {
-    record('anchor', { tier: r.tier, outcome: r.unique ? 'unique' : 'not-unique' });
+    const receiptTurnTags = {
+      ...joinTags,
+      ...(root && (r as any).path ? { pathHash: safePathHash(root, (r as any).path) } : {}),
+    };
+    record('anchor', { tier: r.tier, outcome: r.unique ? 'unique' : 'not-unique', ...receiptTurnTags });
     // How far the anchor sat from where the paste said it belonged, and how much
     // context had to be grown to make it unique. These are the per-hunk signals
     // `thaum learn` proposes per-repo settings from.
     if (typeof r.drift === 'number' && Number.isFinite(r.drift)) observe('anchor_drift', r.drift, { tier: r.tier });
     if (typeof r.pad === 'number' && Number.isFinite(r.pad)) observe('anchor_pad', r.pad, { tier: r.tier });
   }
+  const outcome = outcomeOf(result);
+  let wroteOutcome = false;
+  if (outcome && turn) {
+    const key = `${turn}|${outcome.state}|${outcome.reason || ''}`;
+    if (!countedOutcomes.has(key)) {
+      countedOutcomes.add(key);
+      if (countedOutcomes.size > MAX_COUNTED) {
+        const oldest = countedOutcomes.values().next().value;
+        if (oldest !== undefined) countedOutcomes.delete(oldest);
+      }
+      record('outcome', {
+        state: outcome.state,
+        turn,
+        format: meta.format,
+        ...(outcome.reason ? { reason: outcome.reason } : {}),
+        ...(sessionTag ? { session: sessionTag } : {}),
+      });
+      wroteOutcome = true;
+    }
+  }
   if (Number.isFinite(extra.ms)) observe('response_ms', extra.ms, { dialect: extra.dialect });
   if (Number.isFinite(meta.inTokens)) observe('in_tokens', meta.inTokens);
   if (Number.isFinite(meta.outTokens)) observe('out_tokens', meta.outTokens);
-  if (extra.root && shouldFlush()) flush(extra.root, extra.cfg || {});
+  if (root && (wroteOutcome || shouldFlush())) flush(root, extra.cfg || {});
+}
+
+/** Derive the consequence state of a decision from its own verdicts/format. */
+export function outcomeOf(result: Decision): { state: string; reason?: string } | null {
+  const meta: any = result?.meta || {};
+  if (meta.canned) return null;
+  const format = String(meta.format || '');
+  const toolCalls = Array.isArray(result?.toolCalls) ? result.toolCalls.length : 0;
+  if (result.mode === 'tools' && toolCalls > 0 && format !== 'verified') return null;
+  const verdicts = (meta.turnVerdicts || meta.verdicts || []) as Array<{ verdict?: string; reason?: string }>;
+  const failed = verdicts.filter((v) => v?.verdict === 'failed');
+  const ok = verdicts.filter((v) => v?.verdict === 'ok');
+  if (format === 'verified') return { state: 'confirmed' };
+  if (format === 'verify-failed' || format === 'repair-failed' || format === 'blocked'
+    || format === 'truncated-read' || format === 'repair-stale' || format === 'ask-empty' || format === 'ask-expired') {
+    return { state: 'failed', ...(failed[0]?.reason ? { reason: String(failed[0].reason) } : {}) };
+  }
+  if (verdicts.length) {
+    if (failed.length && ok.length) {
+      return { state: 'partial', ...(failed[0]?.reason ? { reason: String(failed[0].reason) } : {}) };
+    }
+    if (failed.length) {
+      return { state: 'failed', ...(failed[0]?.reason ? { reason: String(failed[0].reason) } : {}) };
+    }
+    if (ok.length && (format === 'terminal' || format === 'repair')) return { state: 'applied' };
+  }
+  return null;
 }
 
 /** Record explicit satisfaction and flush immediately (rare, valuable). */
-export function recordFeedback(ok: unknown, warnings: unknown, root: string | null, opts: Opts = {}): void {
-  record('feedback', { ok: ok === 'bad' ? 'bad' : 'ok', warnings: Number(warnings) || 0 });
+export function recordFeedback(
+  ok: unknown,
+  warnings: unknown,
+  root: string | null,
+  opts: Opts = {},
+  join: { turn?: string; sessionId?: string } = {},
+): void {
+  const turn = String(join.turn || '').trim();
+  const sessionTag = root && join.sessionId ? hashTag(root, String(join.sessionId)) : '';
+  record('feedback', {
+    ok: ok === 'bad' ? 'bad' : 'ok',
+    warnings: Number(warnings) || 0,
+    ...(turn ? { turn } : {}),
+    ...(sessionTag ? { session: sessionTag } : {}),
+  });
   if (root) flush(root, opts);
 }
 
@@ -360,9 +442,10 @@ export function recordFeedback(ok: unknown, warnings: unknown, root: string | nu
  * it.
  */
 export function recordVerdicts(
-  verdicts: readonly { id?: string; verdict?: string; reason?: string; kind?: string }[] | null | undefined,
+  verdicts: readonly { id?: string; verdict?: string; reason?: string; kind?: string; path?: string | null }[] | null | undefined,
   root: string | null = null,
   opts: Opts = {},
+  join: { turn?: string; session?: string } = {},
 ): void {
   if (!verdicts || !verdicts.length) return;
   for (const v of verdicts) {
@@ -377,6 +460,10 @@ export function recordVerdicts(
     const verdict = v?.verdict === 'ok' ? 'ok' : v?.verdict === 'failed' ? 'failed' : 'unknown';
     const tags: Record<string, unknown> = { verdict, kind: String(v?.kind ?? '') };
     if (v?.reason) tags.reason = v.reason;
+    if (join.turn) tags.turn = join.turn;
+    if (join.session) tags.session = join.session;
+    const pathHash = safePathHash(root, v?.path);
+    if (pathHash) tags.pathHash = pathHash;
     record('tool_verdict', tags);
   }
   if (root) flush(root, opts);
@@ -408,4 +495,5 @@ export function reset(): void {
   ring = [];
   ringHead = 0;
   countedCalls.clear();
+  countedOutcomes.clear();
 }

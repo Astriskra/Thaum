@@ -22,7 +22,10 @@ import { gatesFor, normalizeVariant } from './variant.js';
 import { contextOf } from './context.js';
 import { compactionPromptKind, isCompactionPrompt, buildCompactionSummary } from './compaction.js';
 import { requestProjectRoot } from './manifest.js';
-import { remember, rejectedPaths } from './memory.js';
+import { remember, rejectedPaths, activeRepoFacts } from './memory.js';
+import { cleanTurnId, turnIdFor } from './experience.js';
+import { learnedPathPolicy } from './profiles.js';
+import { resolveCase } from './cases.js';
 import {
   readVerdict, mutationKind, structuredFlag, classifyFailure as verdictClassifyFailure,
   type ToolKind, type ToolVerdict,
@@ -58,6 +61,8 @@ interface History {
   successfulMutations?: number;
   /** Every verdict read this turn, with the harness's own words. */
   verdicts?: ToolVerdict[];
+  /** Verdicts whose tool result belongs to the current user turn. */
+  turnVerdicts?: ToolVerdict[];
   /** The ids of the calls the harness said succeeded. */
   okCalls?: string[];
   errored?: boolean;
@@ -342,6 +347,7 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
   const mutatedPaths = new Set<string>();
   let successfulMutations = 0;
   const verdicts: ToolVerdict[] = [];
+  const turnVerdicts: ToolVerdict[] = [];
   const okCalls: string[] = [];
   for (const { m, id, index } of toolMsgs) {
     const call = callById.get(id);
@@ -377,6 +383,7 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
     // flag first, and the text only for a tool whose output *is* a verdict.
     const verdict = readVerdict(m, judgementKind, id, call.name, pathOf(call.args));
     verdicts.push(verdict);
+    if (index > lastUserIdx) turnVerdicts.push(verdict);
     if (verdict.verdict === 'failed') {
       failures.push({
         id,
@@ -522,6 +529,7 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
     mutatedPaths,
     okCalls,
     verdicts,
+    turnVerdicts,
     editsAfterUser,
     toolResults: toolMsgs.length > 0,
     toolOutcomes,
@@ -1167,20 +1175,69 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   const inTokens = tokens.total;
   runOpts.inTokens = inTokens;
   runOpts.modelId = model;
+  const lastUserText = hist.lastUserIdx >= 0 ? textOf(messages[hist.lastUserIdx]) : '';
+  const turnId = cleanTurnId(opts.turnId)
+    || turnIdFor(opts.sessionId || 'default', stripHarnessRef(lastUserText), hist.lastUserIdx);
   const meta: DecisionMeta = {
     model, source, format: 'unknown', intent: 'unknown', ops: 0, warnings, inTokens,
     cachedTokens: tokens.cached,
     cacheHitRate: inTokens > 0 ? tokens.cached / inTokens : 0,
     cache: cached ? 'HIT' : 'MISS', outTokens: 0, variant,
+    turnId,
     context: contextOf(inTokens, opts, model),
     // The harness's own verdicts for every call in this turn. They travel in
     // the meta so the boundary can count them in the ledger: a rejected edit
     // is the one piece of ground truth about whether the plan was right.
     verdicts: hist.verdicts || [],
+    ...(hist.turnVerdicts?.length ? { turnVerdicts: hist.turnVerdicts } : {}),
     ...(feedback.length ? { feedback } : {}),
   };
+  // Learned repo facts are expectations checked at turn start; stale ones are
+  // withheld by activeRepoFacts rather than silently applied.
+  if (runOpts.root && !runOpts.rootUnavailable) {
+    const facts = activeRepoFacts(runOpts.root, runOpts);
+    if (facts.length) {
+      meta.repoFacts = facts.map((f) => ({ id: f.id, text: f.text, ...(f.path ? { path: f.path } : {}) }));
+    }
+  }
+  // Path-bound learning: ignore a profile whose digest has moved and say so.
+  const profileTargets = (parsed.ops || []).map((o) => (o.kind === 'move' ? o.from : o.path)).filter((p): p is string => !!p);
+  const learnedPolicy = (runOpts.root && !runOpts.rootUnavailable && profileTargets.length)
+    ? learnedPathPolicy(runOpts.root, profileTargets, runOpts)
+    : { readFirstPaths: [] as string[], used: [], stale: [] };
+  if (learnedPolicy.error) {
+    warnings.push(`learned path profiles could not be read (${learnedPolicy.error}); continuing with unlearned behaviour`);
+  }
+  for (const s of learnedPolicy.stale) {
+    warnings.push(`learned path profile for ${s.path} is stale (file digest moved); ignoring it until re-learned`);
+  }
   const bases = parsed.ops.some((o) => o.kind === 'update') ? preImageBases(runOpts) : null;
-  const anchorOpts = bases ? { ...runOpts, bases } : runOpts;
+  const anchorOpts: Opts = {
+    ...(bases ? { ...runOpts, bases } : runOpts),
+    ...(learnedPolicy.maxContext !== undefined && runOpts.maxContext === undefined ? { maxContext: learnedPolicy.maxContext } : {}),
+    ...(learnedPolicy.fuzzy === true && runOpts.fuzzy === undefined ? { fuzzy: true } : {}),
+  };
+  if (learnedPolicy.used.length) {
+    meta.learnedProfiles = learnedPolicy.used.map((u) => ({
+      path: u.path,
+      hash: u.hash,
+      digest: u.profile.digest,
+      ...(u.profile.maxContext !== undefined ? { maxContext: u.profile.maxContext } : {}),
+      ...(u.profile.fuzzy ? { fuzzy: true } : {}),
+      ...(u.profile.readFirst ? { readFirst: true } : {}),
+    }));
+  }
+  if (hist.failures.length && runOpts.root && !runOpts.rootUnavailable) {
+    const firstFailure = hist.failures[0]!;
+    const rc = resolveCase(runOpts.root, {
+      kind: firstFailure.kind || 'unknown',
+      reason: firstFailure.reason,
+      path: firstFailure.path,
+    }, runOpts);
+    if (rc.status === 'active' && rc.case) {
+      meta.learnedCase = { signature: rc.signature, verified: true, steps: rc.case.steps };
+    }
+  }
 
   // symbolic-review: deterministic lint, never tool calls.
   if (model.includes('review') || body.symbolic_review === true) {
@@ -1947,13 +2004,16 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     .filter((p) => [...hist.callById.values()]
       .some((c) => mutatesCall(c) && c.index > hist.lastUserIdx
         && normalizePath(String(pathOf(c.args) ?? '')) === p));
-  const wantsPreflight = !!opts.preflightRead || ops.some((o) => {
+  const learnedReadFirst = learnedPolicy.readFirstPaths.map((p) => normalizePath(p));
+  const wantsPreflight = !!opts.preflightRead || learnedReadFirst.length > 0 || ops.some((o) => {
     const p = o.kind === 'move' ? o.from : o.path;
-    return p != null && rejectedInThisChat.includes(normalizePath(p));
+    return p != null && (rejectedInThisChat.includes(normalizePath(p)) || learnedReadFirst.includes(normalizePath(p)));
   });
   if (wantsPreflight && !hist.preflightPending && ops.length) {
     const targets = [...new Set(ops.map((o) => (o.kind === 'move' ? o.from : o.path)).filter((p): p is string => !!p))];
-    const missing = targets.filter((p) => !hist.readPaths.has(p));
+    const missing = targets.filter((p) => (learnedReadFirst.length > 0 && learnedReadFirst.includes(normalizePath(p)))
+      ? !hist.readPaths.has(p)
+      : !hist.readPaths.has(p));
     if (missing.length) {
       const readCalls = buildReadCalls(missing, tools, warnings);
       if (readCalls.length) {
@@ -2079,6 +2139,7 @@ function cannedDecision(
     cacheHitRate: 0,
     cache: 'SKIP',
     variant,
+    turnId: cleanTurnId(opts.turnId) || turnIdFor(opts.sessionId || 'default', stripHarnessRef(raw), lastUserIdx),
     context: contextOf(0, opts, model),
     verdicts: [],
     inputClass: claim,

@@ -76,12 +76,26 @@ interface ServerRuntime {
   stats: StatsLedger;
   /** Warning count of the most recent completed response, for /feedback. */
   lastWarnings: number;
+  /** Turn/session of the most recent response, for feedback join tags. */
+  lastTurnId?: string;
+  lastSessionId?: string;
 }
 
 /** A request may tag its own response with X-Symbolic-Feedback: ok|bad. */
-function observeFeedback(req: http.IncomingMessage, cfg: Opts, warnings: number): void {
+function observeFeedback(
+  req: http.IncomingMessage,
+  cfg: Opts,
+  warnings: number,
+  turnId?: string,
+  sessionId?: string,
+): void {
   const value = String(req.headers['x-symbolic-feedback'] || '').toLowerCase();
-  if (value === 'ok' || value === 'bad') recordFeedback(value, warnings, rootOf(cfg), cfg);
+  if (value === 'ok' || value === 'bad') {
+    recordFeedback(value, warnings, rootOf(cfg), cfg, {
+      ...(turnId ? { turn: turnId } : {}),
+      ...(sessionId ? { sessionId } : {}),
+    });
+  }
 }
 
 const LOCAL_ORIGIN = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
@@ -826,6 +840,12 @@ async function handle(
       body.warnings !== undefined && Number.isFinite(Number(body.warnings)) ? Number(body.warnings) : runtime.lastWarnings,
       rootOf(cfg),
       cfg,
+      {
+        ...(String(body.turnId ?? body.turn ?? req.headers['x-symbolic-turn'] ?? runtime.lastTurnId ?? '').trim()
+          ? { turn: String(body.turnId ?? body.turn ?? req.headers['x-symbolic-turn'] ?? runtime.lastTurnId ?? '').trim() }
+          : {}),
+        sessionId: String(body.sessionId ?? body.session_id ?? reqCfg.sessionId ?? runtime.lastSessionId ?? 'default'),
+      },
     );
     return sendJson(res, 200, { recorded: value }, { 'X-Request-Id': requestId });
   }
@@ -918,9 +938,11 @@ async function handle(
     record(stats, { result, format: result.meta.format || 'unknown', route: path, ms });
     persistStats(cfg, stats);
     runtime.lastWarnings = result.meta.warnings?.length || 0;
-    recordOutcome(result, { dialect: 'chat', ms, root: rootOf(cfg), cfg });
+    runtime.lastTurnId = String(result.meta.turnId || runtime.lastTurnId || '');
+    runtime.lastSessionId = reqCfg.sessionId || runtime.lastSessionId || 'default';
+    recordOutcome(result, { dialect: 'chat', ms, root: rootOf(cfg), cfg, sessionId: reqCfg.sessionId });
     maybeCompactMemory(reqCfg, stats);
-    observeFeedback(req, cfg, runtime.lastWarnings);
+    observeFeedback(req, cfg, runtime.lastWarnings, runtime.lastTurnId, runtime.lastSessionId);
     const headers = symbolicHeaders(result, requestId, ms);
     logLine(cfg, {
       route: path,
@@ -951,8 +973,10 @@ async function handle(
     record(stats, { result, format: result.meta.format || 'unknown', route: path, ms });
     persistStats(cfg, stats);
     runtime.lastWarnings = result.meta.warnings?.length || 0;
-    recordOutcome(result, { dialect: 'responses', ms, root: rootOf(cfg), cfg });
-    observeFeedback(req, cfg, runtime.lastWarnings);
+    runtime.lastTurnId = String(result.meta.turnId || runtime.lastTurnId || '');
+    runtime.lastSessionId = reqCfg.sessionId || runtime.lastSessionId || 'default';
+    recordOutcome(result, { dialect: 'responses', ms, root: rootOf(cfg), cfg, sessionId: reqCfg.sessionId });
+    observeFeedback(req, cfg, runtime.lastWarnings, runtime.lastTurnId, runtime.lastSessionId);
     const headers = symbolicHeaders(result, requestId, ms);
     const response = chatToResponses(result, body, cfg);
     if (body.store !== false) {
@@ -983,8 +1007,10 @@ async function handle(
     record(stats, { result, format: result.meta.format || 'unknown', route: path, ms });
     persistStats(cfg, stats);
     runtime.lastWarnings = result.meta.warnings?.length || 0;
-    recordOutcome(result, { dialect: 'anthropic', ms, root: rootOf(cfg), cfg });
-    observeFeedback(req, cfg, runtime.lastWarnings);
+    runtime.lastTurnId = String(result.meta.turnId || runtime.lastTurnId || '');
+    runtime.lastSessionId = reqCfg.sessionId || runtime.lastSessionId || 'default';
+    recordOutcome(result, { dialect: 'anthropic', ms, root: rootOf(cfg), cfg, sessionId: reqCfg.sessionId });
+    observeFeedback(req, cfg, runtime.lastWarnings, runtime.lastTurnId, runtime.lastSessionId);
     const headers = symbolicHeaders(result, requestId, ms);
     const message = chatToAnthropic(result, body, cfg);
     if (body.stream) return sendSse(res, headers, anthropicSseFrames(message));
