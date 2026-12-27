@@ -32,12 +32,27 @@ export const HISTORY_TRANSITIONS = [
  *   'unknown' — not confirmed, or a legacy record with no outcome recorded
  */
 export type LandingOutcome = 'all' | 'partial' | 'unknown';
+export type ApplyResult = 'planned' | 'applied' | 'partial' | 'failed';
 
 export interface PatchRecord {
   key: string;
   ops: Op[];
   status: PatchStatus;
   at: number;
+  /** Stable hash of the patch payload (or synthesized ops) for evidence joins. */
+  patchHash?: string;
+  /** Files the patch targets, in first-seen order. */
+  files?: string[];
+  /** Number of edits (update hunks or whole-file operations) in the patch. */
+  editCount?: number;
+  /** Outcome/verdict of the patch lifecycle, independent of undo status. */
+  result?: ApplyResult;
+  verdict?: ApplyResult;
+  /** Session identity that planned/observed the patch. */
+  sessionId?: string;
+  session?: string;
+  /** Harness rejection summary for failed/partial outcomes. */
+  errors?: string[];
   /**
    * The ops each emitted call carries, keyed by the call's id.
    *
@@ -146,12 +161,73 @@ function save() {
   }
 }
 
-export function rememberApplied(patchText: unknown, ops: Op[]): void {
+function filesOfOps(ops: readonly Op[]): string[] {
+  const files: string[] = [];
+  const add = (value: unknown): void => {
+    const p = String(value ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+    if (p && !files.includes(p)) files.push(p);
+  };
+  for (const op of ops || []) {
+    if (op.kind === 'move') { add(op.from); add(op.to); continue; }
+    add(op.path);
+  }
+  return files;
+}
+
+function editCountOf(ops: readonly Op[]): number {
+  let n = 0;
+  for (const op of ops || []) {
+    if (op.kind === 'update') n += Math.max(1, (op.hunks || []).length);
+    else n += 1;
+  }
+  return n;
+}
+
+function errorLines(failed: ReadonlyArray<{ id?: string; path?: string | null; reason?: string; content?: string }>): string[] {
+  return failed.map((f) => {
+    const where = f.path || f.id || 'call';
+    const said = String(f.content || f.reason || 'rejected').replace(/\s+/g, ' ').trim();
+    return `${where}: ${said.slice(0, 300)}`;
+  });
+}
+
+function stampMeta(
+  hit: PatchRecord,
+  opts: { sessionId?: string; ops?: readonly Op[] } = {},
+): void {
+  hit.patchHash = hit.patchHash || hit.key;
+  if (opts.ops?.length) {
+    if (!hit.files?.length) hit.files = filesOfOps(opts.ops);
+    if (hit.editCount == null) hit.editCount = editCountOf(opts.ops);
+  } else {
+    if (!hit.files?.length) hit.files = filesOfOps(hit.ops || []);
+    if (hit.editCount == null) hit.editCount = editCountOf(hit.ops || []);
+  }
+  if (!hit.result) hit.result = 'planned';
+  if (!hit.verdict) hit.verdict = hit.result;
+  if (opts.sessionId) {
+    hit.sessionId = opts.sessionId;
+    hit.session = opts.sessionId;
+  }
+}
+
+export function rememberApplied(patchText: unknown, ops: Op[], meta: { sessionId?: string } = {}): void {
   load();
   if (!ops || !ops.length) return;
   const key = entryKey(patchText, ops);
-  if (entries.some((e) => e.key === key)) return;
-  entries.push({ key, ops, status: 'planned', at: Date.now() });
+  const existing = entries.find((e) => e.key === key);
+  if (existing) {
+    stampMeta(existing, { sessionId: meta.sessionId, ops });
+    save();
+    return;
+  }
+  const entry: PatchRecord = {
+    key, ops, status: 'planned', at: Date.now(),
+    patchHash: key, files: filesOfOps(ops), editCount: editCountOf(ops),
+    result: 'planned', verdict: 'planned',
+    ...(meta.sessionId ? { sessionId: meta.sessionId, session: meta.sessionId } : {}),
+  };
+  entries.push(entry);
   while (entries.length > MAX) entries.shift();
   save();
 }
@@ -170,8 +246,24 @@ export function recordLandings(
   load();
   if (!landings || !landings.length) return;
   const key = entryKey(patchText);
-  const hit = entries.find((e) => e.key === key);
-  if (!hit) return;
+  let hit = entries.find((e) => e.key === key);
+  if (!hit) {
+    for (const l of landings) {
+      const owner = entries.find((e) => e.landings?.some((t) => t.id === l.id));
+      if (owner) { hit = owner; break; }
+    }
+  }
+  if (!hit) {
+    const allOps = landings.flatMap((l) => l.ops);
+    if (!allOps.length) return;
+    hit = {
+      key, ops: allOps, status: 'planned', at: Date.now(),
+      patchHash: key, files: filesOfOps(allOps), editCount: editCountOf(allOps),
+      result: 'planned', verdict: 'planned',
+    };
+    entries.push(hit);
+    while (entries.length > MAX) entries.shift();
+  }
   const table = hit.landings || [];
   for (const l of landings) {
     const at = table.findIndex((t) => t.id === l.id);
@@ -180,6 +272,27 @@ export function recordLandings(
   }
   hit.landings = table;
   save();
+}
+
+/** Find the ops a call id carried, across history entries. */
+export function landingForCall(callId: string): Op[] | null {
+  load();
+  const id = String(callId ?? '');
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const found = entries[i]!.landings?.find((l) => l.id === id);
+    if (found) return found.ops;
+  }
+  return null;
+}
+
+/** Find the history record that owns a call id. */
+export function recordForCall(callId: string): PatchRecord | null {
+  load();
+  const id = String(callId ?? '');
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (entries[i]!.landings?.some((l) => l.id === id)) return entries[i]!;
+  }
+  return null;
 }
 
 /**
@@ -213,11 +326,20 @@ export function confirmAllPending(paths: Iterable<string> | null = null): void {
   if (changed) save();
 }
 
-export function confirmApplied(patchText: unknown): PatchRecord | null {
+export function confirmApplied(patchText: unknown, meta: { sessionId?: string } = {}): PatchRecord | null {
   load();
   const key = entryKey(patchText);
   const hit = entries.find((e) => e.key === key);
-  if (hit && hit.status !== 'confirmed') { hit.status = 'confirmed'; save(); }
+  if (hit) {
+    hit.status = 'confirmed';
+    hit.result = 'applied';
+    hit.verdict = 'applied';
+    hit.landedOutcome = 'all';
+    hit.landed = undefined;
+    delete hit.errors;
+    stampMeta(hit, { sessionId: meta.sessionId });
+    save();
+  }
   return hit || null;
 }
 
@@ -229,14 +351,133 @@ export function confirmApplied(patchText: unknown): PatchRecord | null {
  * one was rejected is not "not confirmed" — it is confirmed for the two that
  * landed, and undo reverses those two.
  */
-export function confirmLanded(patchText: unknown, landed: readonly Op[] | null): PatchRecord | null {
+export function confirmLanded(
+  patchText: unknown,
+  landed: readonly Op[] | null,
+  meta: { sessionId?: string } = {},
+): PatchRecord | null {
   load();
   const key = entryKey(patchText);
   const hit = entries.find((e) => e.key === key);
   if (!hit) return null;
-  if (hit.status !== 'confirmed') hit.status = 'confirmed';
+  hit.status = 'confirmed';
   hit.landedOutcome = landed ? 'partial' : 'all';
   hit.landed = landed ? landed.map((o) => o) : undefined;
+  hit.result = landed ? 'partial' : 'applied';
+  hit.verdict = hit.result;
+  stampMeta(hit, { sessionId: meta.sessionId });
+  save();
+  return hit;
+}
+
+export interface OutcomeCallFailure {
+  id?: string;
+  path?: string | null;
+  reason?: string;
+  content?: string;
+}
+
+export interface ApplyOutcomeInput {
+  patchText?: unknown;
+  okCalls?: readonly string[];
+  failedCalls?: readonly OutcomeCallFailure[];
+  sessionId?: string;
+}
+
+/**
+ * Record the real outcome of a tool-result turn in the same history store the
+ * status/greeting path reads.
+ *
+ * The old path joined only on the current payload hash. If the harness rewrote
+ * or truncated the pasted diff between the plan turn and the confirmation turn
+ * that lookup missed and the patch stayed "planned" forever. Joining by call id
+ * first (and falling back to the payload hash) keeps the record attached to the
+ * patch that actually landed. Failed and partial outcomes are recorded too so
+ * they never vanish.
+ */
+export function recordApplyOutcome(input: ApplyOutcomeInput = {}): PatchRecord | null {
+  load();
+  const ok = [...(input.okCalls || [])];
+  const failed = [...(input.failedCalls || [])];
+  const callIds = [...ok, ...failed.map((f) => f.id).filter((id): id is string => !!id)];
+  let hit: PatchRecord | undefined = input.patchText
+    ? entries.find((e) => e.key === entryKey(input.patchText!))
+    : undefined;
+  if (!hit) {
+    for (const id of callIds) {
+      const found = recordForCall(id);
+      if (found) { hit = found; break; }
+    }
+  }
+  if (!hit) {
+    if (!failed.length) return null;
+    const files = [...new Set(failed
+      .map((f) => f.path)
+      .filter((p): p is string => !!p)
+      .map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '')))];
+    const key = entryKey(input.patchText || files.join(',') || `failed:${failed.map((f) => f.reason || f.id || '').join('|')}`);
+    hit = {
+      key, ops: [], status: 'planned', at: Date.now(),
+      patchHash: key, files, editCount: failed.length,
+      result: 'failed', verdict: 'failed',
+      errors: errorLines(failed),
+      ...(input.sessionId ? { sessionId: input.sessionId, session: input.sessionId } : {}),
+    };
+    entries.push(hit);
+    while (entries.length > MAX) entries.shift();
+    save();
+    return hit;
+  }
+
+  const table = hit.landings || [];
+  const hasTable = table.length > 0;
+  const okBelong = hasTable ? ok.filter((id) => table.some((l) => l.id === id)) : ok;
+  const failedBelong = hasTable
+    ? failed.filter((f) => !f.id || table.some((l) => l.id === f.id))
+    : failed;
+  const landed: Op[] = [];
+  let allKnown = true;
+  for (const id of okBelong) {
+    const found = table.find((l) => l.id === id);
+    if (found) landed.push(...found.ops.map((o) => o));
+    else if (hasTable) allKnown = false;
+  }
+  stampMeta(hit, { sessionId: input.sessionId });
+  hit.patchHash = hit.patchHash || hit.key;
+
+  const hasFailure = failedBelong.length > 0;
+  if (okBelong.length > 0) {
+    hit.status = 'confirmed';
+    const allLanded = !hasFailure && allKnown
+      && (!hasTable || (table.length > 0 && table.every((l) => okBelong.includes(l.id))));
+    if (allLanded) {
+      hit.result = 'applied';
+      hit.verdict = 'applied';
+      hit.landedOutcome = 'all';
+      hit.landed = undefined;
+      delete hit.errors;
+    } else {
+      hit.result = 'partial';
+      hit.verdict = 'partial';
+      hit.landedOutcome = 'partial';
+      hit.landed = landed;
+      if (hasFailure) hit.errors = errorLines(failedBelong);
+    }
+  } else if (hasFailure) {
+    // Nothing landed from this patch; keep it out of undo (status planned) but
+    // preserve the failed outcome and its evidence for status/learning.
+    hit.result = 'failed';
+    hit.verdict = 'failed';
+    hit.errors = errorLines(failedBelong);
+  } else if (ok.length > 0) {
+    // Legacy record with no landing table: an acknowledged call means applied.
+    hit.status = 'confirmed';
+    hit.result = 'applied';
+    hit.verdict = 'applied';
+    hit.landedOutcome = 'all';
+    hit.landed = undefined;
+    delete hit.errors;
+  }
   save();
   return hit;
 }
@@ -303,6 +544,13 @@ export interface PatchSnapshot {
   ops: number;
   landings: number;
   paths: string[];
+  patchHash: string;
+  files: string[];
+  editCount: number;
+  result: ApplyResult;
+  verdict: ApplyResult;
+  sessionId: string | null;
+  errors: string[];
 }
 
 export function historySnapshot(limit = MAX): PatchSnapshot[] {
@@ -318,6 +566,9 @@ export function historySnapshot(limit = MAX): PatchSnapshot[] {
       }
       if (op.path && !paths.includes(op.path)) paths.push(op.path);
     }
+    const files = entry.files?.length ? entry.files : filesOfOps(entry.ops || []);
+    const result: ApplyResult = entry.result
+      ?? (entry.status === 'confirmed' ? (entry.landedOutcome === 'partial' || entry.landed ? 'partial' : 'applied') : 'planned');
     return {
       key: String(entry.key).slice(0, 12),
       status: entry.status,
@@ -326,6 +577,13 @@ export function historySnapshot(limit = MAX): PatchSnapshot[] {
       ops: (entry.ops || []).length,
       landings: (entry.landings || []).length,
       paths,
+      patchHash: entry.patchHash || entry.key,
+      files,
+      editCount: entry.editCount ?? editCountOf(entry.ops || []),
+      result,
+      verdict: entry.verdict || result,
+      sessionId: entry.sessionId || entry.session || null,
+      errors: [...(entry.errors || [])],
     };
   });
 }

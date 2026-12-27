@@ -24,6 +24,9 @@ import {
   resolveHunk, applyResolution, type ResolvePolicy,
 } from './hunk-resolution.js';
 import { detectProfile } from './lang-profile.js';
+import {
+  classifyFileRole, isExcludedFileRole, isExplicitlyAllowedTarget, excludedTargetNotice,
+} from './file-role.js';
 import { reviewOps } from './review.js';
 import {
   journalDir, journalEntries, auditJournal, readJournal, appendJournal, lookupIdem, recordIdem,
@@ -89,6 +92,7 @@ export interface ApplyResult {
   journal?: string;
   idempotent?: boolean;
   conflicts?: ApplyConflict[];
+  excluded?: Array<{ path: string; role: string; reason: string }>;
 }
 
 /**
@@ -642,6 +646,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   const rootAbs = resolve(root);
   const results: Array<Record<string, unknown>> = [];
   const errors: string[] = [];
+  const excluded: Array<{ path: string; role: string; reason: string }> = [];
   const state = new Map<string, FileState>();
   const touched: string[] = [];
 
@@ -726,6 +731,27 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     if (!primary) { errors.push(`operation ${op.kind} has no path`); continue; }
     const abs = containedPath(rootAbs, primary);
     if (!abs) { errors.push(`refusing path outside root: ${primary}`); continue; }
+
+    const relPath = String(primary).replace(/\\/g, '/').replace(/^\.\//, '');
+    const roleClaim = classifyFileRole(relPath, { ...opts, root: rootAbs });
+    const roleValue = roleClaim.value;
+    if (roleValue && isExcludedFileRole(roleValue.role) && !isExplicitlyAllowedTarget(relPath, opts)) {
+      // Binary targets keep the original refusal contract (an error mentioning
+      // binary), while still being listed in `excluded` for the role claim.
+      if (roleValue.role === 'binary') {
+        errors.push(`${relPath} is a binary file; refusing to edit`);
+      }
+      const target = {
+        path: relPath, role: roleValue.role, reason: roleValue.reason,
+        evidence: roleClaim.evidence, claim: roleClaim,
+      };
+      excluded.push({ path: relPath, role: roleValue.role, reason: roleValue.reason });
+      results.push({
+        kind: op.kind, path: primary, action: 'excluded', role: roleValue.role,
+        reason: roleValue.reason, note: excludedTargetNotice(target),
+      });
+      continue;
+    }
 
     if (op.kind === 'add' || op.kind === 'write') {
       const st = getState(abs);
@@ -841,8 +867,12 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     errors.push(`unknown operation kind: ${(op as Op).kind}`);
   }
 
-  const applied = results.filter((r) => r.action !== 'already-applied' && r.action !== 'would-edit').length;
-  if (errors.length || dryRun) return { applied, dryRun, results, errors };
+  const applied = results.filter((r) => (
+    r.action !== 'already-applied' && r.action !== 'would-edit' && r.action !== 'excluded'
+  )).length;
+  if (errors.length || dryRun) {
+    return { applied, dryRun, results, errors, ...(excluded.length ? { excluded } : {}) };
+  }
 
   const journalPath = join(journalDir(rootAbs), 'journal.jsonl');
   // Hash of the ops themselves: an agent that retries the same patch is
@@ -1022,7 +1052,10 @@ interface PlanRow {
     };
   }
 
-  return { applied, dryRun, results, errors, journal: journalPath };
+  return {
+    applied, dryRun, results, errors, journal: journalPath,
+    ...(excluded.length ? { excluded } : {}),
+  };
 }
 
 export { detectEol, encodeText };

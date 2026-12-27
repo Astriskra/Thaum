@@ -79,6 +79,8 @@ export const config: Opts = {
   // Repository root. When set, absolute paths inside it are rewritten to
   // relative paths instead of being rejected.
   root: pick('SYMBOLIC_ROOT', ''),
+  // Explicit override for file-role exclusion (logs/generated artifacts).
+  allowGenerated: bool(pick('SYMBOLIC_ALLOW_GENERATED', ''), false),
   keepTrailingWs: bool(pick('SYMBOLIC_KEEP_TRAILING_WS', false), false),
   stats: bool(pick('SYMBOLIC_STATS', true), true),
   statsFile: pick('SYMBOLIC_STATS_FILE', ''),
@@ -271,6 +273,12 @@ export function mergeRequestConfig(base: Opts, headers: Record<string, unknown> 
   }
   const lang = headers['x-symbolic-lang'];
   if (lang) out.lang = String(lang);
+  const allowGenKey = Object.keys(headers || {}).find((key) => key.toLowerCase() === 'x-symbolic-allow-generated');
+  if (allowGenKey !== undefined) out.allowGenerated = bool(headers[allowGenKey], out.allowGenerated);
+  const allowPathsKey = Object.keys(headers || {}).find((key) => key.toLowerCase() === 'x-symbolic-allow-paths');
+  if (allowPathsKey !== undefined) {
+    out.allowPaths = String(headers[allowPathsKey] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  }
   const variant = headers['x-symbolic-variant'];
   if (variant) out.variant = String(variant);
   const contextWindow = headers['x-symbolic-context-window'];

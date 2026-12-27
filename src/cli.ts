@@ -150,6 +150,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (a === '--params') opts.params = value();
     else if (a === '--explain') opts.explain = true;
     else if (a === '--force') opts.force = true;
+    else if (a === '--allow-generated') opts.allowGenerated = true;
     else if (a === '--actor') opts.actor = value();
     else if (a === '--request') opts.request = value();
     else if (a === '--session') opts.sessionId = value();
@@ -332,6 +333,8 @@ function cmdApply(opts: ParsedArgs) {
     dryRun: opts.dryRun === true,
     force: opts.force === true,
     fuzzy: cfg.fuzzyReanchor === true,
+    allowGenerated: cfg.allowGenerated === true || opts.allowGenerated === true,
+    allowPaths: cfg.allowPaths || opts.allowPaths,
     expectHashes: expectationEntries(opts),
     actor: opts.actor == null ? 'cli' : String(opts.actor),
     request: opts.request == null ? null : String(opts.request),
@@ -360,8 +363,13 @@ function cmdApply(opts: ParsedArgs) {
       process.stdout.write(`  ${verb(r.action, opts.dryRun === true)} ${target}${hunks}\n`);
     }
     for (const e of result.errors) process.stderr.write(`error: ${e}\n`);
-    const summary = `${opts.dryRun ? 'would apply' : 'applied'} ${result.applied} change${result.applied === 1 ? '' : 's'} under ${root}`;
-    process.stdout.write(`${summary}${unchanged ? `, ${unchanged} already up to date` : ''}\n`);
+    const excludedRows = result.results.filter((r) => r.action === 'excluded');
+    if (result.applied === 0 && excludedRows.length && result.results.every((r) => r.action === 'excluded')) {
+      process.stdout.write(`No changes were applied: excluded ${excludedRows.map((r) => `${r.path || ''} (${r.role || 'excluded'})`).join(', ')}\n`);
+    } else {
+      const summary = `${opts.dryRun ? 'would apply' : 'applied'} ${result.applied} change${result.applied === 1 ? '' : 's'} under ${root}`;
+      process.stdout.write(`${summary}${unchanged ? `, ${unchanged} already up to date` : ''}\n`);
+    }
   }
   // A conflict is its own outcome: nothing was written because the plan went
   // stale, which a caller must not confuse with a failed apply of a fresh plan.

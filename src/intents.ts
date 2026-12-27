@@ -78,6 +78,8 @@ export function canonicalPongReply(): string {
   const last = lastApplied();
   const open = pendingSize();
   const historyBit = !last ? 'no patches in history'
+    : last.result === 'failed' || last.verdict === 'failed' ? 'last patch failed'
+    : last.result === 'partial' || last.verdict === 'partial' || last.landedOutcome === 'partial' ? 'last patch partially applied'
     : last.status === 'confirmed' ? 'last patch confirmed'
     : 'last patch still planned, not confirmed';
   const status = open > 0

@@ -31,11 +31,17 @@ import { analyzeFailures, type FailureInsight } from './feedback.js';
 import { buildCertificates, certificateDigest } from './certificate.js';
 import { CallIdPrefix, callIdKind, turnPhaseOf, requestPhaseOf } from './turn-phase.js';
 import type { Op, Question } from './types.js';
+import { classifyInput, inputClassOf, type InputClassValue } from './input-class.js';
+import type { Claim } from './claim.js';
+import {
+  filterOpsByFileRole, excludedTargetNotice,
+} from './file-role.js';
 import { buildSemanticFrame, resolveCoreferenceText, type SemanticFrame } from './semantic.js';
 import { appendDialogueEvent, discourseContext, type DialogueOutcome } from './dialogue.js';
 import {
   analyzeApiImpact, apiChangesNeedingAttention, buildApiImpactQuestion, describeApiImpact,
 } from './api-impact.js';
+import { analyzeLivePropagation } from './propagation.js';
 import {
   analyzeOptimizations, buildOptimizeQuestion, optimizeMeta,
 } from './optimize.js';
@@ -73,7 +79,9 @@ import { preImages } from './apply.js';
 import { isAbsolute, resolve } from 'node:path';
 import { auditOps } from './safety.js';
 import { reviewOps, reviewText } from './review.js';
-import { rememberApplied, confirmAllPending, confirmLanded, recordLandings, landingFor } from './history.js';
+import {
+  rememberApplied, confirmAllPending, recordLandings, recordApplyOutcome,
+} from './history.js';
 import { createLru, hashText, configFingerprint } from './cache.js';
 import { config as symbolicConfig } from './config.js';
 import { encodeCl100k, encodeCl100kChunk, encodeCl100kInfo, type Cl100kEncodeInfo } from './encoder.js';
@@ -569,6 +577,64 @@ function appliedHead(hist: History): string {
   if (files === 1) return `Applied ${plural(n, 'change')} to ${paths[0]}.`;
   if (files > 1) return `Applied ${plural(n, 'change')} across ${files} files.`;
   return `Applied ${plural(n, 'change')}.`;
+}
+
+/** Apply the file-role claim filter to planned ops and record the evidence. */
+function applyRoleFilter(
+  ops: Op[],
+  opts: Opts,
+  warnings: string[],
+  meta: DecisionMeta,
+): Op[] {
+  if (!ops.length) return ops;
+  const filtered = filterOpsByFileRole(ops, opts);
+  if (filtered.claims.length) {
+    meta.fileRoles = filtered.claims.map((c) => ({
+      path: c.value?.path ?? '',
+      role: c.value?.role ?? 'source',
+      status: c.status,
+      evidence: c.evidence,
+    }));
+  }
+  if (filtered.excluded.length) {
+    meta.excludedTargets = filtered.excluded.map((t) => ({
+      path: t.path, role: t.role, reason: t.reason, evidence: t.evidence,
+    }));
+    for (const target of filtered.excluded) warnings.push(excludedTargetNotice(target));
+  }
+  return filtered.kept;
+}
+
+function excludedNoopText(excluded: unknown[]): string {
+  const rows = excluded as Array<{ path?: string; role?: string; reason?: string }>;
+  const names = rows.map((t) => `${t.path || '(unknown)'} (${t.role || 'excluded'}${t.reason ? `: ${t.reason}` : ''})`);
+  return `No changes were applied: excluded ${rows.length} target${rows.length === 1 ? '' : 's'} — ${names.join(', ')}. `
+    + 'They were neither edited nor silently dropped; pass allowGenerated/allowPaths (or X-Symbolic-Allow-Generated) to override.';
+}
+
+/** Persist the real outcome of the tool results in the same history store the
+ * greeting/status path reads. Joins by call id, then payload hash, so a
+ * rewritten/truncated user payload no longer strands a landed patch as planned. */
+function recordTurnOutcome(
+  hist: History,
+  norm: NormalizeResult,
+  opts: Opts,
+  _feedback: FailureInsight[] = [],
+): void {
+  const okCalls = hist.okCalls || [];
+  const failedCalls = (hist.failures || []).map((f) => ({
+    id: f.id,
+    path: f.path,
+    reason: f.reason,
+    content: f.content,
+  }));
+  if (!okCalls.length && !failedCalls.length) return;
+  recordApplyOutcome({
+    patchText: norm?.text ?? '',
+    okCalls,
+    failedCalls,
+    sessionId: opts.sessionId,
+  });
 }
 
 function failureText(hist: History, feedback: FailureInsight[] = []): string {
@@ -1296,6 +1362,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
         receipts: receiptsOf(usable),
       }, inTokens);
     }
+    recordTurnOutcome(hist, norm, opts, feedback);
     return textResult(
       `The edit failed and could not be rebuilt from the file contents.\n${failureText(hist, feedback)}`,
       { ...meta, format: 'repair-failed', ops: 0 },
@@ -1364,39 +1431,19 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
         }
       }
     }
-    if ((hist.successfulMutations ?? 0) > 0 && !hist.errored) {
-      // Confirm only what the harness said landed. A patch of three hunks whose
-      // second one was rejected is confirmed for the two that arrived, so undo
-      // reverses those two and not the one that never happened.
-      //
-      // The join is by call id: the plan recorded which change each call
-      // carried, and the harness's verdict names the call. Reading the change
-      // out of the call's text would not work — a repair turn re-anchors the
-      // hunk against the real file, so the same change is emitted with the
-      // file's own indentation.
-      const landed: Op[] = [];
-      let allKnown = true;
-      for (const id of hist.okCalls || []) {
-        const ops = landingFor(norm.text, id);
-        if (!ops) { allKnown = false; continue; }
-        landed.push(...ops);
-      }
-      // `null` means the whole patch landed. Only claim that when every
-      // acknowledged call had a recorded landing; if any call's mapping is
-      // unknown, confirm the landed subset (possibly empty) instead of marking
-      // rejected hunks as landed.
-      confirmLanded(norm.text, landed.length || !allKnown ? landed : null);
-      // A one-off note: it explains the next few turns, then compaction drops it.
-      if (gates.memory && opts.memory !== false) {
-        const paths = [...(hist.mutatedPaths || [])].filter(Boolean);
-        remember({
-          kind: 'edit',
-          key: `edit:${paths.join(',')}`,
-          text: `applied ${hist.successfulMutations} change(s) to ${paths.join(', ') || 'no path'}`,
-          path: paths.length ? String(paths[0]) : undefined,
-          session: opts.sessionId,
-        });
-      }
+    if ((hist.successfulMutations ?? 0) > 0 || hist.failures.length) {
+      recordTurnOutcome(hist, norm, opts, feedback);
+    }
+    // A one-off note: it explains the next few turns, then compaction drops it.
+    if ((hist.successfulMutations ?? 0) > 0 && gates.memory && opts.memory !== false) {
+      const paths = [...(hist.mutatedPaths || [])].filter(Boolean);
+      remember({
+        kind: 'edit',
+        key: `edit:${paths.join(',')}`,
+        text: `applied ${hist.successfulMutations} change(s) to ${paths.join(', ') || 'no path'}`,
+        path: paths.length ? String(paths[0]) : undefined,
+        session: opts.sessionId,
+      });
     }
     // The harness rejected something. That is the most expensive fact in this
     // turn: the plan was wrong, and the engine needs to know so the next turn
@@ -1419,9 +1466,16 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   // tool_calls. For diff payloads, return the canonical patch as plain text.
   if (phase === 'emit-text') {
     let text;
+    const filteredOps = applyRoleFilter(parsed.ops || [], runOpts, warnings, meta);
+    if ((parsed.ops || []).length > 0 && !filteredOps.length
+      && Array.isArray(meta.excludedTargets) && (meta.excludedTargets as unknown[]).length) {
+      return textResult(excludedNoopText(meta.excludedTargets as unknown[]), {
+        ...meta, format: 'noop-excluded', intent: 'apply', ops: 0,
+      }, inTokens);
+    }
     // A hunk with no path cannot be rendered into `*** Update File: …`; saying so
     // beats emitting a patch that names the file "null".
-    const renderable = (parsed.ops || []).filter((o) => !isPendingOp(o));
+    const renderable = filteredOps.filter((o) => !isPendingOp(o));
     const pathless = parsed.ops.length - renderable.length;
     if (pathless) warnings.push(`${pathless} hunk(s) have no path and were not rendered; add a \`File: <path>\` header`);
     if (renderable.length) {
@@ -1532,6 +1586,14 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
       return toolsResult(plan.calls, { ...meta, format: 'nl:undo', strategy: 'undo', intent: 'undo' }, inTokens);
     }
     ops = sanitizeOps(intentResult?.ops ?? [], warnings, opts);
+  }
+  const beforeRoleFilter = ops.length;
+  ops = applyRoleFilter(ops, runOpts, warnings, meta);
+  if (beforeRoleFilter > 0 && !ops.length
+    && Array.isArray(meta.excludedTargets) && (meta.excludedTargets as unknown[]).length) {
+    return textResult(excludedNoopText(meta.excludedTargets as unknown[]), {
+      ...meta, format: 'noop-excluded', intent: 'apply', ops: 0,
+    }, inTokens);
   }
   meta.format = askOps
     ? 'ask-answer'
@@ -1669,8 +1731,15 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     if (attention.length) {
       const summary = describeApiImpact(impact);
       if (summary) warnings.push(`API change impact: ${summary}`);
-      const apiQuestions = hasAskTool ? buildApiImpactQuestion(impact) : null;
-      if (apiQuestions) apiQuestions.opIndexes = ops.map((_, index) => index);
+      const propagation = analyzeLivePropagation(impact, runOpts);
+      if (propagation.warnings.length) warnings.push(...propagation.warnings);
+      const apiQuestions = hasAskTool
+        ? buildApiImpactQuestion(impact, { forcedSyncCount: propagation.forcedOps.length })
+        : null;
+      if (apiQuestions) {
+        apiQuestions.opIndexes = ops.map((_, index) => index);
+        if (propagation.forcedOps.length) apiQuestions.syncOps = propagation.forcedOps;
+      }
       const apiCalls = apiQuestions ? buildAskCalls([apiQuestions], tools, warnings) : [];
       meta.apiImpact = {
         changes: attention.map((c) => ({
@@ -1679,6 +1748,18 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
           callSites: c.callSites.map((s) => ({ file: s.file, line: s.line, column: s.column })),
         })),
         callSiteCount: impact.callSiteCount,
+        propagation: {
+          forced: propagation.forcedSites.length,
+          forcedOps: propagation.forcedOps.length,
+          hypothesis: propagation.hypothesisSites.length,
+          requiresDecision: propagation.requiresDecisionSites.length,
+          sites: propagation.sites.map((s) => ({
+            file: s.file, line: s.line, column: s.column,
+            symbol: s.changeSymbol, classification: s.classification,
+            reason: s.reason,
+            ...(s.constraint ? { constraint: s.constraint } : {}),
+          })),
+        },
       };
       if (apiQuestions && apiCalls.length) {
         const apiId = apiCalls[0]!.id;
@@ -1694,6 +1775,26 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
           format: 'api-sync',
           strategy: 'api-sync',
         }, inTokens);
+      }
+      // No question tool available: forced edits are uniquely determined, so
+      // derive and apply only those after re-checking safety and anchoring.
+      if (!hasAskTool && propagation.forcedOps.length) {
+        const forcedAudit = auditOps(propagation.forcedOps, runOpts);
+        if (forcedAudit.blocking.length) {
+          warnings.push(`API propagation skipped forced call-site edits: ${forcedAudit.blocking.join('; ')}`);
+        } else {
+          const anchoredForced = anchorOps(propagation.forcedOps, anchorTexts, anchorOpts);
+          if (anchoredForced.refused.length) {
+            warnings.push(`API propagation skipped forced call-site edits: ${refusalText(anchoredForced.refused)}`);
+          } else {
+            ops = [...ops, ...anchoredForced.ops];
+            warnings.push(...forcedAudit.warnings, ...anchoredForced.warnings);
+            warnings.push(`API propagation: applied ${propagation.forcedOps.length} uniquely forced call-site edit${propagation.forcedOps.length === 1 ? '' : 's'}`);
+            meta.ops = ops.length;
+            meta.receipts = receiptsOf(ops);
+            attachCertificates(meta, ops);
+          }
+        }
       }
     }
   }
@@ -1851,6 +1952,62 @@ function minimalFrame(text: string, intent: string, context: SemanticFrame['disc
   };
 }
 
+/** A canned reply (greeting/no-op) routed before history walks, token counting,
+ * normalization, semantic framing or repo probing. */
+function cannedDecision(
+  body: WireMessage,
+  opts: Opts,
+  messages: WireMessage[],
+  lastUserIdx: number,
+  claim: Claim<InputClassValue>,
+): Decision {
+  const model = String(body.model || opts.modelId || 'symbolic-edit');
+  const variant = normalizeVariant(opts.variant) ?? 'medium';
+  const gates = gatesFor(variant);
+  const kind = inputClassOf(claim);
+  const sessionKey = opts.sessionId || 'default';
+  const raw = lastUserIdx >= 0 ? textOf(messages[lastUserIdx]) : '';
+  let text: string;
+  let format = 'nl:unknown';
+  let intent = 'unknown';
+  if (kind === 'greeting') {
+    const streak = greetingStreak(messages);
+    const parsed = parseIntent(stripHarnessRef(raw), {
+      ...opts, variant, bareReadings: gates.bareReadings, messages,
+      greetingStreak: streak, repeatStreak: 0,
+    });
+    text = takeUndoneGreeting(sessionKey)
+      ? "you can't undo a hi. I was there."
+      : (parsed.reply || 'pong.');
+    format = 'nl:ping';
+    intent = 'ping';
+  } else {
+    clearUndoneGreeting(sessionKey);
+    const first = stripHarnessRef(raw).split('\n').find((l) => l.trim()) || '';
+    text = first.replace(/^(?:please\s+)/i, '').trim().slice(0, 80) || 'Symbolic';
+  }
+  const meta: DecisionMeta = {
+    model,
+    source: 'user',
+    format,
+    intent,
+    ops: 0,
+    warnings: [],
+    inTokens: 0,
+    outTokens: 0,
+    cachedTokens: 0,
+    cacheHitRate: 0,
+    cache: 'SKIP',
+    variant,
+    context: contextOf(0, opts, model),
+    verdicts: [],
+    inputClass: claim,
+    canned: true,
+    tokensMeaningful: false,
+  };
+  return { mode: 'text', text, toolCalls: [], meta };
+}
+
 /**
  * The exported turn decision: resolves simple anaphoric references against the
  * dialogue state, runs the deterministic core, attaches the unified
@@ -1868,6 +2025,32 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
     if (messages[i]?.role === 'user') { lastUserIdx = i; break; }
   }
   const originalText = stripHarnessRef(lastUserIdx >= 0 ? textOf(messages[lastUserIdx]) : '');
+  const inputClaim = classifyInput(lastUserIdx >= 0 ? textOf(messages[lastUserIdx]) : '');
+  const inputKind = inputClassOf(inputClaim);
+  if (lastUserIdx >= 0
+    && lastUserIdx === messages.length - 1
+    && messages[lastUserIdx]?.role === 'user'
+    && (inputKind === 'greeting' || inputKind === 'noop')) {
+    const fast = cannedDecision(body, opts, messages, lastUserIdx, inputClaim);
+    fast.meta.phase = requestPhaseOf(fast.meta.format, fast.mode);
+    if (originalText.trim()) {
+      const context = discourseContext(session);
+      appendDialogueEvent(session, {
+        input: originalText,
+        frame: minimalFrame(originalText, String(fast.meta.intent), context, String(fast.meta.format)),
+        decision: {
+          mode: fast.mode,
+          format: String(fast.meta.format),
+          intent: String(fast.meta.intent),
+          ops: 0,
+          targets: decisionTargets(fast),
+          outcome: decisionOutcome(fast),
+          phase: String(fast.meta.phase),
+        },
+      });
+    }
+    return fast;
+  }
   const compaction = !!originalText.trim() && isCompactionPrompt(originalText);
   const context = discourseContext(session);
   let coreBody = body;
@@ -1886,6 +2069,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   }
 
   const result = decideCore(coreBody, opts);
+  result.meta.inputClass = inputClaim;
   // The hidden branch labellings become one explicit lifecycle phase on the
   // decision, so surfaces (headers, /state, dialogue) never re-derive it ad hoc.
   result.meta.phase = requestPhaseOf(result.meta.format, result.mode);

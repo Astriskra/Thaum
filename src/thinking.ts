@@ -206,43 +206,6 @@ function describeFiles(paths: string[], max = 3): string {
   return ` across ${paths.length} files`;
 }
 
-function arrival(f: Facts): string | null {
-  const where = describeFiles(f.paths);
-  const hunks = `${f.ops} ${plural(f.ops, 'hunk')}`;
-  if (f.format.startsWith('nl:')) {
-    const intent = f.format.slice(3).replace(/-/g, ' ') || 'text';
-    return `The message reads as a short ${intent} request rather than a patch, so I am treating it as a command.`;
-  }
-  switch (f.format) {
-    case 'ask-answer':
-      return 'This turn is the answer to the question I asked, so I resume the edit the user just chose.';
-    case 'verified':
-      return 'This turn is the read-back I asked for, not a new edit, so I check what I claimed against the bytes on disk.';
-    case 'truncated-read':
-      return 'The file I read back is cut off, so anchoring against it would anchor against half a file.';
-    case 'review':
-      return 'This is a review request: lint the diff and report, do not edit anything.';
-    case 'unresolved': {
-      const n = Math.max(f.ops, 1);
-      return n === 1
-        ? 'The hunk carries no path, so I have to find the text it edits before I can place it.'
-        : `${n} hunks carry no path, so I have to find the text they edit before I can place them.`;
-    }
-    case 'terminal':
-      return 'The loop is finished, so there is nothing left to emit.';
-    case 'unified':
-      return `A unified diff${where} arrived with ${hunks}.`;
-    case 'whole-file':
-      return `Whole-file content${where} arrived rather than a diff, so there is no old text to match.`;
-    case 'search-replace':
-      return `A search/replace block${where} arrived with ${hunks}, which I turn into the same hunk form.`;
-    case 'begin-patch':
-      return `The paste${where} uses the older begin-patch format with ${hunks}; I read it the same way.`;
-    default:
-      return f.ops > 0 ? `A patch${where} came in with ${hunks}.` : null;
-  }
-}
-
 /** Where the stale hunks are, when the turn touches more than one file. */
 function staleFiles(f: Facts): string | null {
   if (f.paths.length <= 1) return null;
@@ -370,12 +333,13 @@ function certificateStory(f: Facts): string | null {
   const editable = hunks.filter((h) => h && h.rule !== 'noop');
   const anchored = editable.filter((h) => h?.anchor && h.anchor.unique === true).length;
   const unpinned = editable.length - anchored;
-  const parts: string[] = [];
-  parts.push(ruleText ? `Each planned edit carries a certificate (${ruleText})` : 'Each planned edit carries a certificate');
-  if (anchored) parts.push(`${anchored} ${plural(anchored, 'hunk')} ${anchored === 1 ? 'is' : 'are'} pinned by a unique anchor proof`);
-  if (unpinned) parts.push(`${unpinned} ${plural(unpinned, 'hunk')} ${unpinned === 1 ? 'has' : 'have'} no unique anchor proof`);
-  const digest = f.certificateDigest ? `, and the plan digest is ${f.certificateDigest.slice(0, 12)}…` : '';
-  return `${parts.join('; ')}${digest} — a harness can re-hash the plan and reject any alteration.`;
+  const parts: string[] = [
+    ruleText ? `Each planned edit carries a certificate (${ruleText})` : 'Each planned edit carries a certificate',
+  ];
+  if (anchored) parts.push(`${anchored} ${plural(anchored, 'hunk')} pinned by a unique anchor proof`);
+  if (unpinned) parts.push(`${unpinned} ${plural(unpinned, 'hunk')} without a unique anchor proof`);
+  if (f.certificateDigest) parts.push(`plan digest is ${f.certificateDigest.slice(0, 12)}…`);
+  return `${parts.join('; ')}.`;
 }
 
 function outcome(f: Facts): string | null {
@@ -439,43 +403,57 @@ function budget(f: Facts): string | null {
 
 const CLOSING = "None of this is a guess: each line comes from the parse, the anchor receipts, the journal or the engine's warnings.";
 
-/** How the engine reached its decision, stated only from recorded facts. */
+/** How the engine reached its decision, stated once from recorded facts. */
 function reasoningStory(f: Facts): string | null {
-  const parts: string[] = [];
   const intent = f.intent && f.intent !== 'unknown' ? ` (${f.intent})` : '';
+  const where = describeFiles(f.paths);
+  const hunks = `${f.ops} ${plural(f.ops, 'hunk')}`;
+  const parts: string[] = [];
   if (f.format.startsWith('nl:')) {
-    parts.push(`I classified the message as a ${f.format.slice(3).replace(/-/g, ' ')} intent${intent} with no diff hunks, so the symbolic path is enough and no reasoning model is needed.`);
+    const kind = f.format.slice(3).replace(/-/g, ' ') || 'text';
+    parts.push(`I classified this as a short ${kind} request${intent} with no diff hunks.`);
   } else if (f.format === 'ask-answer') {
-    parts.push(`I read this turn as the answer to a pending question${intent}, so I resume the operations that question was holding instead of re-parsing the answer as a fresh diff.`);
+    parts.push(`I read this as the answer to my pending question${intent}, so I resume the edit it was holding.`);
+  } else if (f.format === 'verified') {
+    parts.push('I read this as the requested read-back, so I check my claim against the bytes on disk.');
+  } else if (f.format === 'ask') {
+    parts.push(`A patch${where} arrived with ${hunks}, but more than one target fits.`);
   } else if (f.ops > 0) {
-    parts.push(`I parsed ${f.ops} ${plural(f.ops, 'operation')} as ${f.format}${intent}${describeFiles(f.paths)} and kept the work deterministic rather than interpreting the request loosely.`);
+    const shape = f.format === 'unified' ? 'unified diff'
+      : f.format === 'begin-patch' ? 'begin-patch diff'
+        : f.format === 'whole-file' ? 'whole-file content'
+          : f.format === 'search-replace' ? 'search/replace block'
+            : `${f.format} patch`;
+    parts.push(`A ${shape}${where} arrived with ${hunks}; I parsed ${f.ops} ${plural(f.ops, 'operation')} as ${f.format}${intent}.`);
   } else {
     parts.push(`I classified the turn as ${f.format}${intent}.`);
   }
+
   if (f.receipts.length) {
     const exact = f.tiers.exact || 0;
     const repaired = (f.tiers.merge3 || 0) + (f.tiers.stale || 0);
     const bits: string[] = [];
-    if (exact) bits.push(`${exact} exact anchor${exact === 1 ? '' : 's'}`);
+    if (exact) bits.push(`${exact} exact`);
     if (repaired) bits.push(`${repaired} needing repair or disambiguation`);
     if (f.questions.length) bits.push(`${f.questions.length} open question${f.questions.length === 1 ? '' : 's'}`);
-    if (bits.length) parts.push(`Resolution checked ${list(bits)}.`);
+    if (bits.length) parts.push(`Anchors: ${list(bits)}.`);
   }
-  if (f.apiImpact && f.apiImpact.changes.length) {
-    const first = f.apiImpact.changes[0];
-    const sym = first?.symbol ? ` including \`${String(first.symbol)}\`` : '';
-    parts.push(`Symbolic API-impact analysis found ${f.apiImpact.changes.length} changed declaration${f.apiImpact.changes.length === 1 ? '' : 's'}${sym} with ${f.apiImpact.callSiteCount} repository call site${f.apiImpact.callSiteCount === 1 ? '' : 's'}; call-site arguments are never invented.`);
-  }
+
   if (f.mode === 'tools' && f.toolNames.length) {
-    parts.push(`Because the request maps to bounded operations${f.strategy ? ` (strategy ${f.strategy})` : ''}, I chose ${f.toolNames.length} tool call${f.toolNames.length === 1 ? '' : 's'} instead of answering in prose.`);
+    const counts = new Map<string, number>();
+    for (const name of f.toolNames) counts.set(name, (counts.get(name) || 0) + 1);
+    const summary = [...counts].map(([name, n]) => (n === 1 ? name : `${name} ×${n}`)).join(', ');
+    const n = f.toolNames.length;
+    const targets = f.toolPaths.length > 0 && f.toolPaths.length <= 3 ? ` for ${list(f.toolPaths)}` : '';
+    parts.push(`${n} ${plural(n, 'tool call')} ${n === 1 ? 'goes' : 'go'} out (${summary})${targets}. The harness runs them; this service never touches the disk.`);
   } else if (f.questions.length) {
-    parts.push('Because more than one target fits, I chose to ask the user instead of picking arbitrarily.');
+    parts.push('I am asking the user instead of picking arbitrarily.');
   } else if (f.refused) {
-    parts.push('Because the safe path was blocked, I chose to refuse/report rather than guess.');
-  } else if (f.mode === 'text') {
-    parts.push('No edit operation survived the checks, so I chose a direct text reply.');
+    parts.push('The safe path was blocked, so I refuse rather than guess.');
+  } else if (f.mode === 'text' && f.format !== 'verified' && !/^repair/.test(f.format)) {
+    parts.push('No edit operation survived the checks, so I reply directly.');
   }
-  return parts.length ? parts.join(' ') : null;
+  return parts.join(' ');
 }
 
 /** Observable, numbered progress over the passes this decision actually used. */
@@ -484,48 +462,41 @@ function progressStory(f: Facts): string | null {
   const parsed = f.ops > 0
     ? `${f.format}, ${f.ops} ${plural(f.ops, 'hunk')}${describeFiles(f.paths)}`
     : `${f.format}${f.intent !== 'unknown' ? ` / ${f.intent}` : ''}`;
-  steps.push(`Classified the request (${parsed})`);
+  steps.push(`Classify (${parsed})`);
   const resolved = f.questions.length > 0 || f.receipts.length > 0 || /(?:repair|unresolved|ask)/.test(f.format);
   if (resolved) {
-    if (f.questions.length) steps.push(`Resolved the target (${f.questions.length} question${f.questions.length === 1 ? '' : 's'} open)`);
-    else if (f.receipts.length) steps.push(`Anchored hunks (${Object.entries(f.tiers).map(([tier, n]) => `${tier} ×${n}`).join(', ') || `${f.receipts.length} receipt(s)`})`);
-    else steps.push('Resolved the edit target');
+    if (f.questions.length) steps.push(`Ask (${f.questions.length} question${f.questions.length === 1 ? '' : 's'})`);
+    else if (f.receipts.length) steps.push(`Anchor (${Object.entries(f.tiers).map(([tier, n]) => `${tier} ×${n}`).join(', ') || `${f.receipts.length} receipt(s)`})`);
+    else steps.push('Resolve target');
   }
-  const checkedSafety = f.certificates.length > 0 || f.warnings.length > 0 || f.apiImpact !== null;
-  if (checkedSafety) {
-    const notes: string[] = [];
-    if (f.certificates.length) notes.push(`${f.certificates.length} certificate${f.certificates.length === 1 ? '' : 's'}`);
-    if (f.warnings.length) notes.push(`${f.warnings.length} warning${f.warnings.length === 1 ? '' : 's'}`);
-    if (f.apiImpact && f.apiImpact.changes.length) notes.push(`${f.apiImpact.callSiteCount} call site${f.apiImpact.callSiteCount === 1 ? '' : 's'}`);
-    steps.push(`Checked safety & API impact (${notes.join(', ') || 'clear'})`);
-  }
-  if (f.feedback.length) steps.push(`Recovered from harness feedback (${f.feedback.length} rejection${f.feedback.length === 1 ? '' : 's'})`);
-  if (f.verified) steps.push(`Read back the result (${f.verified})`);
-  if (f.mode === 'tools' && f.toolNames.length) {
-    const counts = new Map<string, number>();
-    for (const name of f.toolNames) counts.set(name, (counts.get(name) || 0) + 1);
-    steps.push(`Planned ${f.toolNames.length} tool call${f.toolNames.length === 1 ? '' : 's'} (${[...counts].map(([name, n]) => n === 1 ? name : `${name} ×${n}`).join(', ')})`);
-  } else if (f.questions.length) {
-    steps.push('Prepared a question for the user');
-  } else if (f.refused) {
-    steps.push('Stopped and reported the refusal');
-  } else if (f.mode === 'text') {
-    steps.push('Delivered the direct reply');
-  }
+  const notes: string[] = [];
+  if (f.certificates.length) notes.push(`${f.certificates.length} certificate${f.certificates.length === 1 ? '' : 's'}`);
+  if (f.warnings.length) notes.push(`${f.warnings.length} warning${f.warnings.length === 1 ? '' : 's'}`);
+  if (f.apiImpact && f.apiImpact.changes.length) notes.push(`${f.apiImpact.callSiteCount} call site${f.apiImpact.callSiteCount === 1 ? '' : 's'}`);
+  if (notes.length) steps.push(`Check (${notes.join(', ')})`);
+  if (f.feedback.length) steps.push(`Recover (${f.feedback.length} rejection${f.feedback.length === 1 ? '' : 's'})`);
+  if (f.verified) steps.push(`Verify (${f.verified})`);
+  if (f.mode === 'tools' && f.toolNames.length) steps.push(`Plan (${f.toolNames.length} tool call${f.toolNames.length === 1 ? '' : 's'})`);
+  else if (f.questions.length) steps.push('Ask user');
+  else if (f.refused) steps.push('Refuse');
+  else if (f.mode === 'text') steps.push('Reply');
   if (steps.length < 2) return null;
   return `Progress: ${steps.map((step, index) => `[${index + 1}/${steps.length}] ${step}`).join(' → ')}.`;
 }
 
 function apiImpactStory(f: Facts): string | null {
   if (!f.apiImpact || !f.apiImpact.changes.length) return null;
+  const first = f.apiImpact.changes[0];
+  const sym = first?.symbol ? ` including \`${String(first.symbol)}\`` : '';
+  const lead = `Symbolic API-impact analysis found ${f.apiImpact.changes.length} changed declaration${f.apiImpact.changes.length === 1 ? '' : 's'}${sym} with ${f.apiImpact.callSiteCount} repository call site${f.apiImpact.callSiteCount === 1 ? '' : 's'}; call-site arguments are never invented.`;
   const described = f.apiImpact.changes.slice(0, 3).map((c) => {
-    const sym = c.symbol ? `\`${String(c.symbol)}\`` : 'a declaration';
+    const s = c.symbol ? `\`${String(c.symbol)}\`` : 'a declaration';
     const where = c.file ? ` in \`${String(c.file)}\`` : '';
-    const detail = Array.isArray(c.details) && c.details.length ? `: ${clip(c.details.join('; '), 120)}` : '';
-    return `${sym}${where}${detail}`;
+    const detail = Array.isArray(c.details) && c.details.length ? `: ${clip(c.details.join('; '), 100)}` : '';
+    return `${s}${where}${detail}`;
   });
   const more = f.apiImpact.changes.length > described.length ? `; +${f.apiImpact.changes.length - described.length} more` : '';
-  return `API impact: ${described.join(' | ')}${more} — ${f.apiImpact.callSiteCount} repository call site${f.apiImpact.callSiteCount === 1 ? '' : 's'} found; sync is left to the user rather than inventing arguments.`;
+  return `${lead} API impact: ${described.join(' | ')}${more}.`;
 }
 
 export type ThinkingSectionKind =
@@ -583,26 +554,28 @@ export function thinkingSections(result: Decision, opts: Opts = {}): ThinkingSec
     add('anchoring', repairLine);
     add('outcome', outcomeLine);
   } else if (variant === 'medium') {
-    add('arrival', arrival(facts));
     add('reasoning', reasoningStory(facts));
     add('progress', progressStory(facts));
     add('doubt', doubt(facts));
     add('feedback', feedbackStory(facts));
     add('certificate', certificateStory(facts));
-    add('anchoring', anchoring(facts));
+    add('anchoring', anchoring(facts, true));
     add('api-impact', apiImpactStory(facts));
-    add('outcome', outcome(facts));
+    const plainToolTurn = facts.mode === 'tools' && facts.toolNames.length > 0
+      && !facts.refused && facts.feedback.length === 0 && !facts.verified && !/^repair/.test(facts.format);
+    if (!plainToolTurn) add('outcome', outcome(facts));
     add('warnings', warningsStory(facts));
   } else {
-    add('arrival', arrival(facts));
     add('reasoning', reasoningStory(facts));
     add('progress', progressStory(facts));
     add('doubt', doubt(facts));
     add('feedback', feedbackStory(facts));
     add('certificate', certificateStory(facts));
-    add('anchoring', anchoring(facts));
+    add('anchoring', anchoring(facts, true));
     add('api-impact', apiImpactStory(facts));
-    add('outcome', outcome(facts));
+    const plainToolTurn = facts.mode === 'tools' && facts.toolNames.length > 0
+      && !facts.refused && facts.feedback.length === 0 && !facts.verified && !/^repair/.test(facts.format);
+    if (!plainToolTurn) add('outcome', outcome(facts));
     add('warnings', warningsStory(facts));
     add('dial', dial(facts));
     add('budget', budget(facts));

@@ -153,6 +153,8 @@ export interface QuestionValue {
   apply?: boolean;
   /** Select the alternative (rewritten) ops instead of the original ops. */
   optimized?: boolean;
+  /** Apply the question's internally derived forced propagation ops as well. */
+  syncForced?: boolean;
   paths?: string[];
   hunks?: number[];
 }
@@ -179,6 +181,8 @@ export interface Question {
    * Internal to the engine and never serialized into harness tool arguments.
    */
   alternativeOps?: Op[];
+  /** Internally derived forced call-site ops applied only when a sync option is selected. */
+  syncOps?: Op[];
 }
 
 /** A probe hit: one file that contains a needle. */

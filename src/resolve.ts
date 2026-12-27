@@ -1080,6 +1080,7 @@ export function applySelections(
       for (const opIndex of opIndexes) claimed.add(opIndex);
       const paths = q.options[0]?.value?.paths || [];
       const yes = picks.some((i) => q.options[i]?.value?.apply === true);
+      const syncForced = picks.some((i) => q.options[i]?.value?.syncForced === true);
       if (!yes) {
         warnings.push(paths.length ? 'replace all cancelled: nothing was written' : 'change cancelled: nothing was written');
         return;
@@ -1097,6 +1098,10 @@ export function applySelections(
           if (chosen) out.push(chosen);
         }
         if (alternative) warnings.push('applied suggested optimization rewrite');
+        if (syncForced && q.syncOps?.length) {
+          out.push(...q.syncOps.map((o) => o));
+          warnings.push(`applied ${q.syncOps.length} forced call-site edit${q.syncOps.length === 1 ? '' : 's'}`);
+        }
         return;
       }
       for (const opIndex of opIndexes) {

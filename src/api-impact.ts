@@ -518,10 +518,14 @@ export function describeApiImpact(report: ApiImpactReport, limit = 3): string {
 }
 
 /** Build the question shown through the harness question tool. */
-export function buildApiImpactQuestion(report: ApiImpactReport): Question | null {
+export function buildApiImpactQuestion(
+  report: ApiImpactReport,
+  opts: { forcedSyncCount?: number } = {},
+): Question | null {
   const interesting = apiChangesNeedingAttention(report);
   if (!interesting.length) return null;
   const totalSites = interesting.reduce((sum, c) => sum + c.callSites.length, 0);
+  const forcedSyncCount = Math.max(0, Number(opts.forcedSyncCount) || 0);
   const lines: string[] = [];
   for (const c of interesting.slice(0, 4)) {
     const arrow = c.newSymbol ? ` → \`${c.newSymbol}\`` : '';
@@ -531,19 +535,35 @@ export function buildApiImpactQuestion(report: ApiImpactReport): Question | null
     lines.push(`  Call sites: ${sites}${more}`);
   }
   if (interesting.length > 4) lines.push(`- …and ${interesting.length - 4} more API change(s)`);
+  if (forcedSyncCount > 0) {
+    lines.push(`${forcedSyncCount} call-site edit(s) are uniquely forced by the signature change (for example, removed trailing parameters).`);
+  }
   const question = [
     `This change alters ${interesting.length} API declaration(s) with ${totalSites} existing call site(s) in the repository:`,
     ...lines,
-    'Call sites are not updated automatically (arguments are not invented). Apply the diff without syncing call sites, or cancel to update them first?',
+    forcedSyncCount > 0
+      ? `Call sites are not updated automatically (arguments are not invented). Apply the change with the ${forcedSyncCount} forced call-site edit(s), apply the change only, or cancel?`
+      : 'Call sites are not updated automatically (arguments are not invented). Apply the diff without syncing call sites, or cancel to update them first?',
   ].join('\n');
+  const options = forcedSyncCount > 0
+    ? [
+      {
+        label: `Apply change + update ${forcedSyncCount} forced call site${forcedSyncCount === 1 ? '' : 's'}`,
+        description: 'apply this diff and the uniquely determined call-site edits',
+        value: { apply: true, syncForced: true },
+      },
+      { label: 'Apply change only', description: 'apply this diff and leave the listed call sites unchanged', value: { apply: true } },
+      { label: 'Cancel', description: 'apply nothing; update the call sites first', value: { apply: false } },
+    ]
+    : [
+      { label: 'Apply change only', description: 'apply this diff and leave the listed call sites unchanged', value: { apply: true } },
+      { label: 'Cancel', description: 'apply nothing; update the call sites first', value: { apply: false } },
+    ];
   return {
     kind: 'confirm',
     header: 'API change',
     question,
-    options: [
-      { label: 'Apply change only', description: 'apply this diff and leave the listed call sites unchanged', value: { apply: true } },
-      { label: 'Cancel', description: 'apply nothing; update the call sites first', value: { apply: false } },
-    ],
+    options,
     multiple: false,
   };
 }

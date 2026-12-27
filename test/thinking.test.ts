@@ -148,6 +148,25 @@ test('the narration names the file it is about when there is one', () => {
   assert.match(text, /The harness runs them/, 'and says who performs the edit');
 });
 
+test('thinking stays concise: no duplicate arrival section and no filler repetition', () => {
+  const result = decide({
+    model: 'symbolic-edit',
+    messages: [{ role: 'user', content: DIFF }],
+    tools: [editTool],
+  });
+  const sections = thinkingSections(result, { variant: 'medium' });
+  const kinds = sections.map((s) => s.kind);
+  assert.ok(!kinds.includes('arrival'), 'arrival is folded into the lead reasoning paragraph');
+  assert.ok(kinds.includes('reasoning'));
+  assert.ok(kinds.includes('progress'));
+  assert.ok(sections.length <= 4, `expected compact sections, got ${kinds.join(', ')}`);
+  const text = buildThinking(result, { variant: 'medium' })!;
+  assert.ok(text.length < 550, `medium thinking should stay compact, got ${text.length}`);
+  assert.equal((text.match(/unified diff/g) || []).length, 1);
+  assert.doesNotMatch(text, /kept the work deterministic|strategy per-op|Resolution checked/);
+  assert.ok((text.match(/The harness runs them/g) || []).length === 1);
+});
+
 test('thinking exposes reasoning, numbered progress and API impact from recorded facts', () => {
   const result = decision({
     receipts: [{ tier: 'exact', path: 'src/app.js', pad: 0, unique: true }],
