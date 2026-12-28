@@ -6,6 +6,10 @@ import { normalizeText, isDiffLike, firstFencedDiff, stripHarnessRef } from './n
 import { parseAny, sanitizeOps, hunkOld, hunkNew } from './diff-parser.js';
 import { parseIntent, isGreeting, greetingStreak, repeatStreak, NO_PROJECT_ROOT } from './intents.js';
 import {
+  parseReaction, inferReactionContext, reactionReply,
+  type ReactionContext, type ReactionValue,
+} from './reactions.js';
+import {
   planCalls, buildReadCalls, buildDirectToolCall, canonicalPatch, classifyToolName, buildAskCalls, makeId,
 } from './tool-adapter.js';
 import { shellVerdict } from './shell-policy.js';
@@ -1706,7 +1710,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
         text = ir.reply || 'pong.';
       } else {
         clearUndoneGreeting(opts.sessionId || 'default');
-        text = ir.intent === 'unknown' ? shortEcho(norm.text ?? '') : (ir.reply ?? '');
+        text = ir.reply ?? shortEcho(norm.text ?? '');
       }
       meta.format = `nl:${ir.intent}`;
     }
@@ -2189,6 +2193,8 @@ function cannedDecision(
   let text: string;
   let format = 'nl:unknown';
   let intent = 'unknown';
+  let reactionMeta: ReactionValue | undefined;
+  let reactionContextMeta: ReactionContext | undefined;
   if (kind === 'greeting') {
     const streak = greetingStreak(messages);
     const parsed = parseIntent(stripHarnessRef(raw), {
@@ -2200,6 +2206,20 @@ function cannedDecision(
       : (parsed.reply || 'pong.');
     format = 'nl:ping';
     intent = 'ping';
+  } else if (kind === 'reaction') {
+    const reaction = parseReaction(raw);
+    if (reaction) {
+      reactionMeta = reaction;
+      reactionContextMeta = inferReactionContext(messages, sessionKey, lastUserIdx, reaction);
+      text = reactionReply(reaction, reactionContextMeta);
+      format = 'nl:reaction';
+      intent = 'reaction';
+      clearUndoneGreeting(sessionKey);
+    } else {
+      clearUndoneGreeting(sessionKey);
+      const first = stripHarnessRef(raw).split('\n').find((l) => l.trim()) || '';
+      text = first.replace(/^(?:please\s+)/i, '').trim().slice(0, 80) || 'Symbolic';
+    }
   } else {
     clearUndoneGreeting(sessionKey);
     const first = stripHarnessRef(raw).split('\n').find((l) => l.trim()) || '';
@@ -2224,6 +2244,25 @@ function cannedDecision(
     inputClass: claim,
     canned: true,
     tokensMeaningful: false,
+    ...(reactionMeta ? {
+      reaction: {
+        kind: reactionMeta.kind,
+        base: reactionMeta.base,
+        intensity: reactionMeta.intensity,
+        case: reactionMeta.case,
+        repeats: reactionMeta.repeats,
+        punctuation: reactionMeta.punctuation,
+        script: reactionMeta.script,
+        locale: reactionMeta.locale,
+      },
+    } : {}),
+    ...(reactionContextMeta ? {
+      reactionContext: {
+        previousAct: reactionContextMeta.previousAct,
+        ...(reactionContextMeta.previousOutcome ? { previousOutcome: reactionContextMeta.previousOutcome } : {}),
+        consecutiveReactions: reactionContextMeta.consecutiveReactions,
+      },
+    } : {}),
   };
   return { mode: 'text', text, toolCalls: [], meta };
 }
@@ -2250,7 +2289,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   if (lastUserIdx >= 0
     && lastUserIdx === messages.length - 1
     && messages[lastUserIdx]?.role === 'user'
-    && (inputKind === 'greeting' || inputKind === 'noop')) {
+    && (inputKind === 'greeting' || inputKind === 'noop' || (inputKind === 'reaction' && !recentPending()))) {
     const fast = cannedDecision(body, opts, messages, lastUserIdx, inputClaim);
     fast.meta.phase = requestPhaseOf(fast.meta.format, fast.mode);
     if (originalText.trim()) {

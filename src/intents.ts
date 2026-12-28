@@ -28,6 +28,10 @@ import {
 import { parseReleaseRequest, planRelease } from './release.js';
 import { isChangesQuestion, describeWorkingChanges } from './changes.js';
 import { isReviewChangesQuestion, reviewWorkingChanges } from './change-review.js';
+import {
+  parseReaction, inferReactionContext, reactionReply, fallbackClarification,
+  type ReactionValue,
+} from './reactions.js';
 
 /**
  * A greeting, after stripping repeated letters ("hhiii") and trailing
@@ -210,6 +214,7 @@ export interface IntentResult {
   reply: string | null;
   intent: string;
   warnings?: string[];
+  reaction?: ReactionValue;
 }
 
 export { shellVerdict };
@@ -621,7 +626,7 @@ function parseReuseIntent(text: string): IntentResult | null {
 /** Full help, or just the sections whose text mentions the requested topic. */
 export function helpFor(input: unknown): string {
   const raw = String(input ?? '');
-  const topic = raw.replace(/^(?:please\s+)?(?:help|usage|\?)\b/i, '').trim().toLowerCase();
+  const topic = raw.replace(/^(?:please\s+)?(?:help|usage|commands)\b/i, '').trim().toLowerCase();
   if (!topic) return HELP;
   const sections = HELP.split('\n\n');
   const matched = sections.filter((section) => section.toLowerCase().includes(topic));
@@ -971,6 +976,14 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   const repeatNote = repeatInputNote(opts.repeatStreak);
   const withRepeat = (reply: string): string => (repeatNote ? `${reply}\n\n${repeatNote}` : reply);
 
+  // An interjection followed by a real instruction ("oh, and also rename a to b")
+  // is a task, not a reaction. Only a known interjection plus a separator and
+  // connector is stripped; questions/quotes like `What does "oh" mean?` stay put.
+  const embedded = /^(?:(?:oh|ah|wow|whoa|huh|ok|okay|lol|wait|oh\s+no|yikes|nice|cool|really|seriously|卧槽|啊|哦|嗯|草|等等|好的|明白)\s*[,，、]\s*)(?:(?:and\s+)?(?:also|now|but|then|please)\s+)?(.+)$/iu.exec(text);
+  if (embedded && embedded[1] && embedded[1].trim() && !parseReaction(embedded[1])) {
+    return parseIntent(embedded[1].trim(), opts);
+  }
+
   let m;
 
   if (isGreeting(text)) {
@@ -994,7 +1007,7 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
       reply: buildCompactionSummary([], compactKind, opts),
     };
   }
-  if (/^(?:help|usage|\?)\b/i.test(first)) {
+  if (/^(?:help|usage|commands)\b/i.test(first)) {
     return { ops: [], directTool: null, reply: withRepeat(helpFor(first)), intent: 'help' };
   }
   // Conversational turns: identity, capabilities, thanks and goodbye. Only a
@@ -1019,6 +1032,15 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   }
   if (/^(?:ok|okay|done|thanks|thank you|continue|go ahead|proceed|yes)\b/i.test(first)) {
     return { ops: [], directTool: null, reply: withRepeat('Ready for the next diff or command.'), intent: 'ack' };
+  }
+  const standaloneReaction = parseReaction(trimmedText);
+  if (standaloneReaction) {
+    const messages = Array.isArray(opts.messages) ? opts.messages as Array<Record<string, any>> : [];
+    const ctx = inferReactionContext(messages, opts.sessionId || 'default');
+    return {
+      ops: [], directTool: null, intent: 'reaction', reaction: standaloneReaction,
+      reply: withRepeat(reactionReply(standaloneReaction, ctx)),
+    };
   }
   if (/\b(?:undo|revert|roll ?back)\b/i.test(first)) {
     const session = opts.sessionId || 'default';
@@ -1559,5 +1581,18 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
       reply: withRepeat(`I didn't understand "${word}". Closest known command: ${near} — ${SUGGESTIONS[near]}. Or say \`help\`.`),
     };
   }
-  return { ops: [], directTool: null, reply: withRepeat(HELP), intent: 'unknown' };
+  const messages = Array.isArray(opts.messages) ? opts.messages as Array<Record<string, any>> : [];
+  const previous = inferReactionContext(messages, opts.sessionId || 'default');
+  const locale = replyLocale(opts, text);
+  const compactUnknown = trimmedText.length <= 40 && trimmedText.split(/\s+/).length <= 5;
+  if (compactUnknown) {
+    return {
+      ops: [], directTool: null, intent: 'unknown',
+      reply: withRepeat(fallbackClarification(previous.previousAct, locale)),
+    };
+  }
+  const longReply = locale === 'zhcn'
+    ? '我没能把这条消息解析成 diff 或已知命令。可以贴一个 diff、用 `read <path>`、`grep for <text>`，或者说 `help` 查看命令列表。'
+    : 'I could not parse that as a diff or a known command. Try a diff, `read <path>`, `grep for <text>`, or say `help` for the command list.';
+  return { ops: [], directTool: null, reply: withRepeat(longReply), intent: 'unknown' };
 }

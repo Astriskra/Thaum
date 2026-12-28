@@ -5,8 +5,9 @@
 import { proven, isPass, type Claim, type EvidenceRef } from './claim.js';
 import { isGreeting } from './intents.js';
 import { stripHarnessRef } from './normalize.js';
+import { parseReaction } from './reactions.js';
 
-export type InputClass = 'greeting' | 'noop' | 'patch' | 'question' | 'command';
+export type InputClass = 'greeting' | 'noop' | 'reaction' | 'patch' | 'question' | 'command';
 
 export interface InputClassValue {
   kind: InputClass;
@@ -32,13 +33,18 @@ export function classifyInput(input: unknown): Claim<InputClassValue> {
   const raw = String(input ?? '');
   const text = stripHarnessRef(raw).trim();
   if (!text) return claimOf('noop', raw, 'empty', 'empty or whitespace-only input', 'nothing remains after stripping harness refs and whitespace');
-  if (!/[\p{L}\p{N}]/u.test(text)) return claimOf('noop', raw, 'punctuation-only', 'punctuation-only input', 'input has no letters or digits');
-  if (isGreeting(text)) return claimOf('greeting', raw, 'greeting-grammar', 'greeting form', 'whole message matches the greeting grammar');
   if (PATCH_MARKER_RE.test(text)) return claimOf('patch', raw, 'diff-syntax', 'diff or patch syntax', 'line begins with unified/git/patch markers');
+  if (isGreeting(text)) return claimOf('greeting', raw, 'greeting-grammar', 'greeting form', 'whole message matches the greeting grammar');
+  const reaction = parseReaction(text);
+  if (reaction) {
+    return claimOf('reaction', raw, `reaction-${reaction.kind}`, `standalone ${reaction.kind} reaction`,
+      `whole message is a ${reaction.kind} reaction (${reaction.script}, intensity ${reaction.intensity})`);
+  }
+  if (!/[\p{L}\p{N}]/u.test(text)) return claimOf('noop', raw, 'punctuation-only', 'punctuation-only input', 'input has no letters or digits and is not a question-mark reaction');
   if (QUESTION_START_RE.test(text) || QUESTION_TAIL_RE.test(text)) {
     return claimOf('question', raw, 'question-form', 'question form', 'interrogative opener or question punctuation');
   }
-  return claimOf('command', raw, 'command-form', 'command or instruction', 'not a greeting, no-op, diff or question');
+  return claimOf('command', raw, 'command-form', 'command or instruction', 'not a greeting, no-op, diff, reaction or question');
 }
 
 /** The usable class of a claim, or null when the claim is not established. */
