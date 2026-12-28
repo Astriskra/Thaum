@@ -83,14 +83,31 @@ export function preImageHash(original: Buffer | null): string | null {
  * `recover`: whichever of the two finishes the job, the bytes end up the same.
  */
 export function restorePreImages(
-  rows: ReadonlyArray<{ abs: string; rel: string; original: Buffer | null; mode?: number | null }>,
+  rows: ReadonlyArray<{ abs: string; rel: string; original: Buffer | null; mode?: number | null; beforeSymlink?: string | null }>,
 ): string[] {
   const failed: string[] = [];
   for (const row of rows) {
     try {
-      if (row.original) {
+      if (row.beforeSymlink !== undefined) {
+        try { lstatSync(row.abs); rmSync(row.abs, { force: true }); } catch { /* absent */ }
+        if (row.beforeSymlink) {
+          mkdirSync(dirname(row.abs) || '.', { recursive: true });
+          symlinkSync(row.beforeSymlink, row.abs);
+          if (row.original) {
+            const targetAbs = isAbsolute(row.beforeSymlink)
+              ? row.beforeSymlink
+              : resolve(dirname(row.abs), row.beforeSymlink);
+            writeAtomic(targetAbs, row.original, row.mode ?? null);
+          }
+        }
+      } else if (row.original) {
+        try {
+          if (lstatSync(row.abs).isSymbolicLink()) rmSync(row.abs, { force: true });
+        } catch { /* absent */ }
         writeAtomic(row.abs, row.original, row.mode ?? null);
-      } else if (existsSync(row.abs)) rmSync(row.abs, { force: true });
+      } else {
+        try { lstatSync(row.abs); rmSync(row.abs, { force: true }); } catch { /* absent */ }
+      }
     } catch {
       failed.push(row.rel);
     }
@@ -533,8 +550,22 @@ export function replayJournal(root: string): ReplayReport {
         rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: true, note });
       };
 
-      if (!recorded) { skip('no transformation recorded (journal predates provenance)'); continue; }
       if (op === 'move') { skip('a move is replayed by its source row'); continue; }
+      if (op === 'symlink' || typeof row.symlink === 'string') {
+        const target = String(row.symlink ?? '');
+        const want = target ? sha1(Buffer.from(`symlink:${target}`, 'utf8')) : null;
+        if (!want || (expected !== 'absent' && expected !== want)) {
+          rows.push({
+            txn: group.txn, path, op, expected, replayed: null, ok: false,
+            note: 'symlink post-image hash does not match the journal',
+          });
+          continue;
+        }
+        checked += 1;
+        rows.push({ txn: group.txn, path, op, expected, replayed: want, ok: true });
+        continue;
+      }
+      if (!recorded) { skip('no transformation recorded (journal predates provenance)'); continue; }
 
       // The pre-image the transaction actually saw, straight from its backup.
       let text: string | null = null;
@@ -625,6 +656,19 @@ export function replayJournal(root: string): ReplayReport {
 
   // Drift: what the worktree holds now versus the journal's last word on it.
   for (const [path, row] of lastByPath) {
+    if (row.symlink != null || row.op === 'symlink') {
+      const target = String(row.symlink ?? '');
+      const expected = String(row.outputHash ?? row.after ?? (target ? sha1(Buffer.from(`symlink:${target}`, 'utf8')) : 'absent'));
+      let actual: string | null = null;
+      try {
+        const abs = join(root, path);
+        actual = lstatSync(abs).isSymbolicLink()
+          ? sha1(Buffer.from(`symlink:${readlinkSync(abs)}`, 'utf8'))
+          : null;
+      } catch { actual = null; }
+      if (actual !== expected) drift.push({ path, expected, actual });
+      continue;
+    }
     const expected = String(row.outputHash ?? row.after ?? 'absent');
     const state = fileHashState(join(root, path));
     const actual = state.status === 'present' ? state.hash : null;
@@ -798,17 +842,45 @@ export function recoverLast(root: string, opts: Opts = {}): {
   for (const e of slice) {
     const abs = containedPath(root, String(e.path));
     if (!abs) { errors.push(`refusing path outside root: ${e.path}`); continue; }
-    const currentState = fileHashState(abs);
-    if (currentState.status === 'unreadable') {
-      errors.push(`cannot read ${e.path}: ${currentState.code}; refusing to recover it`);
-      drift.push({ path: String(e.path), expected: e.after == null ? null : String(e.after), actual: null, unreadable: currentState.code });
-      continue;
+    const symlinkTarget = e.symlink != null ? String(e.symlink) : null;
+    const beforeSymlink = typeof e.beforeSymlink === 'string' ? e.beforeSymlink : undefined;
+    let currentState: FileHashState | null = null;
+    let actual: string | null = null;
+    let actualTarget: string | null = null;
+    if (symlinkTarget !== null) {
+      try {
+        if (lstatSync(abs).isSymbolicLink()) {
+          actualTarget = readlinkSync(abs);
+          actual = sha1(Buffer.from(`symlink:${actualTarget}`, 'utf8'));
+        } else {
+          actual = null;
+        }
+      } catch {
+        actualTarget = null;
+        actual = null;
+      }
+    } else {
+      currentState = fileHashState(abs);
+      if (currentState.status === 'unreadable') {
+        errors.push(`cannot read ${e.path}: ${currentState.code}; refusing to recover it`);
+        drift.push({ path: String(e.path), expected: e.after == null ? null : String(e.after), actual: null, unreadable: currentState.code });
+        continue;
+      }
+      actual = currentState.status === 'present' ? currentState.hash : null;
     }
-    const actual = currentState.status === 'present' ? currentState.hash : null;
 
     if (!rollForward) {
       const recordedAfter = e.after == null ? null : String(e.after);
-      const contentMoved = recordedAfter === null ? actual != null : actual !== recordedAfter;
+      let contentMoved: boolean;
+      if (symlinkTarget !== null) {
+        contentMoved = actualTarget !== symlinkTarget;
+      } else if (beforeSymlink !== undefined && recordedAfter === null) {
+        let present = true;
+        try { lstatSync(abs); } catch { present = false; }
+        contentMoved = present;
+      } else {
+        contentMoved = recordedAfter === null ? actual != null : actual !== recordedAfter;
+      }
       let modeMoved = false;
       let modeExpected: number | null = null;
       let modeActual: number | null = null;
@@ -822,17 +894,54 @@ export function recoverLast(root: string, opts: Opts = {}): {
         drift.push({ path: String(e.path), expected: recordedAfter, actual, ...(modeMoved ? { modeExpected, modeActual } : {}) });
         const detail = modeMoved
           ? `file mode changed since that transaction (expected ${modeExpected?.toString(8)}, found ${modeActual?.toString(8)})`
-          : `expected ${recordedAfter ?? '(absent)'}, found ${actual ?? '(absent)'}`;
+          : symlinkTarget !== null
+            ? `expected symlink ${symlinkTarget}, found ${actualTarget === null ? '(not a symlink)' : actualTarget}`
+            : `expected ${recordedAfter ?? '(absent)'}, found ${actual ?? '(absent)'}`;
         errors.push(`${e.path} changed since that transaction (${detail}); refusing to overwrite newer work — re-run with force to roll it back anyway`);
         continue;
       }
       if (moved) drift.push({ path: String(e.path), expected: recordedAfter, actual, ...(modeMoved ? { modeExpected, modeActual } : {}) });
+
+      // Restore a pre-image that was a symlink (including a removed/moved source
+      // link or a legacy symlink row whose pre-image was the link itself).
+      const restoreLinkTarget = beforeSymlink !== undefined ? beforeSymlink : (symlinkTarget !== null ? symlinkTarget : undefined);
+      if (restoreLinkTarget !== undefined) {
+        try { lstatSync(abs); rmSync(abs, { force: true }); } catch { /* absent */ }
+        const backup = e.backup
+          ? verifiedBackupPath(root, String(e.backup))
+          : { file: '', ok: true };
+        if (e.backup && !backup.ok) {
+          errors.push(`backup ${e.backup} for ${e.path} does not match its content address`);
+          continue;
+        }
+        // A symlink row with no pre-existing path (backup null and no recorded
+        // pre-image link) is a creation: rolling it back removes the link.
+        if ((symlinkTarget !== null && beforeSymlink === undefined && e.backup == null)) {
+          results.push({ path: e.path, action: 'removed' });
+          continue;
+        }
+        mkdirSync(dirname(abs) || '.', { recursive: true });
+        symlinkSync(restoreLinkTarget, abs);
+        const rowMode = modeNumber(e.beforeMode ?? e.mode);
+        if (e.backup) {
+          const targetAbs = isAbsolute(restoreLinkTarget)
+            ? restoreLinkTarget
+            : resolve(dirname(abs), restoreLinkTarget);
+          writeAtomic(targetAbs, readFileSync(backup.file), rowMode);
+        }
+        results.push({ path: e.path, action: 'restored' });
+        continue;
+      }
+
       if (!e.backup) {
         try { lstatSync(abs); rmSync(abs, { force: true }); results.push({ path: e.path, action: 'removed' }); } catch { /* absent */ }
         continue;
       }
       const backup = verifiedBackupPath(root, String(e.backup));
       if (!backup.ok) { errors.push(`backup ${e.backup} for ${e.path} does not match its content address`); continue; }
+      try {
+        if (lstatSync(abs).isSymbolicLink()) rmSync(abs, { force: true });
+      } catch { /* absent */ }
       mkdirSync(dirname(abs) || '.', { recursive: true });
       const rowMode = modeNumber(e.beforeMode ?? e.mode);
       writeAtomic(abs, readFileSync(backup.file), rowMode);
@@ -1085,6 +1194,17 @@ function replayOf(root: string, idem: unknown, loaded?: ReadonlyArray<Record<str
   for (const row of entries.filter((e) => e.txn === txn)) {
     const abs = containedPath(root, String(row.path ?? ''));
     if (!abs) return null;
+    if (row.symlink != null) {
+      try {
+        const target = String(row.symlink);
+        if (row.after != null && sha1(Buffer.from(`symlink:${target}`, 'utf8')) !== String(row.after)) return null;
+        if (!lstatSync(abs).isSymbolicLink() || readlinkSync(abs) !== target) return null;
+      } catch {
+        return null;
+      }
+      results.push({ kind: 'symlink', path: row.path, action: 'already-applied' });
+      continue;
+    }
     if (row.after == null) {
       if (existsSync(abs)) return null;
     } else {
@@ -1121,6 +1241,8 @@ interface FileState {
   originalMode: number | null;
   isSymlink: boolean;
   symlinkTarget?: string;
+  /** The link target before this transaction touched the path, if it was a link. */
+  originalSymlink?: string;
   dangling: boolean;
   /** Set once a staged temp file exists for this path. */
   tmp?: string;
@@ -1203,7 +1325,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       mode,
       originalMode: mode,
       isSymlink,
-      ...(symlinkTarget !== undefined ? { symlinkTarget } : {}),
+      ...(symlinkTarget !== undefined ? { symlinkTarget, originalSymlink: symlinkTarget } : {}),
       dangling,
     };
     state.set(abs, st);
@@ -1570,7 +1692,7 @@ interface PlanRow {
         plan.push({ abs, target, rel, st, nextBuf: null });
         continue;
       }
-      if (st.isSymlink && st.symlinkTarget !== undefined) {
+      if (st.isSymlink && st.symlinkTarget !== undefined && st.text == null) {
         plan.push({ abs, target: abs, rel, st, nextBuf: null, symlinkTarget: st.symlinkTarget });
         continue;
       }
@@ -1655,6 +1777,7 @@ interface PlanRow {
       const backup = p.st.original ? backupBuffer(rootAbs, p.st.original) : null;
       const symlinkHash = p.symlinkTarget !== undefined ? sha1(Buffer.from(`symlink:${p.symlinkTarget}`, 'utf8')) : null;
       const after = p.symlinkTarget !== undefined ? symlinkHash : p.nextBuf ? sha1(p.nextBuf) : null;
+      const beforeSymlink = p.st.originalSymlink;
       const rowModeChanged = p.symlinkTarget === undefined && p.st.mode != null && p.st.originalMode != null && p.st.mode !== p.st.originalMode;
       prevHash = appendJournal(rootAbs, {
         txn,
@@ -1668,6 +1791,7 @@ interface PlanRow {
         mode: p.st.mode,
         beforeMode: p.st.originalMode,
         ...(rowModeChanged ? { modeChanged: true } : {}),
+        ...(beforeSymlink !== undefined ? { beforeSymlink } : {}),
         ...(p.symlinkTarget !== undefined ? { symlink: p.symlinkTarget } : {}),
         actor,
         request,
@@ -1721,7 +1845,10 @@ interface PlanRow {
       appendTxnState(rootAbs, txn, 'committed');
     } catch (err) {
       const unrestored = restorePreImages(
-        [...committed].reverse().map((p) => ({ abs: p.target, rel: p.rel, original: p.st.original, mode: p.st.originalMode })),
+        [...committed].reverse().map((p) => ({
+          abs: p.abs, rel: p.rel, original: p.st.original, mode: p.st.originalMode,
+          beforeSymlink: p.st.originalSymlink,
+        })),
       );
       for (const p of plan) {
         if (p.tmp && !committed.includes(p)) { try { rmSync(p.tmp, { force: true }); } catch { /* already gone */ } }

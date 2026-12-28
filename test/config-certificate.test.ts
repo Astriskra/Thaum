@@ -62,6 +62,13 @@ test('D20: non-serializable rule parts still distinguish two rule sets', () => {
   assert.equal(canonicalKey(/x/gi), 're:x/gi');
   assert.match(canonicalKey({ f: () => 1 }), /^\{"f":fn:/);
   assert.notEqual(canonicalKey({ f: () => 1 }), canonicalKey({}));
+  // Same function name and same source length, different bodies: the cache
+  // fingerprint must still distinguish them.
+  const sameNameA = function sameName() { return 'alpha'; };
+  const sameNameB = function sameName() { return 'bravo'; };
+  assert.equal(Function.prototype.toString.call(sameNameA).length, Function.prototype.toString.call(sameNameB).length);
+  assert.notEqual(canonicalKey({ f: sameNameA }), canonicalKey({ f: sameNameB }));
+  assert.notEqual(configFingerprint({ rules: [{ name: 'r', rewrite: sameNameA }] }), configFingerprint({ rules: [{ name: 'r', rewrite: sameNameB }] }));
 });
 
 /* ---------------------------------- D22 --------------------------------- */

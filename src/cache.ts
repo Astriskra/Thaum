@@ -21,7 +21,8 @@ export function canonicalKey(value: unknown): string {
   const t = typeof value;
   if (t === 'function') {
     const fn = value as (...args: unknown[]) => unknown;
-    return `fn:${fn.name || 'anonymous'}:${Function.prototype.toString.call(fn).length}`;
+    const source = Function.prototype.toString.call(fn);
+    return `fn:${fn.name || 'anonymous'}:${hashText(source).slice(0, 16)}`;
   }
   if (t === 'bigint') return `bigint:${String(value)}`;
   if (t === 'number') return `num:${String(value)}`;
