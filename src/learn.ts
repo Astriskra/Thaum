@@ -24,6 +24,7 @@ import {
 import { applyOpsToDisk } from './apply.js';
 import { readJournal } from './journal.js';
 import { runRules } from './rewrite.js';
+import { mineHistoryRules, mergeRewriteCandidates } from './rule-induction.js';
 import type { CustomRuleInput, Op, Opts, RewriteRule } from './types.js';
 
 export type ProposalKind =
@@ -118,6 +119,11 @@ export interface RewriteCandidate {
   priority?: number;
   description?: string;
   samples?: string[];
+  pairs?: Array<{ before: string; after: string; source?: string }>;
+  heldOut?: Array<{ before: string; after: string; source?: string }>;
+  negatives?: string[];
+  negativeCount?: number;
+  provenance?: Record<string, unknown>;
 }
 
 function configPath(root: string): string {
@@ -761,9 +767,22 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
     }
   }
 
-  // Explicit rewrite-rule candidates carry their own sample corpus for the
-  // proof obligation (idempotence, fixed point, clean-diff no-op).
-  const candidates = Array.isArray(opts.rewriteCandidates) ? opts.rewriteCandidates as RewriteCandidate[] : [];
+  // Explicit rewrite-rule candidates plus deterministic history mining. History
+  // candidates carry paired examples, a held-out commit split and unchanged-line
+  // negative examples; the same proof loop validates both kinds.
+  const explicitCandidates = Array.isArray(opts.rewriteCandidates) ? opts.rewriteCandidates as RewriteCandidate[] : [];
+  let candidates: RewriteCandidate[] = [...explicitCandidates];
+  if (opts.mineHistory !== false) {
+    const mineOpts = opts.mineHistory && typeof opts.mineHistory === 'object' ? opts.mineHistory as Record<string, unknown> : {};
+    const mined = mineHistoryRules(root, {
+      ...mineOpts,
+      ...(Number.isFinite(opts.maxCommits) ? { maxCommits: Number(opts.maxCommits) } : {}),
+      ...(Number.isFinite(opts.maxFiles) ? { maxFiles: Number(opts.maxFiles) } : {}),
+      ...(Number.isFinite(opts.minSources) ? { minSources: Number(opts.minSources) } : {}),
+      ...(Number.isFinite(opts.maxCandidates) ? { maxCandidates: Number(opts.maxCandidates) } : {}),
+    });
+    candidates = mergeRewriteCandidates(explicitCandidates, mined.candidates) as RewriteCandidate[];
+  }
   const existingRules = Array.isArray(current.rules) ? current.rules as Array<Record<string, unknown>> : [];
   for (const cand of candidates) {
     if (!cand || typeof cand.match !== 'string' || typeof cand.replace !== 'string') continue;
@@ -773,6 +792,13 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
     let regexOk = true;
     try { re = new RegExp(cand.match, cand.flags || ''); } catch { regexOk = false; }
     const samples = Array.isArray(cand.samples) ? cand.samples.map((s) => String(s)) : [];
+    const pairs = Array.isArray(cand.pairs)
+      ? cand.pairs.filter((p) => p && typeof p.before === 'string' && typeof p.after === 'string')
+      : [];
+    const heldOut = Array.isArray(cand.heldOut)
+      ? cand.heldOut.filter((p) => p && typeof p.before === 'string' && typeof p.after === 'string')
+      : [];
+    const negatives = Array.isArray(cand.negatives) ? cand.negatives.map((s) => String(s)) : [];
     let idempotent = regexOk && samples.length > 0;
     let fixedPoint = regexOk && samples.length > 0;
     let cleanNoop = regexOk;
@@ -789,9 +815,31 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
         if (first.exhausted) fixedPoint = false;
         if (second.changed) idempotent = false;
       }
+      for (const pair of pairs) {
+        if (runRules([pair.after], [rule], { maxPasses: 8 }).changed) idempotent = false;
+      }
       const clean = ['--- a/file', '+++ b/file', '@@ -1 +1 @@', '-old', '+new'];
       if (runRules(clean, [rule], { maxPasses: 8 }).changed) cleanNoop = false;
     }
+    const mapsExamples = !re || pairs.length === 0
+      ? true
+      : pairs.every((pair) => pair.before.replace(new RegExp(cand.match, cand.flags || ''), cand.replace) === pair.after);
+    const heldOutOk = !re || heldOut.length === 0
+      ? true
+      : heldOut.every((pair) => pair.before.replace(new RegExp(cand.match, cand.flags || ''), cand.replace) === pair.after);
+    const suppliedNegativeHits = re
+      ? negatives.filter((line) => {
+        re.lastIndex = 0;
+        return re.test(line);
+      })
+      : [];
+    const negativeCount = Math.max(
+      Number.isFinite(Number(cand.negativeCount)) ? Number(cand.negativeCount) : 0,
+      suppliedNegativeHits.length,
+    );
+    const negativeOk = regexOk && negativeCount === 0;
+    const provenanceOk = !cand.provenance || cand.provenance.kind !== 'history-anti-unification'
+      || (Number((cand.provenance as any).trainExamples) >= 1 && Number((cand.provenance as any).heldOutExamples) >= 1);
     const evidenceRows = rows.filter((r) => r.name === 'feedback' || r.name === 'tool_verdict' || r.name === 'outcome');
     const evidenceQuorum = quorumFor(evidenceRows, min, evidenceRows.length);
     const sampleQuorum: ProposalQuorum = samples.length > 0
@@ -806,17 +854,23 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       description: cand.description || 'learned project rewrite rule',
     };
     const prediction = configReplay(
-      'counterfactual replay of candidate rule against its sample corpus',
-      `${samples.length} sample line(s)`,
-      'rule reaches a fixed point idempotently and leaves clean diffs untouched',
+      'counterfactual replay of candidate rule against its sample/held-out/negative corpus',
+      `${samples.length} sample line(s)` + (heldOut.length ? `, ${heldOut.length} held-out` : '') + (negativeCount ? `, ${negativeCount} counterexample(s)` : ''),
+      negativeCount
+        ? `${negativeCount} unchanged-line counterexample(s) block promotion`
+        : 'rule reaches a fixed point idempotently and leaves clean diffs untouched',
       samples.length,
-      0,
+      negativeCount,
     );
     const checks: ProposalCheck[] = [
       { name: 'regex-valid', ok: regexOk, detail: `match /${cand.match}/` },
       { name: 'idempotent', ok: idempotent, detail: samples.length ? 'second run is a no-op' : 'no sample corpus supplied' },
       { name: 'fixed-point', ok: fixedPoint, detail: samples.length ? 'rule reaches a normal form within maxPasses' : 'no sample corpus supplied' },
       { name: 'clean-diff-noop', ok: cleanNoop, detail: 'rule does not fire on clean unified diff lines' },
+      { name: 'maps-examples', ok: mapsExamples, detail: pairs.length ? `${pairs.length} paired example(s) reconstructed exactly` : 'no paired examples supplied' },
+      { name: 'held-out', ok: heldOutOk, detail: heldOut.length ? `${heldOut.length} held-out commit example(s) reconstructed` : 'no held-out examples supplied' },
+      { name: 'negative-no-fire', ok: negativeOk, detail: negativeCount ? `${negativeCount} unchanged line(s) would match; one counterexample invalidates promotion` : 'no negative/unchanged line matches' },
+      ...(cand.provenance ? [{ name: 'provenance', ok: provenanceOk, detail: JSON.stringify(cand.provenance) }] : []),
       { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'samples converge without regressions' },
     ];
     drafts.push({
@@ -824,7 +878,9 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       key: `rule:${name}`,
       value: ruleValue,
       evidence: samples.length || evidenceQuorum.turns || evidenceRows.length,
-      reason: `${cand.description || `rule ${name}`} — validated against ${samples.length} sample line(s).`,
+      reason: `${cand.description || `rule ${name}`} — validated against ${samples.length} sample line(s)`
+        + (heldOut.length ? `, ${heldOut.length} held-out example(s)` : '')
+        + (negativeCount ? `; ${negativeCount} unchanged-line counterexample(s) reported` : ''),
       evidenceIds: evidenceRows.map(rowId),
       turns: [...new Set(evidenceRows.map(rowTurn).filter(Boolean))],
       quorum: sampleQuorum,

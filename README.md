@@ -1133,8 +1133,19 @@ file, or because they matched in more than one place, are evidence for reading
 the file before planning — which is what turns "matches in three files" into
 one concrete choice.
 
-Only `set-config` proposals are auto-applicable, and only with `--accept`; the
+Only signed proposals change data or behaviour, and only with `--accept`; the
 loop is measure → propose → sign → data → behaviour, never measure → guess.
+
+`thaum learn` also mines recent history when the repository is a git checkout:
+repeated single-span line replacements are generalized by deterministic literal
+anti-unification, split into training and held-out commit examples, and checked
+against unchanged lines as negative examples. A candidate is shown as a normal
+`add-rewrite-rule` proposal only with all proof checks: `regex-valid`,
+`idempotent`, `fixed-point`, `clean-diff-noop`, `maps-examples`, `held-out`,
+`negative-no-fire`, `provenance` and `replay-no-regression`. One unchanged-line
+counterexample marks the proposal `contradicted` and it cannot be signed. Use
+`--commits N` to bound mining, `--min-sources N` to require cross-commit
+validation, or `--no-mine-history` to use only ledger/explicit candidates.
 
 ## Configuration
 
@@ -1333,6 +1344,7 @@ src/
   review.ts        deterministic diff lint
   metrics.ts       quantized, hash-chained usage counts (local only)
   learn.ts         deterministic proposals over the metrics ledger
+  rule-induction.ts history-mined anti-unification rewrite rules with held-out/negative validation
   reverse.ts       reverse patch computation
   history.ts       confirmed-patch ring (optionally persisted)
   tool-adapter.ts  ops -> schema-adapted tool_calls, DEFAULT_TOOLS, toUnified

@@ -80,7 +80,8 @@ usage:
   thaum replay                            re-derive every journaled edit from its backup
   thaum stats [--json]                    show the local metrics ledger summary
   thaum state [--session <id>] [--json]   show in-memory state machines (pending, memory, history)
-  thaum learn [--dry-run|--accept N]      propose config changes from the ledger
+  thaum learn [--dry-run|--accept N] [--mine-history|--no-mine-history] [--commits N] [--min-sources N]
+                                          propose signed learning changes from ledger + history-mined rewrite rules
   thaum feedback ok|bad                   tag this install's last verdict
   thaum normalize <file|-> [--explain]    print the cleaned-up diff
   thaum parse <file|-> [--explain]        print format, ops and planned calls
@@ -145,6 +146,11 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (a === '--apply') opts.apply = true;
     else if (a === '--accept') opts.accept = Number(value());
     else if (a === '--min-evidence') opts.minEvidence = Number(value());
+    else if (a === '--mine-history') opts.mineHistory = true;
+    else if (a === '--no-mine-history') opts.mineHistory = false;
+    else if (a === '--commits') opts.maxCommits = Number(value());
+    else if (a === '--min-sources') opts.minSources = Number(value());
+    else if (a === '--max-candidates') opts.maxCandidates = Number(value());
     else if (a === '--json') opts.json = true;
     else if (a === '--optimize') opts.optimize = true;
     else if (a === '--write') opts.write = true;
@@ -593,7 +599,14 @@ async function cmdLearn(opts: ParsedArgs) {
   const root = opts.root || process.cwd();
   const minEvidence = Number.isFinite(opts.minEvidence) ? opts.minEvidence : undefined;
   const proposalWindow = Number.isFinite(opts.proposalWindow) ? opts.proposalWindow : undefined;
-  const learnOpts = { ...(minEvidence !== undefined ? { minEvidence } : {}), ...(proposalWindow !== undefined ? { proposalWindow } : {}) };
+  const learnOpts = {
+    ...(minEvidence !== undefined ? { minEvidence } : {}),
+    ...(proposalWindow !== undefined ? { proposalWindow } : {}),
+    ...(opts.mineHistory !== undefined ? { mineHistory: opts.mineHistory } : {}),
+    ...(Number.isFinite(opts.maxCommits) ? { maxCommits: opts.maxCommits } : {}),
+    ...(Number.isFinite(opts.minSources) ? { minSources: opts.minSources } : {}),
+    ...(Number.isFinite(opts.maxCandidates) ? { maxCandidates: opts.maxCandidates } : {}),
+  };
   if (opts.exportFile) {
     const { exportLearningBundle } = await import('./adaptation.js');
     try {
