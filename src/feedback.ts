@@ -56,9 +56,16 @@ export interface FeedbackContext {
   canRead?: boolean;
   /** Has the engine already retried this failure once and been rejected again? */
   attempted?: boolean;
+  /** Optional persistent operant model for behaviorist action advice. */
+  behaviorModel?: OperantConditioning;
+  /** Stimulus context used to retrieve conditioned responses (defaults to reason). */
+  behaviorContext?: string;
+  /** Candidate recovery responses to rank behavioristically. */
+  behaviorCandidates?: readonly string[];
 }
 
 import { diagnoseFailure, type FailureDiagnosis } from './diagnosis.js';
+import { abcRecord, type AbcRecord, type OperantConditioning } from './behavior.js';
 
 export interface FailureInsight {
   reason: string;
@@ -80,6 +87,17 @@ export interface FailureInsight {
   rationale: string;
   /** Exact probabilistic cause posterior and best active diagnostic question. */
   probabilistic?: FailureDiagnosis;
+  /** Antecedent-behavior-consequence functional analysis record. */
+  abc?: AbcRecord;
+  /** Deterministic operant behaviourist advice (never overrides the symbolic action). */
+  behavioral?: {
+    context: string;
+    suggestedAction: string;
+    strength: string;
+    reason: string;
+    source: 'operant-behaviorist';
+    alternatives: Array<{ response: string; strength: string; responses: number }>;
+  };
 }
 
 const trim = (text: unknown, max = 300): string => {
@@ -166,20 +184,46 @@ export function analyzeFailure(failure: FeedbackFailure, ctx: FeedbackContext = 
 
   // Probabilistic diagnosis is advisory evidence attached after the symbolic
   // action is fixed; it never changes the deterministic recovery choice.
-  const finish = (out: FailureInsight): FailureInsight => ({
-    ...out,
-    probabilistic: diagnoseFailure({
-      reason: out.reason,
-      guidance: out.guidance,
-      count: out.count,
-      suggestedPath: out.suggestedPath,
-      tried: out.tried,
-      action: out.action,
-      canRead: ctx.canRead,
-      canAsk: ctx.canAsk,
-      replaceAll: ctx.replaceAll,
-    }),
-  });
+  const finish = (out: FailureInsight): FailureInsight => {
+    const abc = abcRecord(
+      `${out.reason}${out.guidance ? `: ${out.guidance}` : ''}`,
+      out.action,
+      out.rationale,
+      out.action === 'none' || out.action === 'skip' ? 'extinction' : 'reinforcement',
+    );
+    let behavioral: FailureInsight['behavioral'];
+    if (ctx.behaviorModel) {
+      const context = ctx.behaviorContext || out.reason || 'failure';
+      const candidates = ctx.behaviorCandidates && ctx.behaviorCandidates.length
+        ? ctx.behaviorCandidates
+        : ['reread', 'ask', 'replace-all', 'fix-path', 'skip', 'none'];
+      const choice = ctx.behaviorModel.choose(context, candidates);
+      behavioral = {
+        context,
+        suggestedAction: choice.action,
+        strength: `${choice.strength.num}/${choice.strength.den}`,
+        reason: choice.reason,
+        source: 'operant-behaviorist',
+        alternatives: choice.alternatives,
+      };
+    }
+    return {
+      ...out,
+      abc,
+      ...(behavioral ? { behavioral } : {}),
+      probabilistic: diagnoseFailure({
+        reason: out.reason,
+        guidance: out.guidance,
+        count: out.count,
+        suggestedPath: out.suggestedPath,
+        tried: out.tried,
+        action: out.action,
+        canRead: ctx.canRead,
+        canAsk: ctx.canAsk,
+        replaceAll: ctx.replaceAll,
+      }),
+    };
+  };
 
   if (!said) {
     rationale = 'the harness rejected the call without saying why, so there is nothing specific to act on; I report it rather than retrying blindly.';

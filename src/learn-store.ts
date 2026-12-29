@@ -23,7 +23,8 @@ export type LearningCollection =
   | 'rule'
   | 'proposal'
   | 'harness-profile'
-  | 'language-profile';
+  | 'language-profile'
+  | 'behavior';
 
 export interface LearningRow {
   seq: number;

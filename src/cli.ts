@@ -58,6 +58,7 @@ const lazy = {
   metrics: () => import('./metrics.js'),
   learn: () => import('./learn.js'),
   state: () => import('./state.js'),
+  behavior: () => import('./behavior-store.js'),
   daemon: () => import('./daemon.js'),
   codeIntel: () => import('./code-intel.js'),
   secrets: () => import('./secrets.js'),
@@ -85,6 +86,8 @@ usage:
   thaum learn [--dry-run|--accept N] [--mine-history|--no-mine-history] [--commits N] [--min-sources N]
                                           propose signed learning changes from ledger + history-mined rewrite rules
   thaum feedback ok|bad                   tag this install's last verdict
+  thaum behavior [summary|train|recommend <context> <action...>] [--root .] [--json]
+                                          inspect/rebuild behaviorist conditioning and choose a response
   thaum normalize <file|-> [--explain]    print the cleaned-up diff
   thaum parse <file|-> [--explain]        print format, ops and planned calls
   thaum review <file|->                   deterministic lint of the diff
@@ -744,7 +747,62 @@ async function cmdFeedback(opts: ParsedArgs) {
     ...(reason ? { reason } : {}),
   });
   const attrs = [txn ? `txn=${txn}` : '', call ? `call=${call}` : '', reason ? `reason=${reason}` : ''].filter(Boolean).join(' ');
+  try {
+    const { recordBehaviorEvent } = await lazy.behavior();
+    recordBehaviorEvent(root, {
+      context: reason ? `feedback:${reason}` : 'feedback:general',
+      response: 'manual',
+      kind: value === 'ok' ? 'reinforcement' : 'punishment',
+      magnitude: 1,
+      reason: `manual feedback ${value}`,
+      ...(txn ? { evidence: [txn] } : {}),
+    });
+  } catch { /* behavior conditioning is advisory; do not fail feedback recording */ }
   process.stdout.write(`recorded feedback: ${value}${attrs ? ` (${attrs})` : ''}\n`);
+}
+
+async function cmdBehavior(opts: ParsedArgs) {
+  const root = opts.root || process.cwd();
+  const { behaviorSummary, behaviorText, rebuildBehaviorFromMetrics, recommendBehavior, behaviorShapingAdvice } = await lazy.behavior();
+  const action = String(opts._[1] || 'summary').toLowerCase();
+  if (action === 'train' || action === 'rebuild') {
+    const r = rebuildBehaviorFromMetrics(root);
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(r, null, 2)}\n`);
+    } else if (!r.ok) {
+      process.stderr.write(`behavior train failed: ${r.error || 'unknown error'}\n`);
+    } else {
+      process.stdout.write(`behavior trained from ${r.events} ledger event(s)\n${r.summary ? behaviorText(r.summary) : ''}\n`);
+    }
+    if (!r.ok) process.exitCode = 1;
+    return;
+  }
+  if (action === 'recommend') {
+    const context = String(opts._[2] || '');
+    const candidates = opts._.slice(3).map(String).filter(Boolean);
+    if (!context || !candidates.length) fail('usage: thaum behavior recommend <context> <action...> [--root .] [--json]');
+    const rec = recommendBehavior(root, { context, candidates });
+    if (opts.json) process.stdout.write(`${JSON.stringify(rec, null, 2)}\n`);
+    else if (!rec.ok) process.stderr.write(`behavior recommend failed: ${rec.error || 'unknown error'}\n`);
+    else process.stdout.write(`behavior choice: ${rec.action} (${rec.context}, strength=${rec.strength}) — ${rec.reason}\n`);
+    if (!rec.ok) process.exitCode = 1;
+    return;
+  }
+  if (action === 'shape') {
+    const context = String(opts._[2] || '');
+    const chain = opts._.slice(3).map(String).filter(Boolean);
+    if (!context || !chain.length) fail('usage: thaum behavior shape <context> <step...> [--root .] [--json]');
+    const out = behaviorShapingAdvice(root, context, chain);
+    if (opts.json) process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+    else if (!out.ok) process.stderr.write(`behavior shape failed: ${out.error || 'unknown error'}\n`);
+    else process.stdout.write(`${out.plan?.explanation || ''}\n`);
+    if (!out.ok) process.exitCode = 1;
+    return;
+  }
+  const summary = behaviorSummary(root);
+  if (opts.json) process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+  else process.stdout.write(`${behaviorText(summary)}\n`);
+  if (!summary.ok) process.exitCode = 1;
 }
 
 async function cmdSecret(opts: ParsedArgs) {
@@ -1247,6 +1305,7 @@ async function main(): Promise<void> {
     case 'state': return cmdState(opts);
     case 'learn': return cmdLearn(opts);
     case 'feedback': return cmdFeedback(opts);
+    case 'behavior': return cmdBehavior(opts);
     case 'secret': return cmdSecret(opts);
     case 'normalize': return cmdNormalize(opts);
     case 'parse': return cmdParse(opts);

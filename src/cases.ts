@@ -14,6 +14,7 @@ import { fileDigest, normalizeRepoPath, pathHashFor } from './profiles.js';
 import { readMetrics } from './metrics.js';
 import { betaEstimate, formatRational, compareRationals, rat } from './stats.js';
 import { gittinsIndex, gittinsIntervalsOverlap } from './gittins.js';
+import { loadBehavior } from './behavior-store.js';
 import type { Opts } from './types.js';
 
 export interface CaseContext {
@@ -100,6 +101,8 @@ export interface RepairStrategyEstimate {
   /** Exact Gittins index interval for sequential strategy choice. */
   gittins?: { lo: string; hi: string };
   rankReason?: string;
+  behaviorStrength?: string;
+  behaviorChosen?: boolean;
 }
 
 function strategyActions(reason: string): string[] {
@@ -209,8 +212,21 @@ export function rankedRepairStrategies(
       order,
       overlaps: false,
       mean: est.p,
+      bStrength: rat(0n, 1n),
     };
   });
+  const behaviorState = root ? loadBehavior(root, opts, now) : null;
+  const behaviorContext = `${failure.kind}:${failure.reason}`;
+  const behaviorActive = !!behaviorState && behaviorState.ok && behaviorState.loaded;
+  const behaviorChoice = behaviorActive && behaviorState
+    ? behaviorState.operant.choose(behaviorContext, actions)
+    : null;
+  if (behaviorActive && behaviorState) {
+    for (const row of rows) {
+      row.bStrength = behaviorState.operant.get(behaviorContext, row.action)?.strength ?? rat(0n, 1n);
+    }
+  }
+  const anyBehavior = behaviorActive && rows.some((r) => r.bStrength.num > 0n);
   for (const row of rows) {
     row.overlaps = rows.some((other) => other.action !== row.action && gittinsIntervalsOverlap(row.gi, other.gi));
   }
@@ -221,9 +237,16 @@ export function rankedRepairStrategies(
       gittins: { lo: `${row.gi.lo.num}/${row.gi.lo.den}`, hi: `${row.gi.hi.num}/${row.gi.hi.den}` },
       rankReason: overlap ? 'index interval overlaps; fell back to mean' : 'gittins index interval',
       explanation: `${row.explanation}; Gittins [${formatRational(row.gi.lo, 4)}, ${formatRational(row.gi.hi, 4)}]`
-        + (overlap ? ' — interval overlaps; fell back to mean' : ''),
+        + (overlap ? ' — interval overlaps; fell back to mean' : '')
+        + (behaviorActive ? `; behavior strength=${formatRational(row.bStrength, 4)}` : ''),
+      behaviorStrength: `${row.bStrength.num}/${row.bStrength.den}`,
+      ...(behaviorChoice && behaviorChoice.action === row.action ? { behaviorChosen: true } : {}),
     };
   }).sort((a, b) => {
+    if (anyBehavior) {
+      const bc = compareRationals(b.bStrength, a.bStrength);
+      if (bc !== 0) return bc;
+    }
     const overlap = gittinsIntervalsOverlap(a.gi, b.gi);
     if (!overlap) {
       // Disjoint intervals: the one whose whole interval is above the other wins.
@@ -237,7 +260,7 @@ export function rankedRepairStrategies(
       || b.successes - a.successes
       || b.samples - a.samples
       || a.order - b.order;
-  }).map(({ order: _order, weighted: _weighted, gi: _gi, overlaps: _overlaps, mean: _mean, ...row }) => row);
+  }).map(({ order: _order, weighted: _weighted, gi: _gi, overlaps: _overlaps, mean: _mean, bStrength: _bStrength, ...row }) => row);
 }
 
 /** Append a case, superseding an older case with the same signature/binding. */

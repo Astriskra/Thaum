@@ -1,0 +1,349 @@
+// Persistent behaviorist state and integration helpers.
+//
+// Conditioning snapshots live in the existing hash-chained learning store as
+// collection `behavior` (id `policy`), so `thaum audit` verifies them and newer
+// rows supersede older ones. Corrupt storage fails closed: callers get empty
+// models plus an explicit error rather than silently unlearning.
+
+import { readMetrics } from './metrics.js';
+import {
+  appendLearning, foldLearning, readLearning, type LearningRow,
+} from './learn-store.js';
+import {
+  ClassicalConditioning, OperantConditioning,
+  type ClassicalSnapshot, type OperantSnapshot, type Schedule,
+  type AbcRecord, abcRecord, formatBehaviorRational,
+} from './behavior.js';
+import {
+  rat, cmpR, formatRational, type Rational,
+} from './posterior.js';
+import type { Opts } from './types.js';
+
+const COLLECTION = 'behavior';
+const POLICY_ID = 'policy';
+
+export interface BehaviorState {
+  classical: ClassicalConditioning;
+  operant: OperantConditioning;
+  loaded: boolean;
+  ok: boolean;
+  error?: string;
+}
+
+export interface BehaviorSummary {
+  ok: boolean;
+  loaded: boolean;
+  error?: string;
+  events?: number;
+  classical: {
+    associations: Array<{ cs: string; us: string; strength: string; probability: number; trials: number; extinctLost: string }>;
+    habituation: Record<string, { exposures: number; intensity: string; probability: number }>;
+  };
+  operant: {
+    contexts: Record<string, Array<{
+      response: string; strength: string; probability: number; responses: number;
+      reinforcements: number; punishments: number; extinctions: number; tokens: string;
+    }>>;
+  };
+  strongest?: { context: string; response: string; strength: string; probability: number };
+  explanation: string;
+}
+
+export function emptyBehaviorState(ok = true, error?: string): BehaviorState {
+  return {
+    classical: new ClassicalConditioning(),
+    operant: new OperantConditioning(),
+    loaded: false,
+    ok,
+    ...(error ? { error } : {}),
+  };
+}
+
+/** Load the latest persisted behavior snapshot; corrupt entries fail closed. */
+export function loadBehavior(root: string, opts: Opts = {}, now = Date.now()): BehaviorState {
+  try {
+    const rows = foldLearning(readLearning(root, opts), now)
+      .filter((e) => e.collection === COLLECTION && e.id === POLICY_ID && e.status === 'active');
+    const latest = rows[rows.length - 1];
+    if (!latest) return emptyBehaviorState();
+    const value = latest.value as Record<string, unknown> | null;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return emptyBehaviorState(false, 'behavior store entry is not an object');
+    }
+    return {
+      classical: ClassicalConditioning.fromSnapshot(value.classical as ClassicalSnapshot | undefined),
+      operant: OperantConditioning.fromSnapshot(value.operant as OperantSnapshot | undefined),
+      loaded: true,
+      ok: true,
+    };
+  } catch (err) {
+    return emptyBehaviorState(false, (err as Error).message);
+  }
+}
+
+export function saveBehavior(
+  root: string,
+  classical: ClassicalConditioning,
+  operant: OperantConditioning,
+  opts: Opts = {},
+  meta: { reason?: string; evidence?: readonly string[]; events?: number; now?: number } = {},
+): { ok: boolean; row?: LearningRow; error?: string } {
+  try {
+    classical.prune();
+    operant.prune();
+    const row = appendLearning(root, {
+      collection: COLLECTION,
+      id: POLICY_ID,
+      value: {
+        version: 1,
+        classical: classical.snapshot(),
+        operant: operant.snapshot(),
+        ...(meta.events !== undefined ? { events: meta.events } : {}),
+      },
+      evidence: [...new Set((meta.evidence || []).map(String))],
+      reason: meta.reason || 'behaviorist conditioning update',
+      ...(meta.now !== undefined ? { at: new Date(meta.now).toISOString() } : {}),
+    }, opts);
+    return { ok: true, row };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
+export interface BehaviorEventInput {
+  context: string;
+  response: string;
+  kind: 'reinforcement' | 'punishment' | 'extinction';
+  magnitude?: Rational | string | number;
+  schedule?: Schedule;
+  evidence?: readonly string[];
+  reason?: string;
+}
+
+/**
+ * Apply one consequence to the persistent operant/classical models. A
+ * reinforcement also conditions context→success; punishment conditions
+ * context→failure; extinction extinguishes context→success.
+ */
+export function recordBehaviorEvent(root: string, input: BehaviorEventInput, opts: Opts = {}): {
+  ok: boolean; error?: string; delivered?: boolean; strength?: Rational; explanation?: string;
+  classical?: { prediction?: Rational; error?: Rational };
+} {
+  const state = loadBehavior(root, opts);
+  if (!state.ok) return { ok: false, error: state.error || 'behavior store is unreadable' };
+  const context = String(input.context || 'context').slice(0, 80);
+  const response = String(input.response || 'response').slice(0, 80);
+  const kind = input.kind === 'punishment' || input.kind === 'extinction' ? input.kind : 'reinforcement';
+  const model = state.operant;
+  const result = input.schedule
+    ? model.respond(context, response, input.schedule, input.magnitude ?? rat(1n, 2n))
+    : model.consequence(context, response, kind, input.magnitude ?? rat(1n, 2n));
+  let cond: { prediction?: Rational; error?: Rational } = {};
+  try {
+    if (kind === 'reinforcement') {
+      const r = state.classical.condition([context], 'success');
+      cond = { prediction: r.prediction, error: r.error };
+    } else if (kind === 'extinction') {
+      const r = state.classical.extinguish([context], 'success');
+      cond = { prediction: r.prediction, error: r.error };
+    } else {
+      const r = state.classical.condition([context], 'failure');
+      cond = { prediction: r.prediction, error: r.error };
+    }
+  } catch { /* classical conditioning is advisory; operant consequence still lands */ }
+  const saved = saveBehavior(root, state.classical, state.operant, opts, {
+    reason: input.reason || `${kind} ${context}/${response}`,
+    evidence: input.evidence,
+  });
+  if (!saved.ok) return { ok: false, error: saved.error || 'could not persist behavior update' };
+  return {
+    ok: true,
+    delivered: (result as any).delivered ?? undefined,
+    strength: result.strength,
+    explanation: result.explanation,
+    classical: cond,
+  };
+}
+
+function defaultActionForReason(reason: string): string {
+  switch (String(reason || '').toLowerCase()) {
+    case 'not_found':
+    case 'ambiguous':
+    case 'missing_file':
+    case 'conflict':
+      return 'reread';
+    case 'permission':
+    case 'invalid':
+      return 'none';
+    default:
+      return 'reread';
+  }
+}
+
+/**
+ * Deterministically rebuild conditioning from the metrics ledger (idempotent —
+ * replaying the same ledger yields the same exact snapshot). Harness verdicts
+ * are the primary reinforcement source; explicit manual feedback is included as
+ * social reinforcement.
+ */
+export function rebuildBehaviorFromMetrics(root: string, opts: Opts = {}, now = Date.now()): {
+  ok: boolean; error?: string; events: number; saved?: boolean; summary?: BehaviorSummary;
+} {
+  let rows: Array<Record<string, any>>;
+  try { rows = readMetrics(root, opts); } catch (err) { return { ok: false, error: (err as Error).message, events: 0 }; }
+  const classical = new ClassicalConditioning();
+  const operant = new OperantConditioning();
+  let events = 0;
+  const ordered = [...rows].sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0));
+  for (const row of ordered) {
+    const tags = row?.tags && typeof row.tags === 'object' ? row.tags as Record<string, any> : {};
+    if (row?.name === 'tool_verdict') {
+      const verdict = String(tags.verdict ?? '');
+      if (verdict !== 'ok' && verdict !== 'failed') continue;
+      const kind = String(tags.kind ?? 'unknown');
+      const reason = String(tags.reason ?? 'unknown');
+      const context = `${kind}:${reason}`;
+      const response = String(tags.strategy ?? defaultActionForReason(reason));
+      if (verdict === 'ok') {
+        operant.consequence(context, response, 'reinforcement', '1');
+        classical.condition([context], 'success');
+      } else {
+        operant.consequence(context, response, 'punishment', '1');
+        classical.condition([context], 'failure');
+      }
+      events += 1;
+    } else if (row?.name === 'feedback') {
+      const ok = String(tags.ok ?? '');
+      if (ok !== 'ok' && ok !== 'bad') continue;
+      const code = String(tags.code ?? tags.reason ?? 'general');
+      const context = `feedback:${code}`;
+      if (ok === 'ok') {
+        operant.consequence(context, 'manual', 'reinforcement', '1');
+        classical.condition([context], 'success');
+      } else {
+        operant.consequence(context, 'manual', 'punishment', '1');
+        classical.condition([context], 'failure');
+      }
+      events += 1;
+    }
+  }
+  const row = saveBehavior(root, classical, operant, opts, {
+    reason: 'rebuilt behaviorist conditioning from metrics ledger',
+    events,
+    now,
+  });
+  if (!row.ok) return { ok: false, error: row.error, events };
+  return { ok: true, events, saved: true, summary: behaviorSummary(root, opts, now) };
+}
+
+export function behaviorSummary(root: string, opts: Opts = {}, now = Date.now()): BehaviorSummary {
+  const state = loadBehavior(root, opts, now);
+  if (!state.ok) {
+    return {
+      ok: false, loaded: false, error: state.error || 'behavior store is unreadable',
+      classical: { associations: [], habituation: {} }, operant: { contexts: {} },
+      explanation: `behavior summary unavailable: ${state.error || 'behavior store is unreadable'}`,
+    };
+  }
+  const cs = state.classical.snapshot();
+  const ops = state.operant.snapshot();
+  const contexts: BehaviorSummary['operant']['contexts'] = {};
+  let strongest: BehaviorSummary['strongest'];
+  for (const r of ops.records) {
+    const strengthNum = Number.parseFloat(r.strength.split('/')[0] ?? '0');
+    const strengthDen = Number.parseFloat(r.strength.split('/')[1] ?? '1');
+    const dec = strengthDen ? strengthNum / strengthDen : 0;
+    (contexts[r.context] ||= []).push({
+      response: r.response,
+      strength: r.strength,
+      probability: Number(dec.toFixed(6)),
+      responses: r.responses,
+      reinforcements: r.reinforcements,
+      punishments: r.punishments,
+      extinctions: r.extinctions,
+      tokens: r.tokens,
+    });
+    if (!strongest || dec > strongest.probability
+      || (dec === strongest.probability && `${r.context}/${r.response}` < `${strongest.context}/${strongest.response}`)) {
+      strongest = { context: r.context, response: r.response, strength: r.strength, probability: Number(dec.toFixed(6)) };
+    }
+  }
+  const associations = cs.associations.map((a) => {
+    const [n, d] = a.strength.split('/').map(Number) as [number, number];
+    return { ...a, probability: Number((n / (d || 1)).toFixed(6)) };
+  });
+  const habituation: BehaviorSummary['classical']['habituation'] = {};
+  for (const [k, h] of Object.entries(cs.habituation)) {
+    const [n, d] = h.intensity.split('/').map(Number) as [number, number];
+    habituation[k] = { exposures: h.exposures, intensity: h.intensity, probability: Number((n / (d || 1)).toFixed(6)) };
+  }
+  const strongestText = strongest
+    ? `strongest response ${strongest.context}/${strongest.response} strength=${strongest.strength}`
+    : 'no operant responses recorded';
+  return {
+    ok: true,
+    loaded: state.loaded,
+    classical: { associations, habituation },
+    operant: { contexts },
+    ...(strongest ? { strongest } : {}),
+    explanation: `${state.loaded ? 'loaded' : 'empty'} behavior state: ${associations.length} association(s), ${ops.records.length} operant record(s); ${strongestText}`,
+  };
+}
+
+export function recommendBehavior(
+  root: string,
+  input: { context: string; candidates: readonly string[] },
+  opts: Opts = {},
+): {
+  ok: boolean; error?: string; context?: string; source?: 'operant-behaviorist';
+  action?: string; strength?: string; reason?: string;
+  alternatives?: Array<{ response: string; strength: string; responses: number }>;
+  loaded?: boolean;
+} {
+  const state = loadBehavior(root, opts);
+  if (!state.ok) return { ok: false, error: state.error || 'behavior store is unreadable' };
+  const choice = state.operant.choose(String(input.context || 'context'), input.candidates || []);
+  return {
+    ok: true,
+    context: String(input.context || 'context'),
+    source: 'operant-behaviorist',
+    action: choice.action,
+    strength: `${choice.strength.num}/${choice.strength.den}`,
+    reason: choice.reason,
+    alternatives: choice.alternatives,
+    loaded: state.loaded,
+  };
+}
+
+export function behaviorShapingAdvice(
+  root: string,
+  context: string,
+  chain: readonly string[],
+  opts: Opts & { threshold?: Rational | string | number } = {},
+): { ok: boolean; error?: string; plan?: ReturnType<OperantConditioning['shapingPlan']> } {
+  const state = loadBehavior(root, opts);
+  if (!state.ok) return { ok: false, error: state.error || 'behavior store is unreadable' };
+  return { ok: true, plan: state.operant.shapingPlan(String(context || 'context'), chain, { threshold: opts.threshold }) };
+}
+
+/** JSON-safe human summary for CLI/status surfaces. */
+export function behaviorText(summary: BehaviorSummary): string {
+  const lines = [summary.explanation];
+  if (summary.error) lines.push(`error: ${summary.error}`);
+  if (summary.strongest) lines.push(`  strongest: ${summary.strongest.context}/${summary.strongest.response} ${summary.strongest.strength}`);
+  for (const a of summary.classical.associations.slice(0, 12)) {
+    lines.push(`  classical: ${a.cs} → ${a.us} V=${a.strength} trials=${a.trials} lost=${a.extinctLost}`);
+  }
+  for (const [ctx, list] of Object.entries(summary.operant.contexts).slice(0, 12)) {
+    for (const r of list.slice(0, 8)) {
+      lines.push(`  operant: ${ctx}/${r.response} strength=${r.strength} responses=${r.responses} R=${r.reinforcements} P=${r.punishments} E=${r.extinctions} tokens=${r.tokens}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+export { abcRecord, formatBehaviorRational, cmpR, formatRational };
+export type { AbcRecord };
+
+/** Alias kept for CLI/surface naming symmetry. */
+export const behaviorShaping = behaviorShapingAdvice;

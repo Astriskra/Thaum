@@ -38,6 +38,7 @@ import {
   type ToolKind, type ToolVerdict,
 } from './verdict.js';
 import { analyzeFailures, type FailureInsight } from './feedback.js';
+import { loadBehavior } from './behavior-store.js';
 import { buildCertificates, certificateDigest, classifyEditRule } from './certificate.js';
 import { CallIdPrefix, callIdKind, turnPhaseOf, requestPhaseOf } from './turn-phase.js';
 import type { Op, Question } from './types.js';
@@ -1259,11 +1260,20 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   const replaceAllAsked = (parsed.ops || []).some((o) => o.replaceAll === true)
     || (!(parsed.ops || []).length
       && /\b(?:replace|substitute|swap|change)\s+(?:all|every|each)\b|\b(?:all|every|each)\s+(?:of\s+)?(?:the\s+)?(?:occurrences?|instances?|matches?|copies?)\b/i.test(firstLine));
+  const behaviorState = runOpts.root && !runOpts.rootUnavailable
+    ? loadBehavior(runOpts.root, runOpts)
+    : null;
+  const firstFailureReason = String(hist.failures[0]?.reason ?? 'failed');
   const feedback = analyzeFailures(hist.failures, {
     replaceAll: replaceAllAsked,
     canAsk: hasAskTool,
     canRead: hasReadTool,
     attempted: !!hist.repairAttempted,
+    ...(behaviorState?.ok && behaviorState.loaded ? {
+      behaviorModel: behaviorState.operant,
+      behaviorContext: `edit:${firstFailureReason}`,
+      behaviorCandidates: ['reread', 'ask', 'replace-all', 'fix-path', 'skip', 'none'],
+    } : {}),
   });
   const tokens = countMessageTokensDetailed(messages);
   const inTokens = tokens.total;
