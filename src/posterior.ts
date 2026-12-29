@@ -1,0 +1,396 @@
+// Deterministic probabilistic knowledge over recorded verdicts.
+//
+// Thaum's symbolic layer answers "what do these bytes prove?". When the
+// evidence stops short of a conclusion — a hunk that did not anchor, a repair
+// that might or might not land — a proof cannot be manufactured and the
+// covenant forbids guessing. What can be done instead is measurement: the
+// harness verdicts the service already records (the `tool_verdict` rows in
+// `.thaum/metrics.jsonl`) are counts, and counts support an exact posterior.
+//
+// Rules this module lives by:
+// * every probability is a rational computed from recorded verdict counts —
+//   never sampled, never a float (a float would break "same ledger, same
+//   answer" across platforms), never invented;
+// * a posterior only arbitrates where the symbolic layer said `unknown`;
+//   `proven` and `contradicted` claims are never second-guessed by a number;
+// * below a minimum evidence count the answer is `unknown`, not a number — a
+//   probability printed from three trials is false precision;
+// * thresholds are data: every decision names the policy it applied, so a
+//   TUI or a reviewer can check the claim instead of trusting the engine;
+// * a damaged ledger line is counted, never dropped silently.
+//
+// Buckets are fixed-vocabulary tags (call kind, failure reason) — the same
+// boundary the metrics ledger already keeps: no paths, no file contents. This
+// module inherits that privacy boundary rather than widening it.
+import { createHash } from 'node:crypto';
+import { readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+
+/* ------------------------------- rationals ------------------------------- */
+
+export interface Rational { num: bigint; den: bigint } // den > 0, reduced
+
+function gcd(a: bigint, b: bigint): bigint {
+  a = a < 0n ? -a : a;
+  b = b < 0n ? -b : b;
+  while (b !== 0n) { const t = a % b; a = b; b = t; }
+  return a;
+}
+
+/** Exact rational, reduced, denominator positive. Throws on a zero denominator. */
+export function rat(num: bigint, den: bigint): Rational {
+  if (den === 0n) throw new Error('rational with zero denominator');
+  if (den < 0n) { num = -num; den = -den; }
+  const g = gcd(num, den);
+  return g > 1n ? { num: num / g, den: den / g } : { num, den };
+}
+
+export function compareRationals(a: Rational, b: Rational): number {
+  const l = a.num * b.den;
+  const r = b.num * a.den;
+  return l < r ? -1 : l > r ? 1 : 0;
+}
+
+/** Exact truncating decimal expansion — deterministic on every platform. */
+export function formatRational(r: Rational, places = 4): string {
+  const neg = r.num < 0n;
+  const n = neg ? -r.num : r.num;
+  const integer = n / r.den;
+  let rem = n % r.den;
+  if (rem === 0n) return `${neg ? '-' : ''}${integer}`;
+  let frac = '';
+  for (let i = 0; i < places; i += 1) {
+    rem *= 10n;
+    frac += (rem / r.den).toString();
+    rem %= r.den;
+    if (rem === 0n) break;
+  }
+  return `${neg ? '-' : ''}${integer}.${frac}`;
+}
+
+/* ------------------------------- the model ------------------------------- */
+
+export interface BetaCounts { successes: bigint; trials: bigint }
+
+/** Prior pseudo-counts. The default is the uniform 1/1 (Laplace) prior. */
+export interface Smooth { alpha: bigint; beta: bigint }
+export const UNIFORM_PRIOR: Smooth = { alpha: 1n, beta: 1n };
+
+/** p = (successes + α) / (trials + α + β), exact. */
+export function betaPosterior(counts: BetaCounts, prior: Smooth = UNIFORM_PRIOR): Rational {
+  if (counts.successes < 0n || counts.trials < counts.successes) {
+    throw new Error(`invalid beta counts: ${counts.successes}/${counts.trials}`);
+  }
+  return rat(counts.successes + prior.alpha, counts.trials + prior.alpha + prior.beta);
+}
+
+export type Posterior =
+  | {
+      status: 'measured';
+      bucket: string;
+      p: Rational;
+      counts: BetaCounts;
+      prior: Smooth;
+      /** Digest of the ledger the counts came from, when it is a file. */
+      digest: string | null;
+      /** Ledger lines that claimed to be verdicts but could not be read. */
+      badLines: number;
+    }
+  | { status: 'unknown'; bucket: string; reason: string };
+
+/* ------------------------------- the ledger ------------------------------- */
+
+export interface VerdictRow {
+  outcome: 'ok' | 'failed' | 'unknown';
+  kind?: string;
+  reason?: string;
+}
+
+export interface VerdictBatch {
+  file: string;
+  missing: boolean;
+  rows: VerdictRow[];
+  /** Lines that looked like verdict rows but did not parse. Never silent. */
+  badLines: number;
+  digest: string | null;
+}
+
+const OUTCOMES = new Set(['ok', 'failed', 'unknown']);
+
+function pick(r: Record<string, unknown>, key: string): unknown {
+  if (r[key] !== undefined) return r[key];
+  for (const holder of [r.value, r.tags, r.fields]) {
+    if (holder && typeof holder === 'object') {
+      const v = (holder as Record<string, unknown>)[key];
+      if (v !== undefined) return v;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The metrics ledger writes `tool_verdict` rows as `{ name, tags: { verdict } }`
+ * while other producers/tests use `{ event|metric|type: 'tool_verdict', outcome }`.
+ * Accept both documented spellings rather than silently skipping a whole ledger.
+ */
+function pickOutcome(r: Record<string, unknown>): unknown {
+  const direct = pick(r, 'outcome');
+  if (direct !== undefined) return direct;
+  return pick(r, 'verdict');
+}
+
+function looksLikeVerdict(r: Record<string, unknown>): boolean {
+  return r.event === 'tool_verdict' || r.type === 'tool_verdict'
+    || r.metric === 'tool_verdict' || r.name === 'tool_verdict';
+}
+
+/**
+ * Read `tool_verdict` rows out of the metrics ledger, defensively. The exact
+ * row shape is owned by `metrics.ts`; this reader accepts the documented
+ * spellings and counts anything it cannot read instead of guessing.
+ */
+export function verdictsFromMetricsFile(file: string): VerdictBatch {
+  let raw: string;
+  let digest: string | null = null;
+  let buf: Buffer;
+  try {
+    buf = readFileSync(file);
+    raw = buf.toString('utf8');
+    digest = createHash('sha256').update(buf).digest('hex').slice(0, 16);
+  } catch {
+    return { file, missing: true, rows: [], badLines: 0, digest: null };
+  }
+  const rows: VerdictRow[] = [];
+  let badLines = 0;
+  for (const line of raw.split('\n')) {
+    const text = line.trim();
+    if (!text) continue;
+    let parsed: unknown;
+    try { parsed = JSON.parse(text); } catch { badLines += 1; continue; }
+    if (!parsed || typeof parsed !== 'object') continue;
+    const r = parsed as Record<string, unknown>;
+    if (!looksLikeVerdict(r)) continue;
+    const outcome = pickOutcome(r);
+    if (typeof outcome !== 'string' || !OUTCOMES.has(outcome)) { badLines += 1; continue; }
+    const kind = pick(r, 'kind');
+    const reason = pick(r, 'reason');
+    rows.push({
+      outcome: outcome as VerdictRow['outcome'],
+      ...(typeof kind === 'string' && kind ? { kind } : {}),
+      ...(typeof reason === 'string' && reason ? { reason } : {}),
+    });
+  }
+  return { file, missing: false, rows, badLines, digest };
+}
+
+/* Stamp-keyed cache: a ledger is read many times per turn, parsed once. */
+const cache = new Map<string, { stamp: string; batch: VerdictBatch }>();
+
+export function verdictsFromMetricsFileCached(file: string): VerdictBatch {
+  let stamp = 'missing';
+  try {
+    const s = statSync(file);
+    stamp = `${s.size}:${s.mtimeMs}`;
+  } catch { stamp = 'missing'; }
+  const hit = cache.get(file);
+  if (hit && hit.stamp === stamp) return hit.batch;
+  const batch = verdictsFromMetricsFile(file);
+  cache.set(file, { stamp, batch });
+  if (cache.size > 16) {
+    const oldest = cache.keys().next().value;
+    if (typeof oldest === 'string') cache.delete(oldest);
+  }
+  return batch;
+}
+
+export function clearVerdictCache(): void { cache.clear(); }
+
+/** The documented default ledger location. */
+export function verdictsDefaultPath(root: string): string {
+  return join(root, '.thaum', 'metrics.jsonl');
+}
+
+/* -------------------------------- buckets -------------------------------- */
+
+/** Fixed-vocabulary tag: lowercase, `[a-z0-9_-]`, ≤32 chars. No paths. */
+export function tag(value: unknown): string {
+  const t = String(value ?? '').toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 32);
+  return t || 'other';
+}
+
+/** Bucket for "will the repair for this failure shape land?" */
+export function repairBucket(kind?: string, reason?: string): string {
+  return ['repair', `kind=${tag(kind)}`, `reason=${tag(reason)}`].join('|');
+}
+
+export type BucketOf = (r: VerdictRow) => string | null;
+
+/** Count ok/failed verdicts per bucket. `unknown` outcomes are not trials. */
+export function countsByBucket(rows: readonly VerdictRow[], bucketOf: BucketOf): Map<string, BetaCounts> {
+  const out = new Map<string, BetaCounts>();
+  for (const r of rows) {
+    if (r.outcome !== 'ok' && r.outcome !== 'failed') continue;
+    const bucket = bucketOf(r);
+    if (!bucket) continue;
+    const c = out.get(bucket) ?? { successes: 0n, trials: 0n };
+    c.trials += 1n;
+    if (r.outcome === 'ok') c.successes += 1n;
+    out.set(bucket, c);
+  }
+  return out;
+}
+
+/* ------------------------------- measuring ------------------------------- */
+
+/** JSON-safe view (bigint counts become decimal strings). */
+export function posteriorJson(post: Posterior, decision?: Decision): Record<string, unknown> {
+  if (post.status === 'unknown') {
+    return { status: 'unknown', bucket: post.bucket, reason: post.reason };
+  }
+  return {
+    status: 'measured',
+    bucket: post.bucket,
+    p: `${post.p.num}/${post.p.den}`,
+    pDecimal: formatRational(post.p),
+    counts: { successes: post.counts.successes.toString(), trials: post.counts.trials.toString() },
+    prior: { alpha: post.prior.alpha.toString(), beta: post.prior.beta.toString() },
+    digest: post.digest,
+    badLines: post.badLines,
+    ...(decision ? { decision: { action: decision.action, why: decision.why } } : {}),
+  };
+}
+
+function withJson<T extends Posterior>(post: T): T {
+  Object.defineProperty(post, 'toJSON', {
+    enumerable: false,
+    value: () => posteriorJson(post),
+  });
+  return post;
+}
+
+function toBig(v: number | bigint | null | undefined, fallback: bigint): bigint {
+  if (typeof v === 'bigint') return v;
+  if (typeof v === 'number' && Number.isFinite(v)) return BigInt(Math.max(0, Math.floor(v)));
+  return fallback;
+}
+
+export function measureFromCounts(
+  bucket: string,
+  counts: BetaCounts,
+  opts: { prior?: Smooth; digest?: string | null; badLines?: number } = {},
+): Posterior {
+  if (counts.trials === 0n) {
+    return withJson({ status: 'unknown', bucket, reason: 'no recorded verdicts for this bucket' });
+  }
+  return withJson({
+    status: 'measured',
+    bucket,
+    p: betaPosterior(counts, opts.prior ?? UNIFORM_PRIOR),
+    counts,
+    prior: opts.prior ?? UNIFORM_PRIOR,
+    digest: opts.digest ?? null,
+    badLines: opts.badLines ?? 0,
+  });
+}
+
+/**
+ * Posterior for one bucket from a ledger batch. Below `minTrials` the answer
+ * is `unknown` — the threshold is part of the claim, not a hidden constant.
+ */
+export function measure(
+  bucket: string,
+  batch: VerdictBatch,
+  bucketOf: BucketOf,
+  opts: { prior?: Smooth; minTrials?: number | bigint } = {},
+): Posterior {
+  const minTrials = toBig(opts.minTrials, 0n);
+  let successes = 0n;
+  let trials = 0n;
+  for (const r of batch.rows) {
+    if (r.outcome !== 'ok' && r.outcome !== 'failed') continue;
+    if (bucketOf(r) !== bucket) continue;
+    trials += 1n;
+    if (r.outcome === 'ok') successes += 1n;
+  }
+  if (trials === 0n) {
+    return withJson({ status: 'unknown', bucket, reason: 'no recorded verdicts for this bucket' });
+  }
+  if (trials < minTrials) {
+    return withJson({
+      status: 'unknown', bucket,
+      reason: `only ${trials} recorded verdict(s); the policy asks for at least ${minTrials}`,
+    });
+  }
+  return measureFromCounts(bucket, { successes, trials }, {
+    prior: opts.prior, digest: batch.digest, badLines: batch.badLines,
+  });
+}
+
+/* ------------------------------- deciding -------------------------------- */
+
+export interface Policy {
+  minTrials: number | bigint;
+  /** Auto-act at or above this posterior. */
+  autoAbove: Rational;
+  /** Decline (skip the attempt) at or below this posterior. */
+  declineBelow: Rational;
+}
+
+/** Defaults are deliberately conservative: 8 trials, act at ≥ 4/5, decline at ≤ 1/5. */
+export const DEFAULT_POLICY: Policy = {
+  minTrials: 8n,
+  autoAbove: rat(4n, 5n),
+  declineBelow: rat(1n, 5n),
+};
+
+export interface Decision {
+  action: 'auto' | 'ask' | 'decline' | 'unknown';
+  bucket: string;
+  p: Rational | null;
+  trials: bigint | null;
+  /** The claim, in words a human can check. */
+  why: string;
+}
+
+export function decide(post: Posterior, policy: Policy = DEFAULT_POLICY): Decision {
+  if (post.status === 'unknown') {
+    return { action: 'unknown', bucket: post.bucket, p: null, trials: null, why: post.reason };
+  }
+  const minTrials = toBig(policy.minTrials, 0n);
+  if (post.counts.trials < minTrials) {
+    return {
+      action: 'unknown', bucket: post.bucket, p: null, trials: post.counts.trials,
+      why: `only ${post.counts.trials} trial(s); the policy requires ${minTrials}`,
+    };
+  }
+  if (compareRationals(post.p, policy.autoAbove) >= 0) {
+    return {
+      action: 'auto', bucket: post.bucket, p: post.p, trials: post.counts.trials,
+      why: `${formatRational(post.p)} >= ${formatRational(policy.autoAbove)} over ${post.counts.trials} trial(s)`,
+    };
+  }
+  if (compareRationals(post.p, policy.declineBelow) <= 0) {
+    return {
+      action: 'decline', bucket: post.bucket, p: post.p, trials: post.counts.trials,
+      why: `${formatRational(post.p)} <= ${formatRational(policy.declineBelow)} over ${post.counts.trials} trial(s)`,
+    };
+  }
+  return {
+    action: 'ask', bucket: post.bucket, p: post.p, trials: post.counts.trials,
+    why: `${formatRational(policy.declineBelow)} < ${formatRational(post.p)} < ${formatRational(policy.autoAbove)} over ${post.counts.trials} trial(s)`,
+  };
+}
+
+/** Compact header/body value for the TUI: `bucket;p=41/47;n=45;s=40;decision=auto`. */
+export function posteriorHeader(post: Posterior, decision?: Decision): string {
+  if (post.status === 'unknown') return `${post.bucket};status=unknown;n=0`;
+  const parts = [
+    post.bucket,
+    `p=${post.p.num}/${post.p.den}`,
+    `n=${post.counts.trials}`,
+    `s=${post.counts.successes}`,
+    ...(post.badLines > 0 ? [`bad=${post.badLines}`] : []),
+    ...(decision ? [`decision=${decision.action}`] : []),
+  ];
+  return parts.join(';');
+}

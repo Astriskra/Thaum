@@ -79,6 +79,8 @@ usage:
   thaum audit                             verify the journal and metrics hash chains
   thaum replay                            re-derive every journaled edit from its backup
   thaum stats [--json]                    show the local metrics ledger summary
+  thaum posterior [--min-trials N] [--json]
+                                          show exact repair posteriors from recorded tool verdicts
   thaum state [--session <id>] [--json]   show in-memory state machines (pending, memory, history)
   thaum learn [--dry-run|--accept N] [--mine-history|--no-mine-history] [--commits N] [--min-sources N]
                                           propose signed learning changes from ledger + history-mined rewrite rules
@@ -167,6 +169,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (a === '--reason') opts.reason = value();
     else if (a === '--call') opts.call = value();
     else if (a === '--window') opts.proposalWindow = Number(value());
+    else if (a === '--min-trials') opts.minTrials = Number(value());
     else if (a === '--export') opts.exportFile = value();
     else if (a === '--import') opts.importFile = value();
     else if (a === '--roll-forward' || a === '--forward') opts.rollForward = true;
@@ -580,6 +583,58 @@ async function cmdStats(opts: ParsedArgs) {
   }
   process.stdout.write(`metrics: ${summary.entries} row(s) in .thaum/metrics.jsonl (chain ${audit.ok ? 'ok' : 'BROKEN'})\n`);
   for (const row of summary.counts) process.stdout.write(`  ${row.count}\t${row.key}\n`);
+}
+
+async function cmdPosterior(opts: ParsedArgs) {
+  const root = opts.root || process.cwd();
+  const p = await import('./posterior.js');
+  const batch = p.verdictsFromMetricsFile(p.verdictsDefaultPath(root));
+  const buckets = p.countsByBucket(batch.rows, (r) => p.repairBucket(r.kind, r.reason));
+  const minTrials = Number.isFinite(opts.minTrials) && opts.minTrials >= 0
+    ? opts.minTrials
+    : p.DEFAULT_POLICY.minTrials;
+  const policy = { ...p.DEFAULT_POLICY, minTrials };
+  const rows = [...buckets.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([bucket, counts]) => {
+      const post = p.measureFromCounts(bucket, counts, { digest: batch.digest, badLines: batch.badLines });
+      const d = p.decide(post, policy);
+      return {
+        bucket,
+        successes: counts.successes.toString(),
+        trials: counts.trials.toString(),
+        status: post.status,
+        p: post.status === 'measured' ? `${post.p.num}/${post.p.den}` : 'unknown',
+        probability: post.status === 'measured' ? p.formatRational(post.p) : 'unknown',
+        decision: d.action,
+        why: d.why,
+        header: p.posteriorHeader(post, d),
+      };
+    });
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify({
+      file: batch.file,
+      missing: batch.missing,
+      digest: batch.digest,
+      badLines: batch.badLines,
+      buckets: rows,
+    }, null, 2)}\n`);
+    return;
+  }
+  if (batch.missing) {
+    process.stdout.write(`no metrics ledger at ${batch.file} yet; no verdicts measured\n`);
+    return;
+  }
+  if (batch.badLines > 0) {
+    process.stderr.write(`${statusLine('warn', `  ${batch.badLines} damaged metrics line(s) were counted and skipped.`, process.stderr)}\n`);
+  }
+  if (!rows.length) {
+    process.stdout.write(`no tool verdicts recorded in ${batch.file} yet\n`);
+    return;
+  }
+  for (const row of rows) {
+    process.stdout.write(`${row.bucket}  ${row.successes}/${row.trials}  ${row.probability}  ${row.decision}\n`);
+  }
 }
 
 async function cmdState(opts: ParsedArgs) {
@@ -1183,6 +1238,7 @@ async function main(): Promise<void> {
     case 'audit': return cmdAudit(opts);
     case 'replay': return cmdReplay(opts);
     case 'stats': return cmdStats(opts);
+    case 'posterior': return cmdPosterior(opts);
     case 'state': return cmdState(opts);
     case 'learn': return cmdLearn(opts);
     case 'feedback': return cmdFeedback(opts);

@@ -464,7 +464,7 @@ export function outcomeOf(result: Decision): { state: string; reason?: string } 
   const failed = verdicts.filter((v) => v?.verdict === 'failed');
   const ok = verdicts.filter((v) => v?.verdict === 'ok');
   if (format === 'verified') return { state: 'confirmed' };
-  if (format === 'verify-failed' || format === 'repair-failed' || format === 'blocked'
+  if (format === 'verify-failed' || format === 'repair-failed' || format === 'repair-declined' || format === 'blocked'
     || format === 'truncated-read' || format === 'repair-stale' || format === 'ask-empty' || format === 'ask-expired') {
     return { state: 'failed', ...(failed[0]?.reason ? { reason: String(failed[0].reason) } : {}) };
   }

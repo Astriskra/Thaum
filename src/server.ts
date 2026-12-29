@@ -118,7 +118,7 @@ const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-API-Key, X-Symbolic-Prefer, X-Symbolic-Preflight, X-Symbolic-Verify, X-Symbolic-Root, X-Symbolic-Feedback, X-Request-Id',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Expose-Headers': 'X-Symbolic-In-Tokens, X-Symbolic-Out-Tokens, X-Symbolic-Ops, X-Symbolic-Format, X-Symbolic-Phase, X-Symbolic-Strategy, X-Symbolic-Warnings, X-Symbolic-Warning-Details, X-Symbolic-Duration-Ms, X-Symbolic-Receipts, X-Symbolic-Certificates, X-Symbolic-Certificate-Digest, X-Symbolic-Variant, X-Symbolic-Context-Used, X-Symbolic-Context-Limit, X-Symbolic-Context-Percent, X-Symbolic-Context-Remaining, X-Symbolic-Context-Source, X-Symbolic-Context-Accuracy, X-Symbolic-Max-Output, X-Request-Id',
+  'Access-Control-Expose-Headers': 'X-Symbolic-In-Tokens, X-Symbolic-Out-Tokens, X-Symbolic-Ops, X-Symbolic-Format, X-Symbolic-Phase, X-Symbolic-Strategy, X-Symbolic-Warnings, X-Symbolic-Warning-Details, X-Symbolic-Duration-Ms, X-Symbolic-Receipts, X-Symbolic-Certificates, X-Symbolic-Certificate-Digest, X-Symbolic-Variant, X-Symbolic-Context-Used, X-Symbolic-Context-Limit, X-Symbolic-Context-Percent, X-Symbolic-Context-Remaining, X-Symbolic-Context-Source, X-Symbolic-Context-Accuracy, X-Symbolic-Max-Output, X-Symbolic-Posterior, X-Request-Id',
 };
 
 // Used by the /parse debugging endpoint when no tool schema is supplied.
@@ -612,6 +612,7 @@ function symbolicHeaders(result: Decision, requestId: string, ms: number): Recor
   if (result.meta.context) Object.assign(headers, contextHeaders(result.meta.context as ContextInfo));
   headers['X-Symbolic-Variant'] = String(result.meta.variant || 'medium');
   if (result.meta.memory !== undefined) headers['X-Symbolic-Memory'] = String(result.meta.memory);
+  if (result.meta.posteriorHeader) headers['X-Symbolic-Posterior'] = String(result.meta.posteriorHeader);
   return headers;
 }
 

@@ -52,6 +52,10 @@ import {
 } from './api-impact.js';
 import { analyzeLivePropagation } from './propagation.js';
 import {
+  verdictsFromMetricsFileCached, verdictsDefaultPath, repairBucket,
+  measure, decide as decidePosterior, posteriorHeader,
+} from './posterior.js';
+import {
   analyzeOptimizations, buildOptimizeQuestion, optimizeMeta,
 } from './optimize.js';
 
@@ -1599,6 +1603,33 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
       if (targets.length) {
         const reads = buildReadCalls(targets, tools, warnings, CallIdPrefix.repairRead);
         if (reads.length) {
+          if (runOpts.root && !runOpts.rootUnavailable) {
+            const failure = hist.failures[0];
+            const bucket = repairBucket(failure?.kind, failure?.reason);
+            const batch = verdictsFromMetricsFileCached(verdictsDefaultPath(runOpts.root));
+            const post = measure(bucket, batch, (r) => repairBucket(r.kind, r.reason));
+            const pd = decidePosterior(post);
+            meta.posterior = post;
+            meta.posteriorHeader = posteriorHeader(post, pd);
+            meta.posteriorDecision = {
+              action: pd.action,
+              bucket: pd.bucket,
+              why: pd.why,
+              trials: pd.trials == null ? null : pd.trials.toString(),
+            };
+            if (pd.action === 'decline') {
+              warnings.push(`repair for ${bucket} declined — ${pd.why}`);
+              const head = failureText(hist, feedback).split('\n')[0] || 'Nothing was applied.';
+              return textResult(
+                `${head}\nThe ledger shows this failure shape rarely repairs (${pd.why}), so I skipped the re-read. Re-send the hunk with fresh surrounding context and I'll try again.`,
+                { ...meta, format: 'repair-declined', ops: 0, strategy: 'repair-declined' },
+                inTokens,
+              );
+            }
+            if (pd.action === 'ask') {
+              warnings.push(`repair posterior for ${bucket}: ${pd.why}`);
+            }
+          }
           return toolsResult(reads, {
             ...meta, format: 'repair-read', ops: parsed.ops.length, strategy: 'repair-read',
           }, inTokens);
@@ -2156,7 +2187,7 @@ function decisionOutcome(result: Decision): DialogueOutcome {
   const format = String(result.meta.format || '');
   if (format === 'ask-clarify') return 'ask';
   if (format === 'ask' || format === 'ask-text' || format === 'repair-ask' || format === 'api-sync' || format === 'confirm') return 'ask';
-  if (format === 'blocked' || format === 'truncated-read' || format === 'unresolved' || format === 'repair-stale') return 'blocked';
+  if (format === 'blocked' || format === 'truncated-read' || format === 'unresolved' || format === 'repair-stale' || format === 'repair-declined') return 'blocked';
   if (format === 'ask-empty' || format === 'ask-expired' || format === 'repair-failed' || format === 'verify-failed') return 'error';
   if (format === 'unknown' && result.mode === 'text') return 'unknown';
   return 'ok';
