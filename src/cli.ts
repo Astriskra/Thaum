@@ -34,7 +34,7 @@ type ParsedArgs = Opts & { _: string[] };
 import { reviewOps, reviewText } from './review.js';
 import { auditOps } from './safety.js';
 import { reverseOps } from './reverse.js';
-import { applyOpsToDisk, recoverLast, auditJournal, journalEntries, replayJournal } from './apply.js';
+import { applyOpsToDisk, recoverLast, auditJournal, journalEntries, replayJournal, repairJournalWithEcc } from './apply.js';
 import {
   resolveUnresolved, applySelections, selectFromPicks, describeQuestions, unresolvedOps,
 } from './resolve.js';
@@ -76,7 +76,7 @@ usage:
   thaum undo [--apply]                    invert the last confirmed patch
   thaum recover [--txn <id>] [--roll-forward] [--force]
                                           recover the last/selected apply (rollback by default; --roll-forward completes post-state)
-  thaum audit                             verify the journal and metrics hash chains
+  thaum audit [--repair]                  verify the journal and metrics hash chains (--repair uses RS row parity)
   thaum replay                            re-derive every journaled edit from its backup
   thaum stats [--json]                    show the local metrics ledger summary
   thaum posterior [--min-trials N] [--json]
@@ -154,6 +154,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (a === '--min-sources') opts.minSources = Number(value());
     else if (a === '--max-candidates') opts.maxCandidates = Number(value());
     else if (a === '--json') opts.json = true;
+    else if (a === '--repair') opts.repair = true;
     else if (a === '--optimize') opts.optimize = true;
     else if (a === '--write') opts.write = true;
     else if (a === '--allow-exported') opts.allowExported = true;
@@ -507,6 +508,7 @@ function cmdRecover(opts: ParsedArgs) {
 
 async function cmdAudit(opts: ParsedArgs) {
   const root = opts.root || process.cwd();
+  const repair = opts.repair ? repairJournalWithEcc(root) : null;
   const journal = auditJournal(root);
   const { auditMetrics } = await lazy.metrics();
   const metrics = auditMetrics(root);
@@ -524,8 +526,11 @@ async function cmdAudit(opts: ParsedArgs) {
     }
     : null;
   if (opts.json) {
-    process.stdout.write(`${JSON.stringify({ ...journal, journal, metrics, learning, ok, lastTxn }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...journal, journal, metrics, learning, ok, lastTxn, ...(repair ? { repair } : {}) }, null, 2)}\n`);
   } else {
+    if (repair) {
+      process.stdout.write(`repair: ${repair.ok ? 'ok' : 'incomplete'} (${repair.repaired} row(s) restored in ${repair.files.length} file(s))${repair.errors.length ? ` — ${repair.errors.join('; ')}` : ''}\n`);
+    }
     const readErrors = journal.errors?.length || 0;
     process.stdout.write(`journal: ${journal.ok
       ? `ok (${journal.entries} entries${journal.truncatedTail ? ', torn final line ignored' : ''})`

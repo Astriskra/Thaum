@@ -35,6 +35,11 @@ export interface ApiCallSite {
   argsText?: string;
   member?: string;
   isNew?: boolean;
+  /** Graph-derived likelihood that this call site actually breaks. */
+  impactScore?: number;
+  transitiveCallers?: number;
+  centrality?: number;
+  rankReason?: string;
 }
 
 export interface ApiChange {
@@ -75,7 +80,8 @@ interface EditedFile {
   path: string;
   oldText: string;
   newText: string;
-  oldRanges: Array<{ start: number; end: number }>;
+  /** Pre-edit line ranges plus their post-edit line delta. */
+  oldRanges: Array<{ start: number; end: number; delta: number }>;
   wholeFile: boolean;
 }
 
@@ -130,12 +136,20 @@ function editedFileFor(op: Op, root: string, opts: Opts, baseText?: string): Edi
   // update
   const applied = applyOpsToText(oldText, [op], opts);
   if (!applied.ok) return null;
-  const ranges: Array<{ start: number; end: number }> = [];
+  const ranges: Array<{ start: number; end: number; delta: number }> = [];
   for (const h of op.hunks || []) {
     const oldCount = oldLineCount(h);
-    if (oldCount <= 0) continue;
+    const added = (h.changes || []).filter((c) => c.type === 'add').length;
+    const deleted = (h.changes || []).filter((c) => c.type === 'del').length;
+    const delta = added - deleted;
     const startLine = resolveOldStartLine(oldText, h);
-    if (startLine !== null) ranges.push({ start: startLine, end: startLine + oldCount - 1 });
+    if (startLine === null) continue;
+    if (oldCount <= 0) {
+      // A pure insertion shifts lines after its position; it changes no call text.
+      ranges.push({ start: startLine + 1, end: startLine, delta });
+    } else {
+      ranges.push({ start: startLine, end: startLine + oldCount - 1, delta });
+    }
   }
   return { path: relPath, oldText, newText: applied.text, oldRanges: ranges, wholeFile: false };
 }
@@ -345,11 +359,22 @@ function compareSignatures(oldSym: SymbolDef, newSym: SymbolDef): SignatureDelta
 }
 
 function isCallSiteEdited(file: string, line: number, edited: Map<string, EditedFile>): boolean {
-  const ed = edited.get(file);
+  const ed = edited.get(normalizePath(file));
   if (!ed) return false;
   if (ed.wholeFile) return true;
-  if (!ed.oldRanges.length) return true;
-  return ed.oldRanges.some((r) => line >= r.start && line <= r.end);
+  // Only a text interval overlap means the call site itself was rewritten. A
+  // pure insertion has end < start and only shifts later lines.
+  return ed.oldRanges.some((r) => r.end >= r.start && line >= r.start && line <= r.end);
+}
+
+function shiftedLine(file: string, line: number, edited: Map<string, EditedFile>): number {
+  const ed = edited.get(normalizePath(file));
+  if (!ed || ed.wholeFile) return line;
+  let shift = 0;
+  for (const r of ed.oldRanges) {
+    if (r.end < line) shift += r.delta;
+  }
+  return line + shift;
 }
 
 function toApiCallSite(hit: CallSiteHit): ApiCallSite {
@@ -364,6 +389,57 @@ function toApiCallSite(hit: CallSiteHit): ApiCallSite {
 }
 
 /**
+ * Score call sites by their position in the resolved call graph: a caller with
+ * many transitive callers (and many direct callers) is more likely to turn a
+ * signature change into a real breakage than an isolated leaf call.
+ */
+function callSiteImpactRanking(
+  index: CodeIndex,
+  hits: readonly CallSiteHit[],
+): Map<CallSiteHit, { score: number; transitive: number; centrality: number; reason: string }> {
+  const incoming = new Map<string, Set<string>>();
+  const outgoing = new Map<string, Set<string>>();
+  for (const ref of ((index as any).refs || []) as Array<Record<string, any>>) {
+    if (!ref?.isCall || !ref.targetId) continue;
+    const from = String(ref.callerId ?? `module:${ref.file}`);
+    const to = String(ref.targetId);
+    let inc = incoming.get(to);
+    if (!inc) { inc = new Set(); incoming.set(to, inc); }
+    inc.add(from);
+    let out = outgoing.get(from);
+    if (!out) { out = new Set(); outgoing.set(from, out); }
+    out.add(to);
+  }
+  const result = new Map<CallSiteHit, { score: number; transitive: number; centrality: number; reason: string }>();
+  for (const hit of hits) {
+    const key = hit.callerId || `module:${hit.file}`;
+    const seen = new Set<string>([key]);
+    const queue: Array<{ id: string; depth: number }> = [{ id: key, depth: 0 }];
+    let transitive = 0;
+    while (queue.length && transitive < 200) {
+      const cur = queue.shift()!;
+      if (cur.depth >= 6) continue;
+      for (const parent of incoming.get(cur.id) ?? []) {
+        if (seen.has(parent)) continue;
+        seen.add(parent);
+        transitive += 1;
+        queue.push({ id: parent, depth: cur.depth + 1 });
+      }
+    }
+    const centrality = incoming.get(key)?.size ?? 0;
+    const outDegree = outgoing.get(key)?.size ?? 0;
+    const score = transitive * 4 + centrality * 2 + outDegree + (hit.callerName ? 1 : 0);
+    result.set(hit, {
+      score,
+      transitive,
+      centrality,
+      reason: `transitive callers=${transitive}, direct callers=${centrality}, outgoing calls=${outDegree}`,
+    });
+  }
+  return result;
+}
+
+/**
  * Compare the repository's pre-edit source with the post-op source for every
  * modified file, and collect repository call sites for changed API symbols.
  */
@@ -375,13 +451,46 @@ export function analyzeApiImpact(ops: readonly Op[], opts: Opts = {}): ApiImpact
   }
   const root = resolve(String(rootRaw));
   const edits = new Map<string, EditedFile>();
+  const created = new Set<string>();
   // Ops on the same path compose: analyse the cumulative post-image, not each
   // op in isolation against the original bytes.
   const current = new Map<string, string>();
+  const overrideText = (key: string): string | undefined => {
+    const overrideMap = (opts as Record<string, unknown>).preEditTexts;
+    let override: unknown;
+    if (overrideMap instanceof Map) override = overrideMap.get(key);
+    else if (overrideMap && typeof overrideMap === 'object') override = (overrideMap as Record<string, unknown>)[key];
+    return typeof override === 'string' ? override : undefined;
+  };
   for (const op of ops || []) {
     const key = op.kind === 'move' ? '' : normalizePath(String(op.path ?? ''));
+    if (key && op.kind === 'add') {
+      current.set(key, String(op.content ?? ''));
+      created.add(key);
+      continue;
+    }
+    if (key && created.has(key)) {
+      if (op.kind === 'write') current.set(key, String(op.content ?? ''));
+      else if (op.kind === 'update') {
+        const applied = applyOpsToText(current.get(key) ?? '', [op], opts);
+        if (applied.ok) current.set(key, applied.text);
+      }
+      continue;
+    }
+    if (key && op.kind === 'write' && !current.has(key)
+      && overrideText(key) === undefined && !existsSync(resolve(root, key))) {
+      current.set(key, String(op.content ?? ''));
+      created.add(key);
+      continue;
+    }
     const ed = editedFileFor(op, root, opts, key ? current.get(key) : undefined);
-    if (!ed || ed.oldText === ed.newText) continue;
+    if (!ed || ed.oldText === ed.newText) {
+      if (key && op.kind === 'update' && current.has(key)) {
+        const applied = applyOpsToText(current.get(key) ?? '', [op], opts);
+        if (applied.ok) current.set(key, applied.text);
+      }
+      continue;
+    }
     current.set(ed.path, ed.newText);
     const prior = edits.get(ed.path);
     edits.set(ed.path, prior
@@ -508,9 +617,23 @@ export function analyzeApiImpact(ops: readonly Op[], opts: Opts = {}): ApiImpact
       const index: CodeIndex = buildCodeIndex(root, opts);
       indexReady = true;
       for (const pending of pendingSites) {
-        pending.change.callSites = findCallSitesForDeclaration(index, pending.file, pending.name, pending.key)
-          .filter((h) => !isCallSiteEdited(h.file, h.line, edits))
-          .map(toApiCallSite);
+        const hits = findCallSitesForDeclaration(index, pending.file, pending.name, pending.key)
+          .filter((h) => !isCallSiteEdited(h.file, h.line, edits));
+        const ranked = callSiteImpactRanking(index, hits);
+        pending.change.callSites = hits.map((hit) => {
+          const impact = ranked.get(hit);
+          return {
+            ...toApiCallSite(hit),
+            line: shiftedLine(hit.file, hit.line, edits),
+            ...(impact ? {
+              impactScore: impact.score,
+              transitiveCallers: impact.transitive,
+              centrality: impact.centrality,
+              rankReason: impact.reason,
+            } : {}),
+          };
+        }).sort((a, b) => (b.impactScore ?? 0) - (a.impactScore ?? 0)
+          || a.file.localeCompare(b.file) || a.line - b.line || a.column - b.column);
       }
     } catch (err) {
       warnings.push(`API impact: symbolic index could not be built (${(err as Error).message})`);

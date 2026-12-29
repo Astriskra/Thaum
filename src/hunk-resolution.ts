@@ -18,12 +18,18 @@
 // The states are a closed sum type, so a tier that is not handled is a compile
 // error rather than a silent fallthrough.
 
+import { createHash } from 'node:crypto';
 import { hunkOld, hunkNew } from './diff-parser.js';
 import {
   type FileIndex, indexOf, keyFns, locateIn, tierCount, tokenIndicesOf, lead,
 } from './file-index.js';
-import { merge3, changesBetween } from './merge3.js';
+import { merge3, changesBetween, type MergeConflictWitness } from './merge3.js';
 import { detectProfile } from './lang-profile.js';
+import { alignmentPosterior, alignmentCostsFrom, type AlignmentCosts } from './alignment.js';
+import { bestSplit } from './growth.js';
+import { placementBeliefForLocate } from './placement-belief.js';
+import { findPermutedTokenMatches } from './unify.js';
+import { rat } from './posterior.js';
 import type {
   Change, Hunk, LangProfile, LocateResult, Opts, Rewrite,
 } from './types.js';
@@ -51,6 +57,8 @@ export interface ResolvePolicy {
   preTexts?: readonly string[];
   /** The op asked for every occurrence to be replaced. */
   replaceAll?: boolean;
+  /** Emission costs for the noisy-channel alignment fallback. */
+  alignmentCosts?: Partial<AlignmentCosts> | AlignmentCosts;
 }
 
 /** Project a policy onto the option shape `locate` understands. */
@@ -94,9 +102,9 @@ export type HunkResolution =
    */
   | { kind: 'already-applied'; evidence: 'pre-image' | 'post-image'; at?: number }
   /** The old text is not in the file and no merge applies. Never guessed. */
-  | { kind: 'stale'; conflict?: number; tried?: string }
+  | { kind: 'stale'; conflict?: number; conflictWitnesses?: MergeConflictWitness[]; tried?: string }
   /** Several placements and context could not be grown to a unique one. */
-  | { kind: 'ambiguous'; count: number; reason: string; tier?: string }
+  | { kind: 'ambiguous'; count: number; reason: string; tier?: string; distinct?: number; conflictReason?: string }
   /** The read-back was cut off; anchoring against it would anchor against a lie. */
   | { kind: 'truncated' }
   /** The op has no concrete path. */
@@ -322,6 +330,47 @@ export function reanchorIn(
     const wider = tryWindow(start, header, end);
     if (wider) return wider;
   }
+
+  // Exact Gini-guided asymmetric growth. Uniform padding grows both sides in
+  // lockstep; when only one side distinguishes the placements, choose the
+  // adjacent line with the largest exact rational Gini gain and extend there.
+  // Only reached when every earlier strategy failed, so previously solvable
+  // anchors keep their exact byte output.
+  if (starts.length > 1) {
+    const winner = starts[0]!;
+    const weight = rat(1n, BigInt(starts.length));
+    const mkCandidates = (): Array<{ id: string; weight: typeof weight; window: string[] }> =>
+      starts.map((start) => ({
+        id: String(start),
+        weight,
+        window: [
+          start > 0 ? lines[start - 1] ?? '' : '\u0000left-out',
+          lines[start + oldLines.length] ?? '\u0000right-out',
+        ],
+      }));
+    let from = winner;
+    let to = winner + oldLines.length;
+    const maxSteps = Math.max(0, padMax * 2);
+    for (let step = 0; step < maxSteps; step += 1) {
+      const cands = mkCandidates();
+      const winnerId = String(winner);
+      const left = bestSplit(cands, 0, { winnerId });
+      const right = bestSplit(cands, 1, { winnerId });
+      const leftOk = left.line !== null && left.gain.num > 0n && from > 0;
+      const rightOk = right.line !== null && right.gain.num > 0n && to < lines.length;
+      if (!leftOk && !rightOk) break;
+      const goLeft = leftOk && (!rightOk || left.gain.num * right.gain.den >= right.gain.num * left.gain.den);
+      const oldFrom = from;
+      const oldTo = to;
+      if (goLeft) from = Math.max(0, from - 1);
+      else to = Math.min(lines.length, to + 1);
+      const found = tryWindow(winner, from, to);
+      if (found) return found;
+      // Make progress even if the Gini predicate did not change (e.g., missing
+      // boundary lines): extend one line per step, bounded.
+      if (from === oldFrom && to === oldTo) break;
+    }
+  }
   return null;
 }
 
@@ -339,6 +388,7 @@ export function reanchorIn(
 export interface StaleRepair {
   conflict: boolean;
   conflicts?: number;
+  witnesses?: MergeConflictWitness[];
   text?: string;
   changes?: Change[];
 }
@@ -360,7 +410,7 @@ export function repairFromBase(
   const desired = base.slice(0, at) + want + base.slice(at + old.length);
   const current = String(currentText ?? '');
   const merged = merge3(base, current, desired);
-  if (!merged.ok) return { conflict: true, conflicts: merged.conflicts, text: merged.text };
+  if (!merged.ok) return { conflict: true, conflicts: merged.conflicts, witnesses: merged.witnesses, text: merged.text };
   return { conflict: false, changes: changesBetween(current, merged.text), text: merged.text };
 }
 
@@ -425,7 +475,21 @@ export function resolveHunk(index: FileIndex, hunk: Hunk, policy: ResolvePolicy 
     const grown = reanchorIn(index, hunk, loc, policy);
     if (grown) return { kind: 'reanchored', tier: grown.kind || loc.kind, rewrite: grown, loc };
     if (narrowed) {
-      return { kind: 'ambiguous', tier: loc.kind, count: loc.candidates ?? 2, reason: 'the header prior picked one region, but the context around it is not unique' };
+      // Dempster-Shafer conflict diagnostics: the prior may point at a line the
+      // content tier cannot support. Report that as a reason code instead of
+      // hiding it inside a single wide posterior.
+      const contentLoc = locateIn(index, old, { ...opts, startOld: null });
+      const evidence = placementBeliefForLocate({
+        loc: contentLoc.indices?.length ? contentLoc : loc,
+        policy: { startOld: policy.startOld, driftWindow: policy.driftWindow },
+      });
+      const conflictReason = evidence.conflictReason;
+      return {
+        kind: 'ambiguous', tier: loc.kind, count: loc.candidates ?? 2,
+        reason: 'the header prior picked one region, but the context around it is not unique'
+          + (conflictReason ? ` (${conflictReason})` : ''),
+        ...(conflictReason ? { conflictReason } : {}),
+      };
     }
     // A single-tier match that even the grower could not prove unique: keep the
     // resolution honest rather than emitting an unverifiable anchor.
@@ -439,7 +503,52 @@ export function resolveHunk(index: FileIndex, hunk: Hunk, policy: ResolvePolicy 
     }
     const grown = reanchorIn(index, hunk, loc, policy);
     if (grown) return { kind: 'reanchored', tier: grown.kind || loc.kind, rewrite: grown, loc };
-    return { kind: 'ambiguous', tier: loc.kind, count: loc.count, reason: `oldString matches ${loc.count} regions` };
+    // Observational quotienting: if every placement produces byte-identical
+    // output, the ambiguity is unobservable and the edit is safe to prove.
+    if (loc.kind === 'exact' && !loc.prior) {
+      const outputs: string[] = [];
+      for (const start of loc.indices.slice(0, MAX_CANDIDATE_STARTS)) {
+        const at = index.offsetOf(start);
+        if (index.text.slice(at, at + old.length) !== old) { outputs.length = 0; break; }
+        outputs.push(index.text.slice(0, at) + want + index.text.slice(at + old.length));
+      }
+      if (outputs.length > 1) {
+        const digests = [...new Set(outputs.map((t) => createHash('sha256').update(t).digest('hex')))];
+        if (digests.length === 1) {
+          return {
+            kind: 'exact',
+            rewrite: {
+              changes: hunk.changes, old, new: want, unique: true,
+              quotient: { witnesses: outputs.length, digest: digests[0]!, kind: 'quotient' },
+            },
+            loc: { ...loc, count: 1, candidates: outputs.length, indices: [loc.indices[0]!] },
+            replaceAll: false,
+          };
+        }
+        const evidence = placementBeliefForLocate({
+          loc,
+          policy: { startOld: policy.startOld, driftWindow: policy.driftWindow },
+        });
+        const conflictReason = evidence.conflictReason;
+        return {
+          kind: 'ambiguous', tier: loc.kind, count: loc.count,
+          distinct: digests.length,
+          reason: `oldString matches ${loc.count} regions and each of ${digests.length} choices produces a different file`
+            + (conflictReason ? ` (${conflictReason})` : ''),
+          ...(conflictReason ? { conflictReason } : {}),
+        };
+      }
+    }
+    const evidence = placementBeliefForLocate({
+      loc,
+      policy: { startOld: policy.startOld, driftWindow: policy.driftWindow },
+    });
+    const conflictReason = evidence.conflictReason;
+    return {
+      kind: 'ambiguous', tier: loc.kind, count: loc.count,
+      reason: `oldString matches ${loc.count} regions` + (conflictReason ? ` (${conflictReason})` : ''),
+      ...(conflictReason ? { conflictReason } : {}),
+    };
   }
 
   // ---- count === 0: the old text is not in the file ------------------------
@@ -464,7 +573,7 @@ export function resolveHunk(index: FileIndex, hunk: Hunk, policy: ResolvePolicy 
   for (const base of policy.bases || []) {
     const repaired = repairFromBase(base, index.text, hunk, policy);
     if (!repaired) continue;
-    if (repaired.conflict) return { kind: 'stale', conflict: repaired.conflicts ?? 0 };
+    if (repaired.conflict) return { kind: 'stale', conflict: repaired.conflicts ?? 0, ...(repaired.witnesses ? { conflictWitnesses: repaired.witnesses } : {}) };
     const rewrite: Rewrite = {
       changes: repaired.changes ?? hunk.changes,
       old: index.text,
@@ -473,6 +582,86 @@ export function resolveHunk(index: FileIndex, hunk: Hunk, policy: ResolvePolicy 
       append: false,
     };
     return { kind: 'repaired', rewrite, mergedText: repaired.text ?? index.text, conflicts: 0 };
+  }
+  // (4) Noisy-channel alignment fallback: indentation/comment/identifier noise
+  //     may have kept the old text out of every exact tier. Only a unique,
+  //     concentrated posterior below the substitution ceiling can anchor.
+  {
+    const costs = alignmentCostsFrom(policy.alignmentCosts);
+    const align = alignmentPosterior(index.text, old, { costs });
+    const oldLinesCount = Math.max(1, old.split('\n').length);
+    const ceiling = BigInt(oldLinesCount) * costs.substitute;
+    if (align.best && align.unique && align.best.cost > 0n && align.best.cost < ceiling) {
+      const startLine = align.best.start;
+      const middle = index.lines.slice(startLine, startLine + oldLinesCount);
+      if (middle.length === oldLinesCount) {
+        const newMiddle = buildRegion(middle, hunk);
+        const oldCandidate = middle.join('\n');
+        const newCandidate = newMiddle.join('\n');
+        if (oldCandidate !== newCandidate && index.countExact(oldCandidate, 2) === 1) {
+          const loc: LocateResult = {
+            kind: 'alignment',
+            count: 1,
+            indices: [startLine],
+            candidates: align.candidates.length,
+            prior: false,
+            drift: null,
+          };
+          return {
+            kind: 'reanchored',
+            tier: 'alignment',
+            rewrite: {
+              changes: rewriteChanges(middle, newMiddle, hunk),
+              old: oldCandidate,
+              new: newCandidate,
+              expanded: false,
+              pad: 0,
+              kind: 'alignment',
+              unique: true,
+              append: false,
+            },
+            loc,
+          };
+        }
+      }
+    }
+  }
+  // (5) Reordered paste fallback: the same lines exist in a window only in a
+  //     different order. Exact Hungarian token assignment proves the window is
+  //     a permutation of the old lines; only a unique such window is accepted.
+  {
+    const oldLines = old.split('\n');
+    const permuted = findPermutedTokenMatches(index.lines, oldLines, policy.profile);
+    if (permuted.length === 1) {
+      const start = permuted[0]!.start;
+      const middle = index.lines.slice(start, start + oldLines.length);
+      if (middle.length === oldLines.length) {
+        const newMiddle = buildRegion(middle, hunk);
+        const oldCandidate = middle.join('\n');
+        const newCandidate = newMiddle.join('\n');
+        if (oldCandidate !== newCandidate && index.countExact(oldCandidate, 2) === 1) {
+          const loc: LocateResult = {
+            kind: 'permuted', count: 1, indices: [start], candidates: 1,
+            prior: false, drift: null,
+          };
+          return {
+            kind: 'reanchored',
+            tier: 'permuted',
+            rewrite: {
+              changes: rewriteChanges(middle, newMiddle, hunk),
+              old: oldCandidate,
+              new: newCandidate,
+              expanded: false,
+              pad: 0,
+              kind: 'permuted',
+              unique: true,
+              append: false,
+            },
+            loc,
+          };
+        }
+      }
+    }
   }
   return { kind: 'stale' };
 }
@@ -533,6 +722,9 @@ export function applyResolution(
     case 'stale':
       return { ok: false, reason: resolution.conflict != null
         ? `the three-way merge against the pre-image conflicted in ${resolution.conflict} region(s)`
+          + ((resolution.conflictWitnesses || []).some((w) => w.lines.length)
+            ? ` (base line(s) ${(resolution.conflictWitnesses || []).flatMap((w) => w.lines).join(', ')})`
+            : '')
         : 'oldString not found' };
     case 'ambiguous':
       return { ok: false, reason: resolution.reason };

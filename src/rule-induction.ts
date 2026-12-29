@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
+import { binomialTail, compressionGainBits, formatRational, rat } from './stats.js';
 
 export interface HistorySample {
   before: string;
@@ -56,6 +57,16 @@ export interface InducedRewriteCandidate {
     trainExamples: number;
     heldOutExamples: number;
     unchangedScanned: number;
+  };
+  /** MDL ranking evidence: net bits saved and exact held-out binomial tail. */
+  compression?: {
+    gainBits: number;
+    savedBits: number;
+    ruleBits: number;
+    residualBits: number;
+    heldOutPValue: string;
+    pValue: number;
+    source: 'mdl';
   };
 }
 
@@ -328,6 +339,16 @@ export function mineHistoryRules(root: string, opts: MineOptions = {}): MineHist
         if (negativeHits.length < 5) negativeHits.push(line);
       }
     }
+    const mdl = compressionGainBits({
+      trainExamples: train.length,
+      matchBytes: Buffer.byteLength(g.removed, 'utf8'),
+      replaceBytes: Buffer.byteLength(g.added, 'utf8'),
+      patternBytes: Buffer.byteLength(match, 'utf8'),
+      residualBytes: 0,
+    });
+    const heldOutTail = heldOut.length
+      ? binomialTail(heldOut.length, heldOut.length, 1n, 2n)
+      : rat(1n, 1n);
     candidates.push({
       name,
       match,
@@ -348,19 +369,45 @@ export function mineHistoryRules(root: string, opts: MineOptions = {}): MineHist
         heldOutExamples: heldOut.length,
         unchangedScanned: allNegatives.length,
       },
+      compression: {
+        ...mdl,
+        heldOutPValue: `${heldOutTail.num}/${heldOutTail.den}`,
+        pValue: Number(formatRational(heldOutTail, 6)),
+        source: 'mdl',
+      },
     });
     if (candidates.length >= maxCandidates) break;
   }
-  candidates.sort((a, b) => (b.provenance.trainExamples + b.provenance.heldOutExamples) - (a.provenance.trainExamples + a.provenance.heldOutExamples)
+  candidates.sort((a, b) => (b.compression?.gainBits ?? 0) - (a.compression?.gainBits ?? 0)
+    || (b.provenance.trainExamples + b.provenance.heldOutExamples) - (a.provenance.trainExamples + a.provenance.heldOutExamples)
     || a.name.localeCompare(b.name));
+  const frontier = paretoFrontier(candidates);
   if (!samples.length && opts.samples == null) warnings.push('no source-line replacement pairs were found in recent commits');
   return {
-    candidates,
+    candidates: frontier,
     commits: commitsScanned,
     pairs: samples.length,
     unchanged: allNegatives.length,
     warnings,
   };
+}
+
+/** Non-dominated candidates over (higher compression gain, lower held-out p). */
+export function paretoFrontier<T extends { compression?: { gainBits: number; pValue: number } }>(
+  candidates: readonly T[],
+): T[] {
+  const out: T[] = [];
+  for (const cand of candidates) {
+    const a = cand.compression ?? { gainBits: 0, pValue: 1 };
+    const dominated = candidates.some((other) => {
+      if (other === cand) return false;
+      const b = other.compression ?? { gainBits: 0, pValue: 1 };
+      return b.gainBits >= a.gainBits && b.pValue <= a.pValue
+        && (b.gainBits > a.gainBits || b.pValue < a.pValue);
+    });
+    if (!dominated) out.push(cand);
+  }
+  return out.length ? out : [...candidates];
 }
 
 /** Attach history-mined candidates to existing explicit candidates without duplicates. */

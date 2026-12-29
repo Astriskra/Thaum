@@ -2043,7 +2043,7 @@ function evalExpr(
         if (!isPrimitive(r.value) && r.kind !== 'array' && r.kind !== 'object') return { status: 'depends', reason: 'array element is not a literal value', derivation: deriv };
         values.push(r.value);
       }
-      return { status: 'derived', kind: 'array', value: values, text: JSON.stringify(values), derivation: deriv };
+      return { status: 'derived', kind: 'array', value: values, text: JSON.stringify(values, (_key, val) => typeof val === 'bigint' ? val.toString() : val), derivation: deriv };
     }
     case 'object': {
       const rec: Record<string, unknown> = {};
@@ -2054,7 +2054,7 @@ function evalExpr(
         if (r.status !== 'literal' && r.status !== 'derived') return { status: r.status === 'depends' ? 'depends' : 'unknown', reason: r.reason, derivation: deriv };
         rec[prop.key] = r.value;
       }
-      return { status: 'derived', kind: 'object', value: rec, text: JSON.stringify(rec), derivation: deriv };
+      return { status: 'derived', kind: 'object', value: rec, text: JSON.stringify(rec, (_key, val) => typeof val === 'bigint' ? val.toString() : val), derivation: deriv };
     }
     case 'call':
       return { status: 'depends', reason: `initializer calls a function or method; the value requires runtime evaluation` };

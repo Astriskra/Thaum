@@ -282,7 +282,7 @@ export function looksLikeCalc(input: unknown): boolean {
   // charset (ASCII or fullwidth), and no letters, commas, paths, quotes, or
   // newlines: that is the "arithmetic-like" signature.
   const hasDigit = /[0-9\uFF10-\uFF19]/.test(body);
-  const hasOp = /[+\-*/×÷−\uFF0D\uFF0C]|^\s*[=＝]|\s*[=＝?？]|＝/.test(body) || /[=＝?？]/.test(body);
+  const hasOp = /[+\-*/×÷−\uFF0D\uFF0C=＝?？]/.test(body);
   const clean = /^[0-9+\-*/×÷−().\uFF10-\uFF19\uFF0B\uFF0D\uFF0C?？=＝\s]+$/.test(body);
   // Newlines make it a multi-line payload (diff/prose), not an expression line.
   if (/\n/.test(body)) return false;

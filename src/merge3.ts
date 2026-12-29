@@ -15,6 +15,7 @@
 // direction: a wrong guess here writes the wrong file.
 
 import type { Change, Opts } from './types.js';
+import { mergeByPoset, type PosetWitness, type SideClaims } from './merge-poset.js';
 
 const LCS_CELL_LIMIT = 40000;
 
@@ -184,10 +185,48 @@ function resolveChunk(
   };
 }
 
+export interface MergeConflictWitness {
+  /** 1-based base-file line numbers in the conflicting chunk (empty for a pure insertion gap). */
+  lines: number[];
+  kind: 'overlap' | 'insertion';
+}
+
 export interface MergeResult {
   ok: boolean;
   text: string;
   conflicts: number;
+  /** Witness locations for each conflict; never just a count. */
+  witnesses: MergeConflictWitness[];
+  /** Optional span-pushout order-cycle witnesses from merge-poset. */
+  posetWitnesses?: PosetWitness[];
+}
+
+/** Derive side claims (keep/del/ins) for merge-poset from base -> side changes. */
+export function sideClaimsFromText(baseText: unknown, sideText: unknown): SideClaims {
+  const changes = changesBetween(baseText, sideText);
+  const keep: Array<[number, number]> = [];
+  const del: Array<[number, number]> = [];
+  const ins: Array<{ at: number; text: string[]; id?: string }> = [];
+  let basePos = 0;
+  const addRange = (ranges: Array<[number, number]>, idx: number) => {
+    const last = ranges[ranges.length - 1];
+    if (last && last[1] + 1 === idx) last[1] = idx;
+    else ranges.push([idx, idx]);
+  };
+  for (const change of changes) {
+    if (change.type === 'ctx') {
+      addRange(keep, basePos);
+      basePos += 1;
+    } else if (change.type === 'del') {
+      addRange(del, basePos);
+      basePos += 1;
+    } else if (change.type === 'add') {
+      const last = ins[ins.length - 1];
+      if (last && last.at === basePos) last.text.push(String(change.text ?? ''));
+      else ins.push({ at: basePos, text: [String(change.text ?? '')] });
+    }
+  }
+  return { keep, del, ins };
 }
 
 /** Three-way merge. Conflicts are rendered inline in the usual marker style. */
@@ -206,6 +245,7 @@ export function merge3(
 
   const out: string[] = [];
   let conflicts = 0;
+  const witnesses: MergeConflictWitness[] = [];
   let b = 0;
   let o = 0;
   let t = 0;
@@ -215,7 +255,12 @@ export function merge3(
   // just before a stable line from being dropped.
   const emit = (bEnd: number, oEnd: number, tEnd: number) => {
     const res = resolveChunk(base.slice(b, bEnd), ours.slice(o, oEnd), theirs.slice(t, tEnd), labels);
-    if (res.conflict) conflicts += 1;
+    if (res.conflict) {
+      conflicts += 1;
+      const lines: number[] = [];
+      for (let i = b; i < bEnd; i += 1) lines.push(i + 1);
+      witnesses.push({ lines, kind: lines.length ? 'overlap' : 'insertion' });
+    }
     // A large chunk can exceed the engine's call-argument limit if spread into push().
     for (const line of res.lines) out.push(line);
     b = bEnd;
@@ -235,5 +280,16 @@ export function merge3(
   }
   emit(base.length, ours.length, theirs.length);
 
-  return { ok: conflicts === 0, conflicts, text: out.join('\n') };
+  const poset = mergeByPoset(
+    base,
+    sideClaimsFromText(baseText, oursText),
+    sideClaimsFromText(baseText, theirsText),
+  );
+  return {
+    ok: conflicts === 0,
+    conflicts,
+    text: out.join('\n'),
+    witnesses,
+    ...(poset.conflicts.length ? { posetWitnesses: poset.conflicts } : {}),
+  };
 }

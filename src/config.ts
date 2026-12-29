@@ -159,6 +159,22 @@ export const config: Opts = {
   // Where the apply journal and backups live.
   // Declarative per-project normalization rules.
   rules: Array.isArray(file.rules) ? file.rules : [],
+  // Emission costs for noisy-channel alignment (indentation/whitespace/token/
+  // comment/gap/substitute). Learned offline and signed, or configured here.
+  alignmentCosts: file.alignmentCosts && typeof file.alignmentCosts === 'object'
+    ? file.alignmentCosts
+    : (file.anchorCosts && typeof file.anchorCosts === 'object' ? file.anchorCosts : {}),
+  // Optional content-addressed learned ranker artifact (fixed integer weights).
+  // It may only reorder advisory candidates; the modelSha pin makes artifact
+  // changes diagnosable and fail closed.
+  rankerArtifact: (() => {
+    const envRaw = env.SYMBOLIC_RANKER_ARTIFACT;
+    if (envRaw) {
+      try { return JSON.parse(envRaw); } catch { return { invalid: 'SYMBOLIC_RANKER_ARTIFACT is not valid JSON' }; }
+    }
+    return file.rankerArtifact;
+  })(),
+  rankerModelSha: String(pick('SYMBOLIC_RANKER_MODEL_SHA', '')),
   // Language profile: auto | off | js | py | go | rs | ...
   lang: String(pick('SYMBOLIC_LANG', 'auto')),
   // Extension -> profile overrides from thaum.json.
@@ -194,6 +210,7 @@ const KNOWN_KEYS = new Set([
   'advertisedContext', 'maxOutput', 'memory',
   'pidFile', 'logFile',
   'journalDir', 'journalSegmentRows', 'tokenizer', 'rules', 'lang', 'languages',
+  'alignmentCosts', 'anchorCosts', 'rankerArtifact', 'rankerModelSha',
   'vaultFile', 'vaultKeyFile', 'vaultPassphraseEnv', 'i18n',
 ]);
 

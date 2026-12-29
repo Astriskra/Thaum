@@ -15,7 +15,7 @@
 import {
   readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, renameSync,
   chmodSync, realpathSync, unlinkSync, linkSync, lstatSync, openSync, fsyncSync, closeSync,
-  readlinkSync, symlinkSync, statSync,
+  readlinkSync, symlinkSync, statSync, appendFileSync,
 } from 'node:fs';
 import { resolve, dirname, relative, isAbsolute, basename, join, sep } from 'node:path';
 import { uptime as osUptime } from 'node:os';
@@ -30,6 +30,7 @@ import {
   classifyFileRole, isExcludedFileRole, isExplicitlyAllowedTarget, excludedTargetNotice,
 } from './file-role.js';
 import { reviewOps } from './review.js';
+import { lshBands, lshBandSimilarity } from './similarity.js';
 import {
   journalDir, journalEntries, auditJournal, readJournal, appendJournal, lookupIdem, recordIdem, journalSignature,
   scanJournalRowsReverse,
@@ -138,6 +139,8 @@ export interface ApplyResult {
   idempotent?: boolean;
   conflicts?: ApplyConflict[];
   excluded?: Array<{ path: string; role: string; reason: string }>;
+  /** Non-blocking LSH hint pointing at a similar earlier transaction. */
+  nearDuplicateHints?: Array<{ idem: string; txn?: string; similarity: number; bandMatches: number; source: 'lsh-hint' }>;
 }
 
 /**
@@ -256,6 +259,8 @@ function encodeText(text: unknown, { bom = false, eol = '\n' }: { bom?: boolean;
  *   * a rename can be durable while the data behind it is not — fsync the temp
  *     before the rename and the directory after it.
  */
+let tmpSeq = 0;
+
 function writeAtomic(abs: string, content: string | Buffer, mode?: number | null): void {
   mkdirSync(dirname(abs) || '.', { recursive: true });
   let target = abs;
@@ -266,7 +271,7 @@ function writeAtomic(abs: string, content: string | Buffer, mode?: number | null
     if (originalMode == null) originalMode = statModeOf(target);
   } catch { /* target does not exist yet: nothing to preserve */ }
 
-  const tmp = `${target}.thaum-${process.pid}-${Date.now()}.tmp`;
+  const tmp = `${target}.thaum-${process.pid}-${Date.now()}-${(++tmpSeq).toString(36)}.tmp`;
   try {
     const fd = openSync(tmp, 'w', originalMode == null ? 0o666 : originalMode);
     try {
@@ -340,6 +345,7 @@ function statModeOf(abs: string): number | null {
 /* --------------------------------- journal -------------------------------- */
 
 export { journalDir, journalEntries, auditJournal };
+export { repairJournalWithEcc } from './journal-ecc.js';
 
 function backupBuffer(root: string, buf: Buffer): string {
   const dir = join(journalDir(root), 'backups');
@@ -906,7 +912,6 @@ export function recoverLast(root: string, opts: Opts = {}): {
       // link or a legacy symlink row whose pre-image was the link itself).
       const restoreLinkTarget = beforeSymlink !== undefined ? beforeSymlink : (symlinkTarget !== null ? symlinkTarget : undefined);
       if (restoreLinkTarget !== undefined) {
-        try { lstatSync(abs); rmSync(abs, { force: true }); } catch { /* absent */ }
         const backup = e.backup
           ? verifiedBackupPath(root, String(e.backup))
           : { file: '', ok: true };
@@ -914,6 +919,34 @@ export function recoverLast(root: string, opts: Opts = {}): {
           errors.push(`backup ${e.backup} for ${e.path} does not match its content address`);
           continue;
         }
+        // Validate the linked target before touching the link itself: if the
+        // target was externally modified after a transaction that edited
+        // through the symlink, restore would overwrite newer work.
+        const targetAbs = e.backup
+          ? (isAbsolute(restoreLinkTarget)
+            ? restoreLinkTarget
+            : resolve(dirname(abs), restoreLinkTarget))
+          : null;
+        if (e.backup && targetAbs) {
+          const targetState = fileHashState(targetAbs);
+          if (targetState.status === 'unreadable') {
+            drift.push({ path: e.path, expected: e.after == null ? null : String(e.after), actual: null, unreadable: targetState.code });
+            errors.push(`cannot read symlink target of ${e.path}: ${targetState.code}; refusing to recover it`);
+            continue;
+          }
+          const targetHash = targetState.status === 'present' ? targetState.hash : null;
+          const acceptable = [e.after, e.backup].filter((v) => v != null).map(String);
+          const targetMoved = acceptable.length > 0 && (targetHash == null || !acceptable.includes(targetHash));
+          if (targetMoved && !force) {
+            drift.push({ path: e.path, expected: e.after == null ? (e.backup == null ? null : String(e.backup)) : String(e.after), actual: targetHash });
+            errors.push(`${e.path} target changed since that transaction (expected ${e.after ?? e.backup}, found ${targetHash ?? '(absent)'}); refusing to overwrite newer work — re-run with force to roll it back anyway`);
+            continue;
+          }
+          if (targetMoved) {
+            drift.push({ path: e.path, expected: e.after == null ? (e.backup == null ? null : String(e.backup)) : String(e.after), actual: targetHash });
+          }
+        }
+        try { lstatSync(abs); rmSync(abs, { force: true }); } catch { /* absent */ }
         // A symlink row with no pre-existing path (backup null and no recorded
         // pre-image link) is a creation: rolling it back removes the link.
         if ((symlinkTarget !== null && beforeSymlink === undefined && e.backup == null)) {
@@ -923,10 +956,7 @@ export function recoverLast(root: string, opts: Opts = {}): {
         mkdirSync(dirname(abs) || '.', { recursive: true });
         symlinkSync(restoreLinkTarget, abs);
         const rowMode = modeNumber(e.beforeMode ?? e.mode);
-        if (e.backup) {
-          const targetAbs = isAbsolute(restoreLinkTarget)
-            ? restoreLinkTarget
-            : resolve(dirname(abs), restoreLinkTarget);
+        if (e.backup && targetAbs) {
           writeAtomic(targetAbs, readFileSync(backup.file), rowMode);
         }
         results.push({ path: e.path, action: 'restored' });
@@ -1228,6 +1258,66 @@ function replayOf(root: string, idem: unknown, loaded?: ReadonlyArray<Record<str
  * @returns {{applied:number, dryRun:boolean, results:Array, errors:string[], blocked?:boolean, journal?:string}}
  */
 /** One file's state as an apply transaction walks the ops. */
+const IDEM_SIG_FILE = 'idem-sig.jsonl';
+
+function idemSigPath(root: string): string {
+  return join(journalDir(root), IDEM_SIG_FILE);
+}
+
+function readIdemSignatures(root: string): Array<{ idem: string; txn?: string; bands: string[] }> {
+  const out: Array<{ idem: string; txn?: string; bands: string[] }> = [];
+  try {
+    const raw = readFileSync(idemSigPath(root), 'utf8');
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const row = JSON.parse(line);
+        if (row && typeof row.idem === 'string' && Array.isArray(row.bands)) {
+          out.push({
+            idem: row.idem,
+            ...(typeof row.txn === 'string' && row.txn ? { txn: row.txn } : {}),
+            bands: row.bands.map(String),
+          });
+        }
+      } catch { /* damaged hint line is ignored; hints are advisory */ }
+    }
+  } catch { /* no side index yet */ }
+  return out;
+}
+
+function recordIdemSignature(root: string, idem: string, txn: string, bands: readonly string[]): void {
+  if (!idem || !bands.length) return;
+  try {
+    mkdirSync(journalDir(root), { recursive: true });
+    appendFileSync(idemSigPath(root), `${JSON.stringify({ idem, txn, bands, at: new Date().toISOString() })}\n`);
+  } catch { /* hint metadata is best effort and never affects apply truth */ }
+}
+
+function findNearDuplicate(
+  root: string,
+  idem: string,
+  bands: readonly string[],
+): ApplyResult['nearDuplicateHints'] | undefined {
+  if (!bands.length) return undefined;
+  let best: { idem: string; txn?: string; similarity: number; bandMatches: number; source: 'lsh-hint' } | undefined;
+  for (const row of readIdemSignatures(root)) {
+    if (row.idem === idem) continue;
+    const similarity = lshBandSimilarity(bands, row.bands);
+    if (similarity < 0.75) continue;
+    const bandMatches = Math.round(similarity * Math.max(bands.length, row.bands.length));
+    if (!best || similarity > best.similarity) {
+      best = {
+        idem: row.idem,
+        ...(row.txn ? { txn: row.txn } : {}),
+        similarity,
+        bandMatches,
+        source: 'lsh-hint',
+      };
+    }
+  }
+  return best ? [best] : undefined;
+}
+
 interface FileState {
   abs: string;
   original: Buffer | null;
@@ -1262,6 +1352,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   const errors: string[] = [];
   const excluded: Array<{ path: string; role: string; reason: string }> = [];
   const state = new Map<string, FileState>();
+  const failedState = new Map<string, string>();
   const touched: string[] = [];
 
   // A target we cannot read is an error for that op, not a crash for the whole
@@ -1269,6 +1360,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   // exception with a stack trace instead of the documented `errors` contract.
   const getState = (abs: string): FileState | null => {
     if (state.has(abs)) return state.get(abs) as FileState;
+    if (failedState.has(abs)) return null;
     let lst;
     try {
       lst = lstatSync(abs);
@@ -1283,15 +1375,21 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
         state.set(abs, absent);
         return absent;
       }
-      errors.push(`cannot read ${relative(rootAbs, abs) || abs}: ${code || (err as Error).message}`);
+      const message = `cannot read ${relative(rootAbs, abs) || abs}: ${code || (err as Error).message}`;
+      failedState.set(abs, message);
+      errors.push(message);
       return null;
     }
     if (lst.isFIFO() || lst.isSocket() || lst.isCharacterDevice() || lst.isBlockDevice()) {
-      errors.push(`cannot read ${relative(rootAbs, abs) || abs}: it is a special file (FIFO/socket/device)`);
+      const message = `cannot read ${relative(rootAbs, abs) || abs}: it is a special file (FIFO/socket/device)`;
+      failedState.set(abs, message);
+      errors.push(message);
       return null;
     }
     if (lst.isDirectory()) {
-      errors.push(`cannot read ${relative(rootAbs, abs) || abs}: it is a directory`);
+      const message = `cannot read ${relative(rootAbs, abs) || abs}: it is a directory`;
+      failedState.set(abs, message);
+      errors.push(message);
       return null;
     }
     const isSymlink = lst.isSymbolicLink();
@@ -1307,7 +1405,9 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
         read = readTextFile(abs);
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
-        errors.push(`cannot read ${relative(rootAbs, abs) || abs}: ${code || (err as Error).message}`);
+        const message = `cannot read ${relative(rootAbs, abs) || abs}: ${code || (err as Error).message}`;
+        failedState.set(abs, message);
+        errors.push(message);
         return null;
       }
     }
@@ -1620,7 +1720,24 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
         const out: Record<string, unknown> = {};
         for (const k of Object.keys(v as Record<string, unknown>).sort()) {
           const val = (v as Record<string, unknown>)[k];
-          if (val !== undefined) out[k] = walk(val, k);
+          if (val === undefined) continue;
+          if (k === 'modeChange' && val && typeof val === 'object' && !Array.isArray(val)) {
+            const mc = val as Record<string, unknown>;
+            const normalized: Record<string, unknown> = {};
+            for (const mk of Object.keys(mc).sort()) {
+              const mv = mc[mk];
+              if (mv === undefined) continue;
+              if ((mk === 'old' || mk === 'new') && mv != null) {
+                const n = modeNumber(mv);
+                normalized[mk] = n == null ? mv : n;
+              } else {
+                normalized[mk] = walk(mv, mk);
+              }
+            }
+            out[k] = normalized;
+            continue;
+          }
+          out[k] = walk(val, k);
         }
         return out;
       }
@@ -1632,7 +1749,10 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     };
     return JSON.stringify(walk(value));
   };
-  const idem = sha1(canonicalOps(ops));
+  const canonicalText = canonicalOps(ops);
+  const idem = sha1(canonicalText);
+  const idemBands = lshBands(canonicalText);
+  let nearDuplicateHints: ApplyResult['nearDuplicateHints'];
   const txn = `${Date.now().toString(36)}-${process.pid}-${(++txnSeq).toString(36)}`;
   let commitFailure: string | null = null;
   let replayed: ApplyResult | null = null;
@@ -1660,6 +1780,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       };
       return;
     }
+    nearDuplicateHints = findNearDuplicate(rootAbs, String(idem), idemBands);
     const existing = read.entries;
     let prevHash = existing.length ? String(existing[existing.length - 1].hash || '') : '';
     // Non-deleted files first, deletions last, so a crash leaves extra files
@@ -1742,7 +1863,7 @@ interface PlanRow {
           mkdirSync(dir, { recursive: true });
           ensuredDirs.add(dir);
         }
-        const tmp = `${p.target}.thaum-${process.pid}-${Date.now()}.tmp`;
+        const tmp = `${p.target}.thaum-${process.pid}-${Date.now()}-${(++tmpSeq).toString(36)}.tmp`;
         p.tmp = tmp;
         // Stage with the mode the file already had, and fsync before the rename:
         // a rename can be durable while the bytes behind it are not.
@@ -1808,6 +1929,7 @@ interface PlanRow {
     // The idempotency index is written once per transaction, after the rows it
     // names, so a crash between the two only costs a fallback scan.
     recordIdem(rootAbs, String(idem), txn);
+    recordIdemSignature(rootAbs, String(idem), txn, idemBands);
     // The moves themselves are all-or-nothing: if one fails, the ones already
     // done go back to their pre-image. The journal has been written by now, so
     // `thaum recover` can finish any file this could not restore.
@@ -1887,6 +2009,7 @@ interface PlanRow {
   return {
     applied, dryRun, results, errors, journal: journalPath,
     ...(excluded.length ? { excluded } : {}),
+    ...(nearDuplicateHints ? { nearDuplicateHints } : {}),
   };
 }
 

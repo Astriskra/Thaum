@@ -15,6 +15,7 @@
 
 import type { LangProfile } from './types.js';
 import { lexLine } from './lang-profile.js';
+import { hungarianMinCost } from './hungarian.js';
 
 const OPERATORS = [
   '>>>=', '...', '===', '!==', '**=', '<<=', '>>=', '>>>', '&&=', '||=', '??=',
@@ -162,6 +163,109 @@ export function findTokenMatches(
 /** Leading whitespace of a line (the captured indentation binder). */
 export function indentOf(line: unknown): string {
   return (String(line).match(/^[ \t]*/) || [''])[0];
+}
+
+/** Levenshtein distance over token arrays (integer DP, deterministic). */
+export function tokenEditDistance(a: readonly string[], b: readonly string[]): number {
+  const n = a.length;
+  const m = b.length;
+  if (!n) return m;
+  if (!m) return n;
+  let prev = Array.from({ length: m + 1 }, (_, j) => j);
+  for (let i = 1; i <= n; i += 1) {
+    const cur = new Array<number>(m + 1);
+    cur[0] = i;
+    for (let j = 1; j <= m; j += 1) {
+      cur[j] = Math.min(
+        prev[j]! + 1,
+        cur[j - 1]! + 1,
+        prev[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+    }
+    prev = cur;
+  }
+  return prev[m]!;
+}
+
+export interface TokenAlignment {
+  /** pattern line i corresponds to target line assignment[i]. */
+  mapping: number[];
+  cost: number;
+  permuted: boolean;
+}
+
+/**
+ * Align two equal-length line blocks by exact min-cost token assignment.
+ * Identity/equal token lines have cost 0; mismatched lines cost 1 + token
+ * edit distance so a swap is chosen only when it strictly lowers total cost.
+ */
+export function alignTokenLines(
+  patternLines: readonly string[],
+  targetLines: readonly string[],
+  profile?: LangProfile | null,
+): TokenAlignment | null {
+  if (patternLines.length !== targetLines.length) return null;
+  const n = patternLines.length;
+  if (!n) return { mapping: [], cost: 0, permuted: false };
+  const pTokens = patternLines.map((l) => tokenizeLine(l, profile));
+  const tTokens = targetLines.map((l) => tokenizeLine(l, profile));
+  const pKeys = patternLines.map((l) => tokenKey(l, profile));
+  const tKeys = targetLines.map((l) => tokenKey(l, profile));
+  const matrix: bigint[][] = [];
+  for (let i = 0; i < n; i += 1) {
+    const row: bigint[] = [];
+    for (let j = 0; j < n; j += 1) {
+      if (pKeys[i] === tKeys[j]) row.push(0n);
+      else row.push(BigInt(1 + tokenEditDistance(pTokens[i]!, tTokens[j]!)));
+    }
+    matrix.push(row);
+  }
+  const result = hungarianMinCost(matrix);
+  if (!result) return null;
+  const permuted = result.assignment.some((j, i) => j !== i);
+  return { mapping: result.assignment, cost: Number(result.cost), permuted };
+}
+
+export interface PermutedTokenMatch {
+  start: number;
+  mapping: number[];
+  cost: number;
+  permuted: boolean;
+}
+
+/**
+ * Windows whose line multiset matches the pattern's token keys but whose line
+ * order differs; aligned by Hungarian assignment. Only permuted windows are
+ * returned, ordered by start line.
+ */
+export function findPermutedTokenMatches(
+  lines: readonly string[],
+  patternLines: readonly string[],
+  profile?: LangProfile | null,
+  maxWindows = 64,
+): PermutedTokenMatch[] {
+  const n = patternLines.length;
+  if (!n || n > lines.length) return [];
+  const want = patternLines.map((l) => tokenKey(l, profile));
+  const hay = lines.map((l) => tokenKey(l, profile));
+  const wantCounts = new Map<string, number>();
+  for (const k of want) wantCounts.set(k, (wantCounts.get(k) ?? 0) + 1);
+  const out: PermutedTokenMatch[] = [];
+  for (let start = 0; start + n <= hay.length && out.length < maxWindows; start += 1) {
+    const counts = new Map<string, number>();
+    let ok = true;
+    for (let j = 0; j < n; j += 1) {
+      const k = hay[start + j]!;
+      const c = (counts.get(k) ?? 0) + 1;
+      if (c > (wantCounts.get(k) ?? 0)) { ok = false; break; }
+      counts.set(k, c);
+    }
+    if (!ok) continue;
+    const aligned = alignTokenLines(patternLines, lines.slice(start, start + n), profile);
+    if (!aligned || !aligned.permuted) continue;
+    out.push({ start, mapping: aligned.mapping, cost: aligned.cost, permuted: true });
+  }
+  return out;
 }
 
 /**

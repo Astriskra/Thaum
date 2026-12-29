@@ -14,6 +14,7 @@ export type ClaimStatus =
   | 'proven'
   | 'observed'
   | 'derived'
+  | 'estimated'
   | 'unknown'
   | 'invalidated'
   | 'contradicted';
@@ -28,6 +29,34 @@ export interface EvidenceRef {
   digest?: string;
   /** Short human-readable note; never trusted for decisions. */
   note?: string;
+  /**
+   * False when this evidence source depends on a model/ranker. Such evidence
+   * may order or annotate, but must never appear in a proven witness chain.
+   */
+  modelFree?: boolean;
+  /** Content address of the model artifact; only valid with modelFree:false. */
+  modelSha?: string;
+}
+
+const MODEL_EVIDENCE_KINDS: ReadonlySet<string> = new Set(['ranker', 'model', 'neural']);
+
+/** True only for evidence that does not depend on a model or learned ranker. */
+export function isModelFreeEvidence(evidence: EvidenceRef | null | undefined): boolean {
+  if (!evidence || typeof evidence !== 'object') return false;
+  if (evidence.modelFree === false) return false;
+  if (evidence.modelSha !== undefined) return false;
+  if (MODEL_EVIDENCE_KINDS.has(String(evidence.kind || '').toLowerCase())) return false;
+  return true;
+}
+
+/** True when a non-empty evidence list is model-free end to end. */
+export function isModelFreeWitness(evidence: readonly EvidenceRef[] | null | undefined): boolean {
+  return Array.isArray(evidence) && evidence.length > 0 && evidence.every(isModelFreeEvidence);
+}
+
+/** Human-readable list of evidence entries that make a witness model-dependent. */
+export function modelDependentEvidence(evidence: readonly EvidenceRef[] | null | undefined): EvidenceRef[] {
+  return (evidence || []).filter((e) => !isModelFreeEvidence(e));
 }
 
 export interface ClaimOptions {
@@ -47,7 +76,7 @@ export interface Claim<T = unknown> {
 }
 
 const STATUSES: ReadonlySet<string> = new Set([
-  'proven', 'observed', 'derived', 'unknown', 'invalidated', 'contradicted',
+  'proven', 'observed', 'derived', 'estimated', 'unknown', 'invalidated', 'contradicted',
 ]);
 
 const uniq = (list: readonly string[] | undefined): string[] => {
@@ -72,6 +101,8 @@ function validEvidence(evidence: readonly EvidenceRef[] | null | undefined): Evi
       ...(e.id !== undefined ? { id: String(e.id) } : {}),
       ...(e.digest !== undefined ? { digest: String(e.digest) } : {}),
       ...(e.note !== undefined ? { note: String(e.note) } : {}),
+      ...(e.modelFree !== undefined ? { modelFree: e.modelFree } : {}),
+      ...(e.modelSha !== undefined ? { modelSha: String(e.modelSha) } : {}),
     }));
 }
 
@@ -92,14 +123,35 @@ function requireEvidence(evidence: readonly EvidenceRef[] | null | undefined): E
   return clean;
 }
 
+function modelFreeFailure<T>(evidence: readonly EvidenceRef[], opts: ClaimOptions): Claim<T> | null {
+  const bad = modelDependentEvidence(evidence);
+  if (!bad.length) return null;
+  const names = bad.map((e) => `${e.kind}${e.modelSha ? `@${e.modelSha}` : ''}`).join(', ');
+  return unknown<T>(`promotion refused: model-dependent evidence cannot prove or establish a claim (${names})`, opts);
+}
+
+function requireModelShaPin<T>(evidence: readonly EvidenceRef[], opts: ClaimOptions): Claim<T> | null {
+  const bad = evidence.filter((e) =>
+    (e.modelFree === false || MODEL_EVIDENCE_KINDS.has(String(e.kind || '').toLowerCase()) || e.modelSha !== undefined)
+    && !(typeof e.modelSha === 'string' && e.modelSha.trim().length > 0));
+  if (!bad.length) return null;
+  return unknown<T>('model-dependent evidence requires a valid modelSha artifact pin', opts);
+}
+
 /** A property established by an independent check (hash match, parser, verifier). */
 export function proven<T>(value: T, evidence: readonly EvidenceRef[], opts: ClaimOptions = {}): Claim<T> {
-  return { ...base<T>('proven', opts), value, evidence: requireEvidence(evidence) };
+  const clean = requireEvidence(evidence);
+  const refused = modelFreeFailure<T>(clean, opts);
+  if (refused) return refused;
+  return { ...base<T>('proven', opts), value, evidence: clean };
 }
 
 /** A direct observation (file bytes, tool result, git status). */
 export function observed<T>(value: T, evidence: readonly EvidenceRef[], opts: ClaimOptions = {}): Claim<T> {
-  return { ...base<T>('observed', opts), value, evidence: requireEvidence(evidence) };
+  const clean = requireEvidence(evidence);
+  const refused = modelFreeFailure<T>(clean, opts);
+  if (refused) return refused;
+  return { ...base<T>('observed', opts), value, evidence: clean };
 }
 
 /**
@@ -109,7 +161,22 @@ export function observed<T>(value: T, evidence: readonly EvidenceRef[], opts: Cl
 export function derived<T>(value: T, evidence: readonly EvidenceRef[], opts: ClaimOptions = {}): Claim<T> {
   const clean = validEvidence(evidence);
   if (!clean.length) return unknown<T>('no evidence to derive from', opts) as Claim<T> & { value?: T };
+  const refused = modelFreeFailure<T>(clean, opts);
+  if (refused) return refused as Claim<T> & { value?: T };
   return { ...base<T>('derived', opts), value, evidence: clean };
+}
+
+/**
+ * An estimate derived from recorded counts/probability evidence. It carries
+ * provenance like any claim, but it is deliberately NOT established: `isKnown`
+ * and `isPass` return false so an estimate can never satisfy a proof gate.
+ */
+export function estimated<T>(value: T, evidence: readonly EvidenceRef[], opts: ClaimOptions = {}): Claim<T> {
+  const clean = validEvidence(evidence);
+  if (!clean.length) return unknown<T>('an estimate requires evidence/provenance', opts) as Claim<T> & { value?: T };
+  const missingPin = requireModelShaPin<T>(clean, opts);
+  if (missingPin) return missingPin as Claim<T> & { value?: T };
+  return { ...base<T>('estimated', opts), value, evidence: clean };
 }
 
 /** Evidence is insufficient. Never a pass. */
@@ -174,6 +241,13 @@ export function verify<T>(
     }) as Claim<T>;
   }
   if (outcome.ok) {
+    const bad = modelDependentEvidence(evidence);
+    if (bad.length) {
+      return unknown<T>(`promotion refused: model-dependent evidence cannot appear in a proven witness chain (${bad.map((e) => `${e.kind}${e.modelSha ? `@${e.modelSha}` : ''}`).join(', ')})`, {
+        assumes: claim.assumes,
+        about: claim.about,
+      }) as Claim<T>;
+    }
     return {
       ...base<T>('proven', { assumes: claim.assumes, about: claim.about }),
       ...(value !== undefined ? { value } : {}),
@@ -217,9 +291,14 @@ export function contradict<T>(
   return contradicted(claim.value, reason, counterexample, { assumes: claim.assumes, about: claim.about });
 }
 
-/** True only for states that count as usable knowledge. */
+/** True only for states that count as usable proof/knowledge. Estimates do not. */
 export function isKnown(claim: Claim<unknown> | null | undefined): boolean {
   return !!claim && (claim.status === 'proven' || claim.status === 'observed' || claim.status === 'derived');
+}
+
+/** True for an explicitly estimated claim; never a proof or pass. */
+export function isEstimated(claim: Claim<unknown> | null | undefined): boolean {
+  return !!claim && claim.status === 'estimated';
 }
 
 /** True only when an independent check established the claim. */
@@ -272,7 +351,7 @@ function mergeEvidence(lists: ReadonlyArray<readonly EvidenceRef[]>): EvidenceRe
   const seen = new Set<string>();
   for (const list of lists) {
     for (const e of validEvidence(list)) {
-      const key = `${e.kind}\u0000${e.id ?? ''}\u0000${e.digest ?? ''}\u0000${e.note ?? ''}`;
+      const key = `${e.kind}\u0000${e.id ?? ''}\u0000${e.digest ?? ''}\u0000${e.note ?? ''}\u0000${String(e.modelFree)}\u0000${e.modelSha ?? ''}`;
       if (seen.has(key)) continue;
       seen.add(key);
       out.push(e);
@@ -309,9 +388,20 @@ export function conjoin<T = unknown>(claims: readonly Claim<T>[] | null | undefi
     };
   }
   const values = list.map((c) => c.value as T);
+  if (list.some((c) => c.status === 'estimated')) {
+    return {
+      ...base<T[]>('estimated', opts),
+      value: values,
+      evidence,
+      reason: 'at least one conjunct is estimated; an estimate is not a proof',
+    };
+  }
   const status: ClaimStatus = list.some((c) => c.status === 'derived')
     ? 'derived'
     : list.some((c) => c.status === 'observed') ? 'observed' : 'proven';
+  if (modelDependentEvidence(evidence).length) {
+    return unknown<T[]>('promotion refused: model-dependent evidence cannot establish a conjunction', opts) as Claim<T[]>;
+  }
   return {
     ...base<T[]>(status, opts),
     value: values,
@@ -363,6 +453,14 @@ export function disjoin<T = unknown>(claims: readonly Claim<T>[] | null | undefi
       assumes: opts.assumes || [],
       about: opts.about || [],
       reason: 'all alternatives were invalidated',
+    };
+  }
+  if (list.length && list.every((c) => c.status === 'estimated')) {
+    return {
+      ...base<T>('estimated', opts),
+      evidence,
+      ...(list[0]?.value !== undefined ? { value: list[0].value } : {}),
+      reason: 'all alternatives are estimates; an estimate is not established proof',
     };
   }
   return {

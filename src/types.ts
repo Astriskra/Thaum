@@ -6,6 +6,8 @@
 // purpose: an op survives a round trip through the journal, the MCP wire and the
 // HTTP body unchanged.
 
+import type { EvidenceRef } from './claim.js';
+
 /* ------------------------------- diff model ------------------------------- */
 
 export type ChangeType = 'ctx' | 'del' | 'add';
@@ -29,6 +31,19 @@ export interface Receipt {
   unique?: boolean;
   drift?: number | null;
   candidates?: number;
+  /** Exact alignment posterior probability as `num/den`, when measured. */
+  probability?: string;
+  /** Whether the score came from the exact alignment or an advisory ranker; never used for unique. */
+  source?: 'alignment' | 'ranker' | string;
+  /** Model artifact pin recorded on ranker-influenced advisory evidence. */
+  modelSha?: string;
+  /** Model-free proof evidence attached to this hunk, if any. */
+  evidence?: EvidenceRef[];
+  /** Resolved byte offset/length in the read snapshot for an exact unique anchor. */
+  offset?: number;
+  length?: number;
+  /** All candidate placements produced identical bytes; witnesses name the count. */
+  quotient?: { kind: 'quotient'; witnesses: number; digest: string };
 }
 
 export interface Hunk {
@@ -517,5 +532,6 @@ export interface Rewrite {
   kind?: string;
   drift?: number | null;
   prior?: boolean;
+  quotient?: { kind: 'quotient'; witnesses: number; digest: string };
 }
 

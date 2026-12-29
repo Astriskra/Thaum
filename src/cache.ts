@@ -1,6 +1,9 @@
-// Tiny LRU used to memoize normalizeText -> parseAny. The same diff is re-sent
-// several times in an agent loop and the pipeline is deterministic, so caching
-// is a pure win. Kept dependency-free and intentionally small.
+// Tiny LRU used to memoize normalizeText -> parseAny. Admission is now
+// TinyLFU-style: a bounded count-min sketch estimates frequencies, and a new
+// key must be at least as frequent as the coldest victim before it can evict.
+// This is still a pure memory policy with the same Lru<T> contract and the
+// same deterministic hit/miss contents for the deterministic tests; no RNG
+// and no background work are involved.
 
 import { createHash } from 'node:crypto';
 import type { Lru, Opts } from './types.js';
@@ -54,30 +57,113 @@ export function configFingerprint(opts: Opts = {}): string {
   return hashText(parts.join('\u0000')).slice(0, 16);
 }
 
+const WIDTH = 4096;
+const DEPTH = 4;
+
+function fnv1a(text: string, seed: number): number {
+  let hash = (2166136261 ^ seed) >>> 0;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+class CountMinSketch {
+  private readonly rows: Uint32Array[];
+  private readonly width: number;
+  private counters = 0;
+
+  constructor(width = WIDTH, depth = DEPTH) {
+    this.width = width;
+    this.rows = Array.from({ length: depth }, () => new Uint32Array(width));
+  }
+
+  add(key: string, delta = 1): void {
+    this.counters += 1;
+    // Periodically halve counters so stale hot keys do not freeze admission.
+    if (this.counters > 4096) {
+      for (const row of this.rows) {
+        for (let i = 0; i < row.length; i += 1) row[i] = row[i]! >> 1;
+      }
+      this.counters = 0;
+    }
+    for (let d = 0; d < this.rows.length; d += 1) {
+      const idx = fnv1a(key, d + 1) % this.width;
+      this.rows[d]![idx] = Math.min(0xffffffff, this.rows[d]![idx]! + delta);
+    }
+  }
+
+  estimate(key: string): number {
+    let min = 0xffffffff;
+    for (let d = 0; d < this.rows.length; d += 1) {
+      const idx = fnv1a(key, d + 1) % this.width;
+      const v = this.rows[d]![idx]!;
+      if (v < min) min = v;
+    }
+    return min;
+  }
+}
+
 /**
- * A fixed-size LRU over `Map`'s insertion order: `get` re-inserts, so the first
- * key is always the coldest. `max <= 0` disables storing without changing the
- * call shape (the value still passes through).
+ * A fixed-size TinyLFU cache. `get` refreshes recency and increments the
+ * count-min estimate; on overflow the candidate is admitted only when its
+ * estimated frequency is at least the victim's, with oldest-access tie-break.
+ * `max <= 0` disables storing without changing the call shape.
  */
 export function createLru<T = any>(max = 64): Lru<T> {
   const limit = Math.max(0, Number(max) || 0);
-  const map = new Map<string, T>();
+  const map = new Map<string, { value: T; order: number }>();
+  const sketch = new CountMinSketch();
+  let tick = 0;
+
+  const touch = (key: string): void => {
+    tick += 1;
+    const hit = map.get(key);
+    if (hit) hit.order = tick;
+    sketch.add(key, 1);
+  };
+
+  const victim = (): string | null => {
+    let chosen: string | null = null;
+    let worstScore = Infinity;
+    let worstOrder = Infinity;
+    for (const [key, entry] of map) {
+      const score = sketch.estimate(key);
+      if (score < worstScore || (score === worstScore && entry.order < worstOrder)) {
+        chosen = key;
+        worstScore = score;
+        worstOrder = entry.order;
+      }
+    }
+    return chosen;
+  };
+
   return {
     get(key: string): T | undefined {
-      const value = map.get(key);
-      if (value === undefined && !map.has(key)) return undefined;
-      map.delete(key);
-      map.set(key, value as T);
-      return value;
+      const hit = map.get(key);
+      if (!hit) return undefined;
+      touch(key);
+      return hit.value;
     },
     set(key: string, value: T): T {
       if (limit <= 0) return value;
-      map.delete(key);
-      map.set(key, value);
-      while (map.size > limit) {
-        const coldest = map.keys().next();
-        if (coldest.done) break;
-        map.delete(coldest.value);
+      tick += 1;
+      sketch.add(key, 1);
+      const existing = map.get(key);
+      if (existing) {
+        existing.value = value;
+        existing.order = tick;
+        return value;
+      }
+      if (map.size < limit) {
+        map.set(key, { value, order: tick });
+        return value;
+      }
+      const cold = victim();
+      if (cold != null && sketch.estimate(key) >= sketch.estimate(cold)) {
+        map.delete(cold);
+        map.set(key, { value, order: tick });
       }
       return value;
     },
@@ -86,6 +172,7 @@ export function createLru<T = any>(max = 64): Lru<T> {
     },
     clear(): void {
       map.clear();
+      tick = 0;
     },
     get size(): number {
       return map.size;

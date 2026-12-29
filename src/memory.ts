@@ -299,6 +299,21 @@ export function rejectedPaths(session?: string, limit = 8): string[] {
   return out;
 }
 
+/**
+ * How many recorded rejections this session holds for one path. Used by the
+ * value-of-information pre-read decision, which needs counts rather than just
+ * the de-duplicated path list.
+ */
+export function rejectedCountFor(session: string | undefined, path: string): number {
+  if (!path) return 0;
+  let count = 0;
+  for (const entry of peek(normSession(session))) {
+    if (entry.kind !== 'note' || !entry.key.startsWith('rejected:')) continue;
+    if (entry.key.slice('rejected:'.length) === path) count += 1;
+  }
+  return count;
+}
+
 export function resetMemory(): void {
   sessions.clear();
   seq = 0;

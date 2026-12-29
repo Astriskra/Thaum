@@ -21,6 +21,8 @@ import { join, resolve } from 'node:path';
 import { hunkOld } from './diff-parser.js';
 import { locate } from './anchors.js';
 import { stripHarnessRef } from './normalize.js';
+import { rankByPosterior, entropyBits, distributionFromCounts, rat, compareRationals } from './stats.js';
+import { chooseReading, type ReadingScore } from './codelength.js';
 import type {
   Candidate, Change, Hunk, Op, Opts, Question, QuestionOption, Run, ScanResult, Scope,
 } from './types.js';
@@ -507,8 +509,54 @@ const clip = (s: unknown, n: number): string => {
 // characters the answer format uses to separate values.
 const labelSafe = (s: unknown): string => String(s).replace(/["=,]/g, 'ʺ').slice(0, 120);
 
+const TIER_WEIGHT: Record<string, number> = { exact: 8, loose: 4, collapsed: 3, unified: 2, fuzzy: 1 };
+
+function candidateWeight(c: { tier?: string; count?: number }): ReturnType<typeof rat> {
+  const tier = TIER_WEIGHT[String(c.tier ?? 'exact')] ?? 1;
+  // More occurrences in a file make it a more likely target, but keep the
+  // weight bounded so a noisy count never overwhelms a stronger tier.
+  const count = Math.max(1, Math.min(4, Math.floor(Number(c.count) || 1)));
+  return rat(BigInt(tier * count), 1n);
+}
+
+/** Rank ambiguous candidates by exact posterior weight (tier/count), tie by path. */
+function rankedCandidates<T extends { path: string; tier?: string; count?: number }>(list: readonly T[]): T[] {
+  const weights = list.map((c) => candidateWeight(c));
+  const probs = distributionFromCounts(weights.map((w) => w.num));
+  const rows = rankByPosterior(
+    list.map((item, i) => ({ item, weight: probs[i] ?? rat(1n, 1n), index: i })),
+    (row) => row.weight,
+    (row) => `${row.item.path}\u0000${String(row.index).padStart(6, '0')}`,
+  );
+  return rows.map((r) => r.item.item);
+}
+
+/** Distribution entropy of a candidate list in bits (0 for a single/empty list). */
+export function candidateEntropyBits(list: readonly { path: string; tier?: string; count?: number }[]): number {
+  if (list.length < 2) return 0;
+  return entropyBits(list.map(candidateWeight));
+}
+
+/**
+ * Derive the option cap from the candidate distribution instead of a fixed
+ * magic number. An explicit `repoSearchMaxOptions` still wins; otherwise the
+ * support size that covers the distribution's entropy (capped by the safety
+ * default) is used, so uniform candidates can still show all options while a
+ * concentrated posterior asks a shorter question.
+ */
+function effectiveMaxOptions(list: readonly { path: string; tier?: string; count?: number }[], opts: Opts): number {
+  const configured = opts.repoSearchMaxOptions;
+  if (configured !== undefined && Number.isFinite(Number(configured))) return limit(opts, 'maxOptions');
+  const defaultCap = limit(opts, 'maxOptions');
+  if (list.length <= 1) return Math.max(1, list.length);
+  const bits = candidateEntropyBits(list);
+  const support = Math.max(2, Math.min(defaultCap, Math.ceil(2 ** bits)));
+  return support;
+}
+
 function fileQuestion(opIndex: number, cands: Candidate[], total: number): Question {
-  const options = cands.map((c) => ({
+  const ordered = rankedCandidates(cands);
+  const options = ordered.map((c) => ({
     label: labelSafe(c.path),
     description: clip(`${c.count} match${c.count === 1 ? '' : 'es'} · line ${c.lines.slice(0, 3).join(', ')}`, 90),
     value: { path: c.path, hunks: c.hunks },
@@ -709,11 +757,12 @@ function occurrenceAsk(op: Op, opIndex: number, opts: Opts): ResolveOneResult {
   if (typeof text !== 'string') return { ops: [op] };
   const loc = locateIn(text, needle);
   if (loc.count <= 1) return { ops: [op], texts: new Map<string, string>([[path, text]]) };
-  const lines = [...new Set(loc.indices.map((i) => i + 1))]
-    .slice(0, limit(opts, 'maxOptions'));
+  const lines = [...new Set(loc.indices.map((i) => i + 1))];
+  const options = lines.map((line) => ({ path: `${path}:${line}`, tier: 'exact' }));
+  const maxOptions = effectiveMaxOptions(options, opts);
   const preview = clip(needle.split('\n')[0], 40);
   return {
-    ask: [occurrenceQuestion(opIndex, path, lines, preview)],
+    ask: [occurrenceQuestion(opIndex, path, lines.slice(0, maxOptions), preview)],
     texts: new Map<string, string>([[path, text]]),
   };
 }
@@ -789,7 +838,15 @@ function pickBareReading(
   if (opts.bareReadings === false) return null;
   const readings = bareReadings(op);
   if (!readings || readings.length < 2) return null;
-  const scored: Array<{ reading: { name: string; hunks: Change[][] }; common: Candidate[]; worst: number }> = [];
+  const scored: Array<{
+    reading: { name: string; hunks: Change[][] };
+    common: Candidate[];
+    worst: number;
+    mdl: ReadingScore | null;
+  }> = [];
+  const addedLinesOf = (reading: { hunks: Change[][] }): string[] =>
+    reading.hunks.flatMap((changes) => changes.filter((c) => c.type === 'add')
+      .flatMap((c) => String(c.text ?? '').split('\n')));
   for (const reading of readings) {
     const perHunk = reading.hunks.map((changes) => {
       const probeHunk: Hunk = { changes, header: null, startOld: null, startNew: null };
@@ -806,12 +863,33 @@ function pickBareReading(
       if (!common.some((p) => p.path === c.path)) continue;
       if (c.rank > worst) worst = c.rank;
     }
-    scored.push({ reading, common, worst });
+    // Pick a deterministic representative file and score the reading exactly.
+    const rep = [...common].sort((a, b) => a.path.localeCompare(b.path))[0];
+    const text = rep ? scan.texts.get(rep.path) : undefined;
+    let mdl: ReadingScore | null = null;
+    if (typeof text === 'string') {
+      const choice = chooseReading(
+        readings.map((r) => ({
+          id: r.name,
+          addedLines: addedLinesOf(r),
+          modelBits: 8n * BigInt(Math.max(1, r.hunks.length)),
+        })),
+        text.split('\n'),
+      );
+      mdl = choice.scores.find((s) => s.id === reading.name) ?? null;
+    }
+    scored.push({ reading, common, worst, mdl });
   }
   if (!scored.length) return null;
-  scored.sort((a, b) => (a.common.length - b.common.length)
-    || (a.worst - b.worst)
-    || (a.reading.name === 'split' ? 1 : -1));
+  scored.sort((a, b) => {
+    if (a.common.length !== b.common.length) return a.common.length - b.common.length;
+    if (a.worst !== b.worst) return a.worst - b.worst;
+    if (a.mdl && b.mdl) {
+      const cmp = compareRationals(b.mdl.p, a.mdl.p);
+      if (cmp !== 0) return cmp;
+    }
+    return (a.reading.name === 'split' ? 1 : -1) - (b.reading.name === 'split' ? 1 : -1);
+  });
   const best = scored[0];
   const other = scored[1];
   if (other) {
@@ -927,8 +1005,8 @@ function resolveOne(op: Op, opIndex: number, scan: ScanResult, opts: Opts): Reso
         byPath.get(c.path).hunks.push(k);
       }
     }
-    const list = [...byPath.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-    const maxOptions = limit(opts, 'maxOptions');
+    const list = rankedCandidates([...byPath.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)));
+    const maxOptions = effectiveMaxOptions(list, opts);
     if (!list.length) return { lost: 'no candidate file' };
     if (list.length > maxOptions) {
       return {
@@ -964,8 +1042,10 @@ function resolveOne(op: Op, opIndex: number, scan: ScanResult, opts: Opts): Reso
       const loc: LocateResult = typeof text === 'string' ? locateIn(text, needle) : { kind: 'none', count: 0, indices: [] };
       if (loc.count > 1) {
         const lines = [...new Set(loc.indices.map((i) => i + 1))];
+        const options = lines.map((line) => ({ path: `${path}:${line}`, tier: 'exact' }));
+        const maxOptions = effectiveMaxOptions(options, opts);
         const preview = clip(needle.split('\n')[0], 40);
-        asks.push(occurrenceQuestion(opIndex, path, lines.slice(0, limit(opts, 'maxOptions')), preview));
+        asks.push(occurrenceQuestion(opIndex, path, lines.slice(0, maxOptions), preview));
         continue;
       }
     }

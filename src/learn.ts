@@ -25,6 +25,9 @@ import { applyOpsToDisk } from './apply.js';
 import { readJournal } from './journal.js';
 import { runRules } from './rewrite.js';
 import { mineHistoryRules, mergeRewriteCandidates } from './rule-induction.js';
+import { wilsonInterval, formatRational, rat, compareRationals } from './stats.js';
+import { eProcess, eSufficient, fisherTwoSided } from './sequential.js';
+import type { Rational } from './posterior.js';
 import type { CustomRuleInput, Op, Opts, RewriteRule } from './types.js';
 
 export type ProposalKind =
@@ -124,6 +127,15 @@ export interface RewriteCandidate {
   negatives?: string[];
   negativeCount?: number;
   provenance?: Record<string, unknown>;
+  compression?: {
+    gainBits: number;
+    savedBits: number;
+    ruleBits: number;
+    residualBits: number;
+    heldOutPValue: string;
+    pValue: number;
+    source: string;
+  };
 }
 
 function configPath(root: string): string {
@@ -149,6 +161,79 @@ function rowId(row: Record<string, any>): string {
 
 function rowTurn(row: Record<string, any>): string {
   return typeof row?.tags?.turn === 'string' ? row.tags.turn : '';
+}
+
+function statisticalSupportCheck(rows: number, min: number, alpha: Rational = rat(1n, 2n)): ProposalCheck {
+  const interval = wilsonInterval(rows, rows);
+  // Treat each supporting failure observation as a Bernoulli success against
+  // the null p0=1/2 with predictable alternative p1=3/4. The e-value is an
+  // exact rational and valid under continuous ledger monitoring (Ville).
+  const observations = Array.from({ length: Math.max(0, Math.floor(rows)) }, () => 1 as const);
+  const seq = eProcess(observations, { p0: rat(1n, 2n), p1: rat(3n, 4n) });
+  const wealth = `${seq.bet.wealth.num}/${seq.bet.wealth.den}`;
+  const detail = `${rows} observation(s) >= ${min}; e-value ${wealth} (anytime-valid, alpha=${alpha.num}/${alpha.den}, bound 1/W=${seq.bound.num}/${seq.bound.den});`
+    + ` Wilson 95% interval [${interval.low.toFixed(4)}, ${interval.high.toFixed(4)}] (estimate ${formatRational(interval.center, 4)})`;
+  return { name: 'statistical-support', ok: rows >= min && eSufficient(seq.bet, alpha), detail };
+}
+
+export interface AbArm {
+  successes: number;
+  failures: number;
+}
+
+export interface AbComparison {
+  label?: string;
+  a: AbArm;
+  b: AbArm;
+  /** Significance threshold as a rational (default 1/20). */
+  alpha?: Rational | string;
+}
+
+function parseAlpha(value: Rational | string | undefined): Rational | null {
+  if (value === undefined) return rat(1n, 20n);
+  if (typeof value === 'string') {
+    const m = /^(\d+)\s*\/\s*(\d+)$/.exec(value.trim());
+    if (!m) return null;
+    const num = BigInt(m[1]);
+    const den = BigInt(m[2]);
+    if (den <= 0n || num <= 0n || num > den) return null;
+    return rat(num, den);
+  }
+  if (value && typeof value === 'object' && typeof value.num === 'bigint' && typeof value.den === 'bigint'
+    && value.den > 0n && value.num > 0n && value.num <= value.den) return value;
+  return null;
+}
+
+function validCount(n: unknown): bigint | null {
+  const raw = Number(n);
+  if (!Number.isFinite(raw) || raw < 0 || !Number.isInteger(raw)) return null;
+  return BigInt(raw);
+}
+
+/**
+ * Exact two-sided Fisher gate for an A/B comparison (independent proportions).
+ * Fail-closed: malformed counts or alpha produce an `ok:false` check instead of
+ * silently passing or throwing from a proposal build.
+ */
+export function fisherAbCheck(comparison: AbComparison, defaultAlpha: Rational = rat(1n, 20n)): ProposalCheck {
+  const alpha = parseAlpha(comparison?.alpha) ?? defaultAlpha;
+  const aOk = validCount(comparison?.a?.successes);
+  const aBad = validCount(comparison?.a?.failures);
+  const bOk = validCount(comparison?.b?.successes);
+  const bBad = validCount(comparison?.b?.failures);
+  const label = comparison?.label ? `${comparison.label}: ` : '';
+  if (aOk === null || aBad === null || bOk === null || bBad === null) {
+    return { name: 'fisher-exact', ok: false, detail: `${label}invalid A/B counts (need non-negative integers); check fails closed` };
+  }
+  const p = fisherTwoSided(aOk, aBad, bOk, bBad);
+  const ok = compareRationals(p, alpha) <= 0;
+  const ar = aOk + aBad > 0n ? `${aOk}/${aOk + aBad}` : '0/0';
+  const br = bOk + bBad > 0n ? `${bOk}/${bOk + bBad}` : '0/0';
+  return {
+    name: 'fisher-exact', ok,
+    detail: `${label}exact two-sided Fisher p=${p.num}/${p.den} ${ok ? '<=' : '>'} alpha=${alpha.num}/${alpha.den}`
+      + ` (A ${aOk} ok/${aBad} fail = ${ar}; B ${bOk} ok/${bBad} fail = ${br})`,
+  };
 }
 
 function quorumFor(rows: ReadonlyArray<Record<string, any>>, required: number, minCount?: number): ProposalQuorum {
@@ -328,6 +413,7 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
     );
     const checks: ProposalCheck[] = [
       { name: 'evidence-quorum', ok: quorum.ok, detail: quorum.legacy ? `${evidenceRows.length} legacy row(s) >= ${min}` : `${quorum.turns} turn(s), ${quorum.sessions} session(s), ${quorum.paths} path(s)` },
+      statisticalSupportCheck(evidenceRows.length, min),
       { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'no recorded successful outcome regresses' },
       { name: 'config-value', ok: typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value) && value > 0), detail: `${key}=${JSON.stringify(value)}` },
       { name: 'journal-replay', ok: true, detail: journalReplayDetail(root) },
@@ -408,6 +494,7 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       );
     const checks: ProposalCheck[] = [
       { name: 'evidence-quorum', ok: quorum.ok, detail: quorum.legacy ? `${t.rows.length} legacy row(s) >= ${min}` : `${quorum.turns} turn(s), ${quorum.sessions} session(s), ${quorum.paths} path(s)` },
+      statisticalSupportCheck(t.rows.length, min),
       { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'no recorded successful outcome regresses' },
       { name: 'config-value', ok: typeof t.value === 'boolean', detail: `${key}=${String(t.value)} is a supported boolean setting` },
     ];
@@ -862,6 +949,10 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       samples.length,
       negativeCount,
     );
+    const compressionDetail = cand.compression
+      ? `MDL net gain ${cand.compression.gainBits} bit(s) (saved ${cand.compression.savedBits}, rule ${cand.compression.ruleBits})`
+        + `; held-out p=${cand.compression.heldOutPValue} (${cand.compression.pValue})`
+      : 'MDL metadata unavailable for this explicit candidate';
     const checks: ProposalCheck[] = [
       { name: 'regex-valid', ok: regexOk, detail: `match /${cand.match}/` },
       { name: 'idempotent', ok: idempotent, detail: samples.length ? 'second run is a no-op' : 'no sample corpus supplied' },
@@ -872,6 +963,7 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       { name: 'negative-no-fire', ok: negativeOk, detail: negativeCount ? `${negativeCount} unchanged line(s) would match; one counterexample invalidates promotion` : 'no negative/unchanged line matches' },
       ...(cand.provenance ? [{ name: 'provenance', ok: provenanceOk, detail: JSON.stringify(cand.provenance) }] : []),
       { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'samples converge without regressions' },
+      { name: 'mdl-compression', ok: true, detail: compressionDetail },
     ];
     drafts.push({
       kind: 'add-rewrite-rule',
@@ -880,7 +972,8 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       evidence: samples.length || evidenceQuorum.turns || evidenceRows.length,
       reason: `${cand.description || `rule ${name}`} — validated against ${samples.length} sample line(s)`
         + (heldOut.length ? `, ${heldOut.length} held-out example(s)` : '')
-        + (negativeCount ? `; ${negativeCount} unchanged-line counterexample(s) reported` : ''),
+        + (negativeCount ? `; ${negativeCount} unchanged-line counterexample(s) reported` : '')
+        + (cand.compression ? `; ${compressionDetail}` : ''),
       evidenceIds: evidenceRows.map(rowId),
       turns: [...new Set(evidenceRows.map(rowTurn).filter(Boolean))],
       quorum: sampleQuorum,
@@ -891,6 +984,15 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
     });
   }
 
+  if (opts.ab && typeof opts.ab === 'object') {
+    // Optional independent A/B gate: every proposal carries the exact check,
+    // and a failing comparison keeps the proposal unproven/contradicted.
+    const check = fisherAbCheck(opts.ab as AbComparison);
+    for (const draft of drafts) {
+      const checks = [...draft.proof.checks.filter((c) => c.name !== 'fisher-exact'), check];
+      draft.proof = proofFrom(checks, draft.quorum, draft.prediction);
+    }
+  }
   drafts.sort((a, b) => b.evidence - a.evidence || a.key.localeCompare(b.key) || a.kind.localeCompare(b.kind));
   return drafts.map((p, i) => ({
     ...p,

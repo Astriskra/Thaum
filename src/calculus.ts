@@ -410,7 +410,7 @@ export function commutes(a: Op, b: Op, state?: CalculusState): Claim<boolean> {
       hs.map((h) => {
         if (h.old === h.next) return null; // no-op hunk touches nothing
         const start = h.hunk.startOld;
-        if (!start || !Number.isFinite(start)) return null;
+        if (start == null || !Number.isFinite(start)) return null;
         const oldLines = h.old ? h.old.split('\n').length : 0;
         // A hunk with startOld and N removed/context lines touches [start, start+N-1].
         // An insert-only hunk at line L touches the boundary at L.
@@ -438,11 +438,73 @@ export function commutes(a: Op, b: Op, state?: CalculusState): Claim<boolean> {
         return unknown(`the updates touch overlapping line spans on ${overlap[0]}`, { about });
       }
     }
+    const path = overlap[0];
+    const exactReceipt = (h: HunkText): boolean => {
+      const r = h.hunk.receipt;
+      if (!r || r.tier !== 'exact' || r.unique !== true) return false;
+      if (typeof r.anchorSha === 'string' && r.anchorSha
+        && r.anchorSha !== sha256(h.old).slice(0, 16)) return false;
+      return true;
+    };
+    // E4: line-count-stable pure replacements can commute from exact unique
+    // receipts and line priors alone; the line spans were proven disjoint above.
+    const lineStable = (hs: HunkText[], spans: Array<[number, number] | null>): boolean =>
+      hs.every((h, i) => {
+        if (h.old === h.next) return true;
+        if (!h.old) return false;
+        if (spans[i] == null) return false;
+        if (!exactReceipt(h)) return false;
+        const start = h.hunk.startOld;
+        if (start == null || !Number.isFinite(start)) return false;
+        return h.old.split('\n').length === h.next.split('\n').length;
+      }) && hs.some((h) => Boolean(h.old) && h.old !== h.next);
+    if (lineStable(ha, spansA) && lineStable(hb, spansB)) {
+      const activeSpansA = ha.map((h, i) => (!h.old || h.old === h.next ? null : spansA[i]))
+        .filter((s): s is [number, number] => s !== null);
+      const activeSpansB = hb.map((h, i) => (!h.old || h.old === h.next ? null : spansB[i]))
+        .filter((s): s is [number, number] => s !== null);
+      if (activeSpansA.every(([a0, a1]) => activeSpansB.every(([b0, b1]) => a1 < b0 || b1 < a0))) {
+        return proven(true, [{
+          kind: 'disjoint-line-spans-stable',
+          id: path,
+          note: 'both updates preserve line counts, carry exact unique receipts and have disjoint line spans',
+        }], { about });
+      }
+    }
+    // E3: exact unique receipts carry resolved byte ranges, allowing a
+    // snapshot-free interval proof.
+    const receiptRanges = (hs: HunkText[]): Array<[number, number]> | null => {
+      const out: Array<[number, number]> = [];
+      for (const h of hs) {
+        if (!h.old || h.old === h.next) continue;
+        if (!exactReceipt(h)) return null;
+        const r = h.hunk.receipt!;
+        if (!Number.isFinite(r.offset) || !Number.isFinite(r.length)) return null;
+        const start = Number(r.offset);
+        const length = Number(r.length);
+        if (start < 0 || length < 0) return null;
+        out.push([start, start + length]);
+      }
+      return out;
+    };
+    const receiptA = receiptRanges(ha);
+    const receiptB = receiptRanges(hb);
+    if (receiptA && receiptB && receiptA.length && receiptB.length) {
+      const intervalsOverlap = (a0: number, a1: number, b0: number, b1: number): boolean => a0 < b1 && b0 < a1;
+      const overlaps = receiptA.some(([a0, a1]) => receiptB.some(([b0, b1]) => intervalsOverlap(a0, a1, b0, b1)));
+      if (!overlaps) {
+        return proven(true, [{
+          kind: 'disjoint-ranges-receipt',
+          id: path,
+          note: 'both old texts carry exact unique anchor byte ranges and those ranges do not overlap',
+        }], { about });
+      }
+      return unknown(`the exact anchor byte ranges overlap on ${path}`, { about });
+    }
     // Line spans are only meaningful against the same snapshot, and an update
     // that changes line count could shift a later line-addressed hunk. Prove
     // independence against the actual content: each old text must be located
     // in the snapshot and the two old texts must not overlap.
-    const path = overlap[0];
     const snap = snapshotOf(state, path);
     if (!snap.known || !snap.exists || snap.text === undefined) {
       return unknown(`cannot prove the disjoint updates on ${path} commute without the current file content`, { about });
@@ -465,13 +527,20 @@ export function commutes(a: Op, b: Op, state?: CalculusState): Claim<boolean> {
     if (!offsetsA || !offsetsB) {
       return unknown(`an update on ${path} does not locate uniquely in the current content`, { about });
     }
-    const intersects = offsetsA.some((a) => offsetsB.includes(a));
+    const locatedA = ha.filter((h) => h.old && h.old !== h.next);
+    const locatedB = hb.filter((h) => h.old && h.old !== h.next);
+    const lineSpanOf = (text: string): number => text ? text.split('\n').length : 0;
+    const intersects = offsetsA.some((a0, i) => offsetsB.some((b0, j) => {
+      const a1 = a0 + lineSpanOf(locatedA[i]!.old);
+      const b1 = b0 + lineSpanOf(locatedB[j]!.old);
+      return a0 < b1 && b0 < a1;
+    }));
     if (offsetsA.length > 0 && offsetsB.length > 0 && !intersects) {
       return proven(true, [{
         kind: 'disjoint-ranges',
         id: path,
         digest: snap.digest,
-        note: 'both old texts locate uniquely in the snapshot and their offsets are disjoint',
+        note: 'both old texts locate uniquely in the snapshot and their byte intervals do not overlap',
       }], { about });
     }
     return unknown(`the updates on ${path} could touch the same region`, { about });
@@ -549,7 +618,7 @@ export function compose(a: Op, b: Op, state?: CalculusState): ComposeResult {
   if (a.kind === 'write' && b.kind === 'write' && a.path === b.path) {
     return {
       status: 'reduced',
-      ops: [{ ...b }],
+      ops: [{ ...b, ...(b.mode == null && a.mode != null ? { mode: a.mode } : {}) }],
       claim: proven(true, [{ kind: 'composition', id: 'write-overwrite', note: `${a.path}: the second whole-file write replaces the first` }], { about: [a.path] }),
     };
   }
@@ -559,60 +628,66 @@ export function compose(a: Op, b: Op, state?: CalculusState): ComposeResult {
     && pa.paths.length === 1 && pb.paths.length === 1 && pa.paths[0] === pb.paths[0]) {
     const ua = a as UpdateOp;
     const ub = b as UpdateOp;
-    if (ua.replaceAll !== true && ub.replaceAll !== true && ua.hunks?.length === 1 && ub.hunks?.length === 1) {
-      const ra = { old: hunkOld(ua.hunks[0]!), next: hunkNew(ua.hunks[0]!) };
-      const rb = { old: hunkOld(ub.hunks[0]!), next: hunkNew(ub.hunks[0]!) };
-      // A replace chain needs two *anchored* replacements. An insert-only hunk
-      // has `old === ''`, and `''` occurs at offset 0 of everything, so the old
-      // side condition ("A has exactly one occurrence before B") was vacuously
-      // true and the reduction was claimed proven for a pair that cannot even be
-      // applied. An append has no line anchor either.
+    if (ua.replaceAll !== true && ub.replaceAll !== true
+      && ua.hunks?.length && ua.hunks.length === ub.hunks?.length) {
+      const pairs = ua.hunks!.map((hunkA, i) => {
+        const hunkB = ub.hunks![i]!;
+        return {
+          hunkA, hunkB,
+          ra: { old: hunkOld(hunkA), next: hunkNew(hunkA) },
+          rb: { old: hunkOld(hunkB), next: hunkNew(hunkB) },
+        };
+      });
+      // Every pair needs two *anchored* replacements. An insert-only hunk has
+      // `old === ''`, and `''` occurs at offset 0 of everything, so the old side
+      // condition was vacuously true and the reduction was claimed proven for a
+      // pair that cannot even be applied. An append has no line anchor either.
       const anchored = (h: Hunk, r: { old: string; next: string }): boolean =>
         Boolean(r.old) && r.old !== r.next && h.atEof !== true && h.replaceAll !== true;
-      if (anchored(ua.hunks[0]!, ra) && anchored(ub.hunks[0]!, rb)
-        && ra.next === rb.old) {
-        // The side condition: B = ra.next must not have an occurrence before
-        // the replaced A, otherwise the second replacement could hit an earlier B.
+      if (pairs.every((p) => anchored(p.hunkA, p.ra) && anchored(p.hunkB, p.rb)
+        && p.ra.next === p.rb.old)) {
+        // The side condition for every pair: B = ra.next must not occur before
+        // the replaced A, and A itself must occur exactly once.
         const path = pa.paths[0];
         const snap = snapshotOf(state, path);
         if (snap.known && snap.exists && snap.text !== undefined) {
           const before = snap.text;
-          const firstB = before.indexOf(rb.old);
-          const firstA = before.indexOf(ra.old);
-          if (firstA >= 0 && (firstB < 0 || firstB >= firstA)) {
-            // Also require A itself to occur only once (both updates are
-            // first-occurrence replacements, so uniqueness makes the identity exact).
-            const beforeIndex = indexOf(before);
-            const aCount = locateIn(beforeIndex, ra.old, { unify: false, fuzzy: false }).count;
-            if (aCount === 1) {
-              const reducedHunk: Hunk = {
-                ...ua.hunks[0],
-                changes: lineDiffChanges(ra.old, rb.next),
-              };
-              const reduced: Op = { ...ua, hunks: [reducedHunk] };
+          const beforeIndex = indexOf(before);
+          for (const p of pairs) {
+            const firstB = before.indexOf(p.rb.old);
+            const firstA = before.indexOf(p.ra.old);
+            if (!(firstA >= 0 && (firstB < 0 || firstB >= firstA))) {
               return {
-                status: 'reduced',
-                ops: [reduced],
-                claim: proven(true, [{
-                  kind: 'composition',
-                  id: 'replace-chain',
-                  digest: sha256(`${ra.old}\u0000${rb.next}`),
-                  note: `${path}: A→B→C reduces to A→C with a unique A before any B`,
-                }], { about: [path] }),
+                status: 'unknown',
+                ops: [a, b],
+                claim: unknown(`cannot reduce the replace chain on ${path}: an occurrence of the intermediate text precedes the replaced text`, { about: [path] }),
+                reason: 'the second replacement could hit an earlier occurrence of the intermediate text',
               };
             }
-            return {
-              status: 'unknown',
-              ops: [a, b],
-              claim: unknown(`cannot reduce the replace chain on ${path}: the first old text occurs ${aCount} times`, { about: [path] }),
-              reason: 'the first old text is not unique, so the second replace could target a different occurrence',
-            };
+            const aCount = locateIn(beforeIndex, p.ra.old, { unify: false, fuzzy: false }).count;
+            if (aCount !== 1) {
+              return {
+                status: 'unknown',
+                ops: [a, b],
+                claim: unknown(`cannot reduce the replace chain on ${path}: the first old text occurs ${aCount} times`, { about: [path] }),
+                reason: 'the first old text is not unique, so the second replace could target a different occurrence',
+              };
+            }
           }
+          const reducedHunks: Hunk[] = pairs.map((p) => ({
+            ...p.hunkA,
+            changes: lineDiffChanges(p.ra.old, p.rb.next),
+          }));
+          const reduced: Op = { ...ua, hunks: reducedHunks };
           return {
-            status: 'unknown',
-            ops: [a, b],
-            claim: unknown(`cannot reduce the replace chain on ${path}: an occurrence of the intermediate text precedes the replaced text`, { about: [path] }),
-            reason: 'the second replacement could hit an earlier occurrence of the intermediate text',
+            status: 'reduced',
+            ops: [reduced],
+            claim: proven(true, [{
+              kind: 'composition',
+              id: 'replace-chain',
+              digest: sha256(pairs.map((p) => `${p.ra.old}\u0000${p.rb.next}`).join('\u0001')),
+              note: `${path}: A→B→C reduces to A→C with a unique A before any B for ${pairs.length} hunk(s)`,
+            }], { about: [path] }),
           };
         }
         return {

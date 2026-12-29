@@ -29,6 +29,7 @@ import {
   buildCertificates, verifyCertificates, certificateDigest,
   type PatchCertificate, type CertificateReport,
 } from './certificate.js';
+import { reduceGroupoidPlan, type GroupoidCertificate } from './groupoid.js';
 import type { Op } from './types.js';
 
 const sha256 = (text: unknown): string => createHash('sha256').update(String(text ?? '')).digest('hex');
@@ -96,6 +97,10 @@ export interface PatchPlan {
   /** Optional patch certificates attached at build time. */
   certificates?: PatchCertificate[];
   certificateDigest?: string | null;
+  /** sha256 of the free-groupoid normal form of the ops (inverse pairs cancelled). */
+  groupoidDigest?: string;
+  groupoidCancelled?: number;
+  groupoidCertificate?: GroupoidCertificate;
   /** sha256 over the canonical body below (everything except `digest`). */
   digest: string;
 }
@@ -407,6 +412,7 @@ export function buildPlan(ops: readonly Op[] | null | undefined, options: PlanBu
     if (typeof hash === 'string') expectedHashes[path] = hash;
   }
   const rollbackStrategy = buildRollback(copied, options.state);
+  const groupoid = reduceGroupoidPlan(copied);
   const body: Omit<PatchPlan, 'digest'> = {
     version: 1,
     ops: copied,
@@ -415,6 +421,9 @@ export function buildPlan(ops: readonly Op[] | null | undefined, options: PlanBu
     dependencies,
     expectedHashes,
     rollbackStrategy,
+    groupoidDigest: groupoid.digest,
+    groupoidCancelled: groupoid.cancelled,
+    groupoidCertificate: groupoid.certificate,
   };
   if (options.certificates !== false) {
     const certificates = buildCertificates(copied);
@@ -491,6 +500,24 @@ export function verifyPlan(
       for (const f of certificates.faults) faults.push(`certificate ${f.index ?? '?'}: ${f.reason || 'invalid'}`);
     } else if (p.certificateDigest !== undefined && p.certificateDigest !== certificates.digest) {
       faults.push(`certificate digest mismatch: expected ${certificates.digest}, found ${String(p.certificateDigest)}`);
+    }
+  }
+  if (p.groupoidDigest !== undefined || p.groupoidCertificate !== undefined) {
+    const expectedGroupoid = reduceGroupoidPlan(Array.isArray(p.ops) ? p.ops : []);
+    if (p.groupoidDigest !== undefined && p.groupoidDigest !== expectedGroupoid.digest) {
+      faults.push(`groupoid digest mismatch: expected ${expectedGroupoid.digest}, found ${String(p.groupoidDigest)}`);
+    }
+    if (p.groupoidCancelled !== undefined && p.groupoidCancelled !== expectedGroupoid.cancelled) {
+      faults.push(`groupoid cancellation count mismatch: expected ${expectedGroupoid.cancelled}, found ${String(p.groupoidCancelled)}`);
+    }
+    if (p.groupoidCertificate !== undefined) {
+      const cert = p.groupoidCertificate;
+      if (!cert || cert.kind !== 'free-groupoid' || cert.covered !== true
+        || cert.normalFormDigest !== expectedGroupoid.digest
+        || cert.originalDigest !== expectedGroupoid.originalDigest
+        || cert.cancelled !== expectedGroupoid.cancelled) {
+        faults.push('groupoid certificate does not match the reduced plan');
+      }
     }
   }
 

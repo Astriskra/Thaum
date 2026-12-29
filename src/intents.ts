@@ -293,6 +293,32 @@ function nearestIntent(word: unknown): string | null {
   return best?.intent ?? null;
 }
 
+const POLITE_PREFIXES = new Set([
+  'please', 'plz', 'pls', 'kindly', 'just', 'can', 'could', 'would', 'you', 'hey', 'simply',
+]);
+
+/**
+ * Deterministic typo recovery for short phrases like "please raed src/a.ts".
+ * It inspects only the first two non-polite words, never executes anything, and
+ * only produces a suggestion in the unknown branch. Exact parsers still win.
+ */
+function nearestIntentPhrase(first: string): { intent: string; word: string } | null {
+  const words = String(first || '').toLowerCase().match(/[a-z]{3,}/g) || [];
+  const candidates = words.filter((w) => !POLITE_PREFIXES.has(w)).slice(0, 2);
+  let best: { intent: string; word: string; distance: number } | null = null;
+  for (const word of candidates) {
+    const limit = word.length <= 3 ? 1 : MAX_DISTANCE;
+    for (const intent of INTENT_WORDS) {
+      if (Math.abs(word.length - intent.length) > limit) continue;
+      const distance = editDistance(word, intent);
+      if (distance <= limit && (!best || distance < best.distance)) {
+        best = { intent, word, distance };
+      }
+    }
+  }
+  return best ? { intent: best.intent, word: best.word } : null;
+}
+
 function runCommand(cmd: unknown): IntentResult {
   if (typeof cmd !== 'string' || !cmd.trim()) {
     return { ops: [], directTool: null, reply: 'No command provided.', intent: 'blocked' };
@@ -1579,6 +1605,15 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
       directTool: null,
       intent: 'unknown',
       reply: withRepeat(`I didn't understand "${word}". Closest known command: ${near} — ${SUGGESTIONS[near]}. Or say \`help\`.`),
+    };
+  }
+  const phraseNear = nearestIntentPhrase(first);
+  if (phraseNear) {
+    return {
+      ops: [],
+      directTool: null,
+      intent: 'unknown',
+      reply: withRepeat(`I didn't understand "${phraseNear.word}". Closest known command: ${phraseNear.intent} — ${SUGGESTIONS[phraseNear.intent]}. Or say \`help\`.`),
     };
   }
   const messages = Array.isArray(opts.messages) ? opts.messages as Array<Record<string, any>> : [];

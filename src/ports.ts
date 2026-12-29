@@ -34,8 +34,17 @@ const isFree = (port: number, host: string): Promise<boolean> => new Promise((re
     });
 });
 
-const randomPort = (): number =>
-  RANDOM_PORT_RANGE.min + Math.floor(Math.random() * (RANDOM_PORT_RANGE.max - RANDOM_PORT_RANGE.min + 1));
+// Deterministic fallback cursor: the range is private and large, and trying
+// sequential ports from a pid-derived offset avoids escalating a busy default
+// into nondeterministic RNG in the deterministic engine.
+let fallbackCursor = 0;
+const randomPort = (): number => {
+  const span = RANDOM_PORT_RANGE.max - RANDOM_PORT_RANGE.min + 1;
+  const seed = ((process.pid >>> 0) * 2654435761) >>> 0;
+  const port = RANDOM_PORT_RANGE.min + ((seed + fallbackCursor) % span);
+  fallbackCursor = (fallbackCursor + 1) % span;
+  return port;
+};
 
 /**
  * Bind the first candidate that is free, trying at most `attempts` ports.

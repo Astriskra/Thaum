@@ -518,6 +518,7 @@ export function recordVerdicts(
   verdicts: readonly {
     id?: string; verdict?: string; reason?: string; kind?: string; path?: string | null;
     rule?: string; shape?: string; tier?: string; transition?: string; candidates?: number | string;
+    strategy?: string;
   }[] | null | undefined,
   root: string | null = null,
   opts: Opts = {},
@@ -548,6 +549,7 @@ export function recordVerdicts(
     if (size) tags.size = size;
     if (v?.rule) tags.rule = String(v.rule).toLowerCase();
     if (v?.shape) tags.shape = String(v.shape).toLowerCase();
+    if (v?.strategy) tags.strategy = String(v.strategy).toLowerCase();
     if (v?.tier) {
       tags.tier = String(v.tier).toLowerCase();
       tags.transition = transitionOf(v.tier);
@@ -562,6 +564,11 @@ export function recordVerdicts(
 }
 
 /** Aggregated counts for `thaum stats` / `GET /stats`. */
+export {
+  hash64, thetaSketch, mergeThetaSketches, estimateThetaSketch, distinctCountEstimate,
+  type ThetaSketch, type CardinalityEstimate,
+} from './cardinality.js';
+
 export function summary(root: string, opts: Opts = {}): {
   entries: number;
   counts: Array<{ key: string; count: number }>;

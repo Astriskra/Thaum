@@ -75,7 +75,11 @@ test('a certificate binds path, rule, text hashes and anchor proof, and its hash
   assert.equal(h.newLines, 2);
   assert.equal(h.oldSha, createHash('sha256').update('const a = 1;\nconst b = 2;').digest('hex'));
   assert.equal(h.newSha, createHash('sha256').update('const a = 1;\nconst b = 3;').digest('hex'));
-  assert.deepEqual(h.anchor, { tier: 'exact', unique: true, pad: 0, drift: 0 });
+  assert.equal(h.anchor?.tier, 'exact');
+  assert.equal(h.anchor?.unique, true);
+  assert.equal(h.anchor?.pad, 0);
+  assert.equal(h.anchor?.drift, 0);
+  assert.match(String(h.anchor?.probability), /^\d+\/\d+$/);
   assert.equal(cert.sha256, certificateHash(cert));
   assert.equal(verifyCertificate(cert).ok, true);
   const report = verifyCertificates(certs);

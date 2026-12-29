@@ -14,9 +14,10 @@
 //
 // The verdict is a reason string or null (allowed). No heuristics about intent.
 
-import { resolve, relative, isAbsolute } from 'node:path';
+import { resolve } from 'node:path';
 import { shellEffects } from 'shell-effects';
 import { config } from './config.js';
+import { pathContainmentVerdict } from './automata.js';
 import type { Opts } from './types.js';
 
 // Runners whose own scripts are opaque but expected: a test/build invocation is
@@ -36,18 +37,6 @@ function allowlisted(command: string, cfg: Opts): boolean {
   const list = listOf(cfg.shellAllowlist);
   if (!list.length) return true;
   return list.some((prefix) => command === prefix || command.startsWith(`${prefix} `));
-}
-
-function normalizePath(p: unknown): string {
-  const abs = resolve(String(p));
-  return process.platform === 'win32' ? abs.toLowerCase() : abs;
-}
-
-function insideRoot(p: unknown, root: unknown): boolean {
-  const base = normalizePath(root);
-  const abs = normalizePath(p);
-  const rel = relative(base, abs);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
 export function analyzeCommand(command: string, cfg: Opts = config) {
@@ -74,8 +63,13 @@ export function shellVerdict(command: string, cfg: Opts = config): string | null
   if (!e || typeof e !== 'object') return 'shell analysis returned no result';
 
   const paths = [...(e.reads || []), ...(e.writes || []), ...(e.deletes || [])];
-  const outside = paths.find((p) => !insideRoot(p, analysis.root));
-  if (outside) return `command touches a path outside the root: ${outside}`;
+  for (const p of paths) {
+    const containment = pathContainmentVerdict(String(p), analysis.root);
+    if (containment.verdict === 'outside') return `command touches a path outside the root: ${p}`;
+    if (containment.verdict === 'unknown') {
+      return `command path policy is unknown (${containment.reason}): ${p}`;
+    }
+  }
 
   if (cfg.shellPolicy === 'strict' && (e.unknown || []).length) {
     const u = e.unknown[0];

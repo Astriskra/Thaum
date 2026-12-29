@@ -31,6 +31,7 @@ import {
   resolveHunk, applyResolution, reanchorIn, appendRewrite, endsWithLines,
 } from './hunk-resolution.js';
 import { detectProfile } from './lang-profile.js';
+import { alignmentPosterior, alignmentCostsFrom, type AlignmentOptions } from './alignment.js';
 import type {
   FileTexts, Hunk, LocateResult, Op, Opts, ReceiptInfo, Rewrite,
 } from './types.js';
@@ -47,7 +48,7 @@ const digest = (s: unknown): string => sha256(s).slice(0, 16);
  * verification fail on every CRLF file.
  */
 export function canonicalForHash(s: unknown): string {
-  return String(s ?? '').replace(/\r\n?/g, '\n').replace(/\n+$/, '');
+  return String(s ?? '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').replace(/\n+$/, '');
 }
 const normHash = (s: unknown): string => sha256(canonicalForHash(s));
 
@@ -266,6 +267,9 @@ function policyForPath(
     ...(opts.fuzzy ? { fuzzy: true } : {}),
     ...(opts.unify === false ? { unify: false } : {}),
     ...(Number.isFinite(opts.maxContext) ? { maxContext: Number(opts.maxContext) } : {}),
+    ...(opts.alignmentCosts || opts.anchorCosts
+      ? { alignmentCosts: alignmentCostsFrom(opts.alignmentCosts ?? opts.anchorCosts) }
+      : {}),
   };
 }
 
@@ -348,7 +352,7 @@ export function anchorOps(ops: readonly Op[], fileTexts: FileTexts, opts: Opts =
           // so the already-applied / repair / stale decision is made once, in
           // the one place that makes it.
           const res = resolveHunk(primary, h, basePolicy);
-          projectResolution(res, h, op, warnings, hunks, primary.text);
+          projectResolution(res, h, op, warnings, hunks, primary.text, opts);
           continue;
         }
         if (picked.text !== texts[0]) {
@@ -358,7 +362,7 @@ export function anchorOps(ops: readonly Op[], fileTexts: FileTexts, opts: Opts =
       }
 
       const res = resolveHunk(index, h, policy);
-      projectResolution(res, h, op, warnings, hunks, index.text);
+      projectResolution(res, h, op, warnings, hunks, index.text, opts);
     }
 
     if (!hunks.length) continue; // every hunk was already applied
@@ -375,9 +379,36 @@ function projectResolution(
   warnings: string[],
   hunks: Hunk[],
   text: string,
+  opts: Opts = {},
 ): void {
   const path = op.path ?? '';
   const old = hunkOld(h);
+  const alignOpts: AlignmentOptions = {
+    costs: alignmentCostsFrom(opts.alignmentCosts ?? opts.anchorCosts),
+    ...(opts.rankerArtifact !== undefined ? { rankerArtifact: opts.rankerArtifact } : {}),
+    ...(opts.rankerModelSha ? { rankerModelSha: String(opts.rankerModelSha) } : {}),
+    ...(h.startOld != null ? { startOld: h.startOld } : {}),
+  };
+  const alignment = old ? alignmentPosterior(text, old, alignOpts) : null;
+  const rankerScore = alignment?.ranker?.status === 'complete' && alignment.ranker.scores.length && alignment.ranker.modelSha
+    ? (alignment.ranker.scores.find((s) => s.start === alignment.best?.start) ?? alignment.ranker.scores[0])
+    : null;
+  const probability = rankerScore
+    ? { probability: rankerScore.scoreExact, source: 'ranker', modelSha: alignment!.ranker!.modelSha! }
+    : alignment?.best
+      ? { probability: `${alignment.pBest.num}/${alignment.pBest.den}` }
+      : {};
+  let location: { offset?: number; length?: number } = {};
+  if (res.kind === 'exact' && res.loc.count === 1 && res.loc.indices.length === 1) {
+    const line = res.loc.indices[0]!;
+    const idx = indexOf(text);
+    const charStart = idx.lineStarts[line] ?? 0;
+    const oldText = res.rewrite?.old || old;
+    location = {
+      offset: Buffer.byteLength(text.slice(0, charStart), 'utf8'),
+      length: Buffer.byteLength(oldText, 'utf8'),
+    };
+  }
   switch (res.kind) {
     case 'noop':
     case 'context-free':
@@ -389,7 +420,7 @@ function projectResolution(
       hunks.push({
         ...h,
         changes: rewrite ? rewrite.changes : h.changes,
-        receipt: { tier: 'append', pad: 0, anchorSha: digest(res.append.addLines.join('\n')), unique: true },
+        receipt: { tier: 'append', pad: 0, anchorSha: digest(res.append.addLines.join('\n')), unique: true, ...probability },
       });
       return;
     }
@@ -418,6 +449,9 @@ function projectResolution(
           anchorSha: digest(rewrite.old || old),
           unique: true,
           ...driftField(loc),
+          ...probability,
+          ...location,
+          ...(rewrite.quotient ? { quotient: rewrite.quotient } : {}),
         },
       });
       return;
@@ -427,7 +461,7 @@ function projectResolution(
       hunks.push({
         ...h,
         changes: res.rewrite.changes ?? h.changes,
-        receipt: { tier: 'merge3', pad: 0, anchorSha: digest(old), unique: true },
+        receipt: { tier: 'merge3', pad: 0, anchorSha: digest(old), unique: true, ...probability },
       });
       return;
     case 'already-applied':
@@ -437,16 +471,19 @@ function projectResolution(
       return;
     case 'stale':
       if (res.conflict != null) {
-        warnings.push(`stale hunk on ${path}: the three-way merge against the pre-image conflicted in ${res.conflict} region(s) — the paste and the file changed the same lines. Re-read ${path} and re-paste that region`);
+        const lines = (res.conflictWitnesses || []).flatMap((w) => w.lines);
+        warnings.push(`stale hunk on ${path}: the three-way merge against the pre-image conflicted in ${res.conflict} region(s)${lines.length ? ` (base line(s) ${lines.join(', ')})` : ''} — the paste and the file changed the same lines. Re-read ${path} and re-paste that region`);
       }
       warnings.push(`stale hunk on ${path}: oldString isn't in the file I read — the paste is older than the file. Re-paste with more context, or ask me to read ${path} first`);
-      hunks.push({ ...h, receipt: { tier: 'stale', unique: false } });
+      hunks.push({ ...h, receipt: { tier: 'stale', unique: false, ...probability } });
       return;
     case 'ambiguous': {
       const tier = res.tier || 'exact';
       if (tier === 'fuzzy') warnings.push(`fuzzy re-anchor failed on ${path}: the paste and the file differ by more than whitespace; re-read ${path} or add surrounding context`);
+      else if (res.conflictReason) warnings.push(`ambiguous hunk on ${path}: matches ${res.count} regions; ${res.conflictReason}; add surrounding context or say "replace all"`);
+      else if (res.distinct && res.distinct > 1) warnings.push(`ambiguous hunk on ${path}: matches ${res.count} regions and each of ${res.distinct} choices produces a different file; add surrounding context or say "replace all"`);
       else warnings.push(`ambiguous hunk on ${path}: matches ${res.count} regions; add surrounding context or say "replace all"`);
-      hunks.push({ ...h, receipt: { tier, unique: false } });
+      hunks.push({ ...h, receipt: { tier, unique: false, ...(res.distinct ? { candidates: res.distinct } : {}) } });
       return;
     }
     case 'truncated':

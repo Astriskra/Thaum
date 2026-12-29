@@ -23,13 +23,14 @@ import {
 } from './resolve.js';
 import { rememberPending, peekPending, recentPending, settlePending } from './pending.js';
 import { gatesFor, normalizeVariant } from './variant.js';
+import { preflightVoi, effortBudget } from './voi.js';
 import { contextOf } from './context.js';
 import { compactionPromptKind, isCompactionPrompt, buildCompactionSummary } from './compaction.js';
 import { requestProjectRoot } from './manifest.js';
 import { remember, rejectedPaths, activeRepoFacts } from './memory.js';
 import { cleanTurnId, turnIdFor } from './experience.js';
 import { learnedPathPolicy } from './profiles.js';
-import { resolveCase, resolveNegativeCase } from './cases.js';
+import { resolveCase, resolveNegativeCase, rankedRepairStrategies, recordCase } from './cases.js';
 import { deriveHarnessProfile, evaluateLearningRules } from './adaptation.js';
 import { languageInfoForPath } from './lang-profile.js';
 import {
@@ -69,6 +70,8 @@ interface History {
   toolMsgs?: WireMessage[];
   mutatedPaths?: Set<string>;
   successfulMutations?: number;
+  /** Original failures that a later mutation resolved (for experience recording). */
+  resolvedFailures?: Array<{ id?: string; path?: string | null; reason: string; kind?: string; context?: { lang?: string; tier?: string; rule?: string; shape?: string } }>;
   /** Every verdict read this turn, with the harness's own words. */
   verdicts?: ToolVerdict[];
   /** Verdicts whose tool result belongs to the current user turn. */
@@ -276,9 +279,27 @@ function callEditRule(args: Record<string, any>): string | undefined {
   return undefined;
 }
 
-function verdictContext(call: WireMessage, id: string, kind: string): { rule?: string; shape?: string; tier?: string; candidates?: number } {
+function strategyOfCall(id: string): string | undefined {
+  switch (callIdKind(id)) {
+    case 'repairEdit':
+    case 'repairRead':
+    case 'verifyFix':
+      return 'reread';
+    case 'verifyRead':
+      return 'verify';
+    case 'preflightRead':
+      return 'preflight';
+    case 'ordinary':
+    default:
+      return 'direct';
+  }
+}
+
+function verdictContext(call: WireMessage, id: string, kind: string): { rule?: string; shape?: string; tier?: string; candidates?: number; strategy?: string } {
   if (kind !== 'edit' && kind !== 'write' && kind !== 'patch') return {};
-  const out: { rule?: string; shape?: string; tier?: string; candidates?: number } = {};
+  const out: { rule?: string; shape?: string; tier?: string; candidates?: number; strategy?: string } = {};
+  const strategy = strategyOfCall(id);
+  if (strategy) out.strategy = strategy;
   const landing = landingForCall(id);
   const op = landing?.find((o) => o.kind === 'update') as Extract<Op, { kind: 'update' }> | undefined;
   const hunk = op?.hunks?.[0];
@@ -539,6 +560,7 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
     const samePath = lastMutationByPath.get(f.path) ?? -1;
     return Math.max(samePath, lastPathlessMutation) <= idx;
   });
+  const resolvedFailures = failures.filter((f) => !unresolved.includes(f));
 
   // Reads that happened before the first mutation are pre-apply snapshots; they
   // let the verify turn compare an exact expected-content hash instead of a
@@ -588,6 +610,7 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
     toolOutcomes,
     errored: unresolved.length > 0,
     failures: unresolved,
+    resolvedFailures,
     lastToolCallCount,
   };
 }
@@ -1167,7 +1190,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   // The effort dial. A low variant keeps every capability and drops only the
   // passes whose cost is felt; an unknown name ranks high, never lower.
   const variant = normalizeVariant(opts.variant) ?? 'medium';
-  const gates = gatesFor(variant);
+  let gates = gatesFor(variant);
   const runOpts: Opts = { ...opts, variant, bareReadings: gates.bareReadings };
   // The service can run from an unrelated directory (it is a local endpoint
   // for any project). Resolve the request's project root once: X-Symbolic-Root
@@ -1182,6 +1205,17 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   } else if (project.scoped) {
     delete runOpts.root;
     runOpts.rootUnavailable = true;
+  }
+  let evidenceBudget: ReturnType<typeof effortBudget> | null = null;
+  if (runOpts.root && !runOpts.rootUnavailable && opts.evidenceBudget !== false) {
+    evidenceBudget = effortBudget(runOpts.root, runOpts);
+    if (evidenceBudget.verify.trials >= 8 && !evidenceBudget.verify.enabled) {
+      gates = { ...gates, verify: false };
+    }
+    if (evidenceBudget.secondProbe.trials >= 8 && !evidenceBudget.secondProbe.enabled) {
+      gates = { ...gates, bareReadings: false };
+    }
+    runOpts.bareReadings = gates.bareReadings;
   }
 
   // Opencode v2 compaction sends the whole conversation followed by a user
@@ -1246,6 +1280,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     turnId,
     harnessProfile: deriveHarnessProfile(tools, source),
     context: contextOf(inTokens, opts, model),
+    ...(evidenceBudget ? { evidenceBudget } : {}),
     // The harness's own verdicts for every call in this turn. They travel in
     // the meta so the boundary can count them in the ledger: a rejected edit
     // is the one piece of ground truth about whether the plan was right.
@@ -1324,11 +1359,18 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
       meta.learnedNegativeCase = { signature: neg.signature, steps: neg.case?.steps || [] };
       warnings.push(`a recorded negative case for ${neg.signature} says this repair path failed before; re-reading fresh bytes instead of repeating it`);
     }
+    const strategies = rankedRepairStrategies(runOpts.root, {
+      kind: firstFailure.kind || 'unknown',
+      reason: firstFailure.reason,
+      path: firstFailure.path,
+      ...(firstFailure.context ? { context: firstFailure.context } : {}),
+    }, runOpts);
+    if (strategies.length) meta.repairStrategies = strategies;
   }
 
   // symbolic-review: deterministic lint, never tool calls.
   if (model.includes('review') || body.symbolic_review === true) {
-    const report = reviewOps(parsed.ops, opts);
+    const report = reviewOps(parsed.ops, runOpts);
     return textResult(reviewText(report), {
       ...meta, format: 'review', ops: parsed.ops.length, report,
     }, inTokens);
@@ -1678,6 +1720,44 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     }
     if ((hist.successfulMutations ?? 0) > 0 || hist.failures.length) {
       recordTurnOutcome(hist, norm, opts, feedback);
+    }
+    // E7: a repaired edit that the harness accepted becomes a self-proving case.
+    // Only record on the turn the repair verdict actually arrived, so later
+    // settlement turns do not append duplicate rows.
+    if (runOpts.root && !runOpts.rootUnavailable && !hist.failures.length
+      && (hist.successfulMutations ?? 0) > 0 && hist.repairAttempted) {
+      const repairVerdict = (hist.turnVerdicts || []).find((v) => v.verdict === 'ok'
+        && callIdKind(v.id) === 'repairEdit');
+      const origin = (hist.resolvedFailures || []).slice().reverse().find((f) => f.reason);
+      if (repairVerdict && origin) {
+        try {
+          const landed = landingForCall(repairVerdict.id) || [];
+          const landedOp = landed.find((o) => o.kind === 'update') as Extract<Op, { kind: 'update' }> | undefined;
+          const receipt = landedOp?.hunks?.[0]?.receipt;
+          const evidence = [
+            `verdict:${repairVerdict.id}`,
+            ...(receipt ? [`receipt:${receipt.tier}${receipt.unique ? ':unique' : ''}${receipt.anchorSha ? `:${receipt.anchorSha}` : ''}`] : []),
+          ];
+          const recorded = recordCase(runOpts.root, {
+            kind: origin.kind || 'edit',
+            reason: origin.reason,
+            path: origin.path ?? undefined,
+            action: 'reread',
+            context: origin.context,
+            scope: 'path',
+            evidence,
+            reasonText: 'automatically recorded after a successful repair',
+          }, runOpts);
+          meta.repairCase = {
+            signature: recorded.value.signature,
+            scope: recorded.value.scope || 'path',
+            evidence,
+            status: 'recorded',
+          };
+        } catch (err) {
+          warnings.push(`could not record the successful repair case: ${(err as Error).message}`);
+        }
+      }
     }
     // A one-off note: it explains the next few turns, then compaction drops it.
     if ((hist.successfulMutations ?? 0) > 0 && gates.memory && opts.memory !== false) {
@@ -2119,9 +2199,38 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
       .some((c) => mutatesCall(c) && c.index > hist.lastUserIdx
         && normalizePath(String(pathOf(c.args) ?? '')) === p));
   const learnedReadFirst = learnedPolicy.readFirstPaths.map((p) => normalizePath(p));
+  const preflightPaths = [...new Set(ops.map((o) => (o.kind === 'move' ? o.from : o.path)).filter((p): p is string => !!p))]
+    .map((p) => normalizePath(p))
+    .filter((p) => rejectedInThisChat.includes(p));
+  const voiByPath = new Map<string, ReturnType<typeof preflightVoi>>();
+  for (const norm of preflightPaths) {
+    try {
+      const d = preflightVoi(norm, opts.sessionId, runOpts);
+      if (d.rejections > 0) voiByPath.set(norm, d);
+    } catch { /* no session memory: keep the configured preflight path */ }
+  }
+  if (voiByPath.size) {
+    meta.voiPreflight = [...voiByPath.values()].map((d) => ({
+      path: d.path,
+      rejections: d.rejections,
+      pFailure: `${d.pFailure.num}/${d.pFailure.den}`,
+      probability: d.probability,
+      readCost: `${d.readCost.num}/${d.readCost.den}`,
+      failureLoss: `${d.failureLoss.num}/${d.failureLoss.den}`,
+      valueOfInformation: `${d.valueOfInformation.num}/${d.valueOfInformation.den}`,
+      valueDecimal: d.valueDecimal,
+      shouldRead: d.shouldRead,
+      reason: d.reason,
+      source: d.source,
+    }));
+  }
   const wantsPreflight = !!opts.preflightRead || learnedReadFirst.length > 0 || ops.some((o) => {
     const p = o.kind === 'move' ? o.from : o.path;
-    return p != null && (rejectedInThisChat.includes(normalizePath(p)) || learnedReadFirst.includes(normalizePath(p)));
+    if (p == null) return false;
+    const norm = normalizePath(p);
+    if (learnedReadFirst.includes(norm)) return true;
+    if (!rejectedInThisChat.includes(norm)) return false;
+    return voiByPath.get(norm)?.shouldRead !== false;
   });
   if (wantsPreflight && !hist.preflightPending && ops.length) {
     const targets = [...new Set(ops.map((o) => (o.kind === 'move' ? o.from : o.path)).filter((p): p is string => !!p))];

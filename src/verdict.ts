@@ -62,6 +62,8 @@ export interface ToolVerdict {
   shape?: string;
   tier?: string;
   candidates?: number;
+  /** Recovery strategy that produced the verdict, fixed-vocabulary. */
+  strategy?: string;
 }
 
 /**

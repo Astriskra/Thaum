@@ -5,7 +5,24 @@
 
 import { hunkOld, hunkNew } from './diff-parser.js';
 import { detectProfile, scanSyntax } from './lang-profile.js';
+import { readMetrics } from './metrics.js';
+import { betaEstimate, wilsonInterval, formatRational } from './stats.js';
 import type { Op, Opts } from './types.js';
+
+/** Calibrated confidence for one review finding type from recorded feedback. */
+export interface IssueCalibration {
+  code: string;
+  samples: number;
+  successes: number;
+  failures: number;
+  /** Exact Beta posterior as `num/den`. */
+  p: string;
+  probability: number;
+  /** Wilson 95% interval over the same counts. */
+  lower: number;
+  upper: number;
+  source: 'feedback-posterior';
+}
 
 /** One finding. `path` is null for a patch-wide remark. */
 export interface ReviewIssue {
@@ -14,12 +31,58 @@ export interface ReviewIssue {
   path: string | null;
   message: string;
   line?: number;
+  calibration?: IssueCalibration;
 }
 
 export interface ReviewReport {
   ok: boolean;
   issues: ReviewIssue[];
   counts: Record<string, number>;
+  calibration?: { codes: number; samples: number; source: string };
+}
+
+/**
+ * Count `ok`/`bad` feedback rows per finding code. A caller records feedback
+ * with `reason=<finding-code>` (or `code=<finding-code>`); no paths or contents
+ * are read here, only the fixed-vocabulary ledger tags.
+ */
+export function reviewFeedbackCounts(
+  root: string | null | undefined,
+  opts: Opts = {},
+): Map<string, { ok: number; bad: number }> {
+  const out = new Map<string, { ok: number; bad: number }>();
+  if (!root) return out;
+  let rows: Array<Record<string, any>>;
+  try { rows = readMetrics(root, opts); } catch { return out; }
+  for (const row of rows) {
+    if (row?.name !== 'feedback') continue;
+    const tags = row.tags || {};
+    const code = String(tags.code ?? tags.reason ?? '').trim().toLowerCase();
+    if (!code) continue;
+    const entry = out.get(code) ?? { ok: 0, bad: 0 };
+    if (tags.ok === 'ok') entry.ok += 1;
+    else if (tags.ok === 'bad') entry.bad += 1;
+    else continue;
+    out.set(code, entry);
+  }
+  return out;
+}
+
+function calibrateIssue(code: string, counts: { ok: number; bad: number } | undefined): IssueCalibration | undefined {
+  if (!counts || counts.ok + counts.bad <= 0) return undefined;
+  const est = betaEstimate(counts.ok, counts.bad);
+  const interval = wilsonInterval(counts.ok, counts.ok + counts.bad);
+  return {
+    code,
+    samples: est.samples,
+    successes: counts.ok,
+    failures: counts.bad,
+    p: `${est.p.num}/${est.p.den}`,
+    probability: Number(formatRational(est.p, 4)),
+    lower: Math.round(interval.low * 10000) / 10000,
+    upper: Math.round(interval.high * 10000) / 10000,
+    source: 'feedback-posterior',
+  };
 }
 
 const OVERSIZED_OLD_CHARS = 8000;
@@ -130,11 +193,32 @@ export function reviewOps(ops: readonly Op[], opts: Opts = {}): ReviewReport {
     add('info', 'many-files', null, `${files.size} files in one patch; a single patch call may be preferable to many edits`);
   }
 
+  const calibrationRoot = opts.root ?? opts.projectRoot;
+  const feedback = reviewFeedbackCounts(
+    typeof calibrationRoot === 'string' && calibrationRoot ? calibrationRoot : null,
+    opts,
+  );
+  for (const issue of issues) {
+    const calibration = calibrateIssue(issue.code, feedback.get(issue.code));
+    if (calibration) issue.calibration = calibration;
+  }
+  if (issues.some((i) => i.calibration)) {
+    issues.sort((a, b) => {
+      const pa = a.calibration?.probability ?? -1;
+      const pb = b.calibration?.probability ?? -1;
+      return pb - pa;
+    });
+  }
   const errors = issues.filter((i) => i.level === 'error').length;
+  const calibratedCodes = issues.filter((i) => i.calibration).length;
+  const calibratedSamples = issues.reduce((sum, i) => sum + (i.calibration?.samples ?? 0), 0);
   return {
     ok: errors === 0,
     issues,
     counts: { files: files.size, ops: (ops || []).length, hunks, errors, warnings: issues.filter((i) => i.level === 'warn').length },
+    ...(calibratedCodes > 0
+      ? { calibration: { codes: calibratedCodes, samples: calibratedSamples, source: 'feedback-posterior' } }
+      : {}),
   };
 }
 
@@ -146,7 +230,10 @@ export function reviewText(report: ReviewReport | null | undefined): string {
   const lines = [`review: ${report.ok ? 'ok with warnings' : 'problems found'} (${report.counts.errors} error(s), ${report.counts.warnings} warning(s))`];
   for (const i of report.issues) {
     const where = i.path ? `${i.path}: ` : '';
-    lines.push(`  [${i.level}] ${i.code}: ${where}${i.message}`);
+    const calibrated = i.calibration
+      ? ` [P(real problem)=${i.calibration.probability.toFixed(2)} n=${i.calibration.samples}]`
+      : '';
+    lines.push(`  [${i.level}] ${i.code}: ${where}${i.message}${calibrated}`);
   }
   return lines.join('\n');
 }

@@ -51,6 +51,26 @@ export function compareRationals(a: Rational, b: Rational): number {
   return l < r ? -1 : l > r ? 1 : 0;
 }
 
+/** Exact rational arithmetic helpers (shared by deterministic math modules). */
+export function addR(a: Rational, b: Rational): Rational {
+  return rat(a.num * b.den + b.num * a.den, a.den * b.den);
+}
+
+export function subR(a: Rational, b: Rational): Rational {
+  return rat(a.num * b.den - b.num * a.den, a.den * b.den);
+}
+
+export function mulR(a: Rational, b: Rational): Rational {
+  return rat(a.num * b.num, a.den * b.den);
+}
+
+export function divR(a: Rational, b: Rational): Rational {
+  if (b.num === 0n) throw new Error('division by zero rational');
+  return rat(a.num * b.den, a.den * b.num);
+}
+
+export const cmpR = compareRationals;
+
 /** Exact truncating decimal expansion — deterministic on every platform. */
 export function formatRational(r: Rational, places = 4): string {
   const neg = r.num < 0n;

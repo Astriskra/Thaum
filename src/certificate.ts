@@ -20,6 +20,7 @@
 
 import { createHash } from 'node:crypto';
 import { hunkOld, hunkNew } from './diff-parser.js';
+import { isModelFreeEvidence, type EvidenceRef } from './claim.js';
 import type { Change, Hunk, Op } from './types.js';
 
 /** What one hunk does, in the edit-rule taxonomy. */
@@ -34,6 +35,11 @@ export interface AnchorProof {
   pad: number;
   /** Distance from the @@ header line, when the header supplied a prior. */
   drift: number | null;
+  /** Exact alignment posterior probability (`num/den`), when measured. */
+  probability?: string;
+  /** Resolved byte offset and length for an exact unique anchor. */
+  offset?: number;
+  length?: number;
 }
 
 /** The certificate for one hunk of an update operation. */
@@ -47,6 +53,8 @@ export interface HunkCertificate {
   /** sha256 of the newString the harness will receive. */
   newSha: string;
   anchor: AnchorProof | null;
+  /** Provenance of proof evidence attached to this hunk (must be model-free). */
+  evidence?: EvidenceRef[];
   /** True when the hunk is marked replaceAll; pinned so a plan cannot be
    * replayed as a single-occurrence edit. */
   replaceAll?: boolean;
@@ -65,6 +73,8 @@ export interface PatchCertificate {
   /** sha256 of the file content for an add/write, otherwise null. */
   contentSha: string | null;
   hunks: HunkCertificate[];
+  /** Provenance of proof evidence attached to this operation (must be model-free). */
+  evidence?: EvidenceRef[];
   /** sha256 of the canonical body below; recomputed by verifyCertificate. */
   sha256: string;
 }
@@ -138,8 +148,20 @@ function hunkCertificate(hunk: Hunk, index: number): HunkCertificate {
         unique: receipt.unique === true,
         pad: Number(receipt.pad) || 0,
         drift: receipt.drift == null ? null : Number(receipt.drift),
+        ...(typeof receipt.probability === 'string' && receipt.probability ? { probability: receipt.probability } : {}),
+        ...(Number.isFinite(receipt.offset) ? { offset: Number(receipt.offset) } : {}),
+        ...(Number.isFinite(receipt.length) ? { length: Number(receipt.length) } : {}),
       }
       : null,
+    ...(Array.isArray(receipt?.evidence)
+      ? { evidence: receipt!.evidence.filter((e) => isModelFreeEvidence(e)).map((e) => ({
+        kind: e.kind,
+        ...(e.id !== undefined ? { id: String(e.id) } : {}),
+        ...(e.digest !== undefined ? { digest: String(e.digest) } : {}),
+        ...(e.note !== undefined ? { note: String(e.note) } : {}),
+        ...(e.modelFree !== undefined ? { modelFree: e.modelFree } : {}),
+      })) }
+      : {}),
     ...(hunk.replaceAll === true ? { replaceAll: true } : {}),
     ...(hunk.atEof === true ? { atEof: true } : {}),
   };
@@ -159,6 +181,12 @@ function canonicalBody(cert: Omit<PatchCertificate, 'sha256'> | PatchCertificate
     kind: cert.kind,
     rules: cert.rules,
     contentSha: cert.contentSha,
+    ...(Array.isArray(cert.evidence) ? {
+      evidence: cert.evidence.map((e) => [
+        e.kind, e.id ?? null, e.digest ?? null, e.note ?? null,
+        e.modelFree === undefined ? null : e.modelFree, e.modelSha ?? null,
+      ]),
+    } : {}),
     hunks: (cert.hunks || []).map((h) => ({
       index: h.index,
       rule: h.rule,
@@ -166,7 +194,19 @@ function canonicalBody(cert: Omit<PatchCertificate, 'sha256'> | PatchCertificate
       newLines: h.newLines,
       oldSha: h.oldSha,
       newSha: h.newSha,
-      anchor: h.anchor ? [h.anchor.tier, h.anchor.unique, h.anchor.pad, h.anchor.drift] : null,
+      anchor: h.anchor ? [
+        h.anchor.tier, h.anchor.unique, h.anchor.pad, h.anchor.drift,
+        ...(h.anchor.probability ? [h.anchor.probability] : []),
+        ...(Number.isFinite(h.anchor.offset) || Number.isFinite(h.anchor.length)
+          ? [{ offset: h.anchor.offset ?? null, length: h.anchor.length ?? null }]
+          : []),
+      ] : null,
+      ...(Array.isArray(h.evidence) ? {
+        evidence: h.evidence.map((e) => [
+          e.kind, e.id ?? null, e.digest ?? null, e.note ?? null,
+          e.modelFree === undefined ? null : e.modelFree, e.modelSha ?? null,
+        ]),
+      } : {}),
       ...(h.replaceAll === true ? { ra: true } : {}),
       ...(h.atEof === true ? { eof: true } : {}),
     })),
@@ -228,9 +268,52 @@ export function verifyCertificate(cert: unknown): CertificateCheck {
   if (expected !== c.sha256) {
     return { ok: false, index, reason: 'sha256 does not match the certificate body' };
   }
+  if (c.evidence !== undefined) {
+    if (!Array.isArray(c.evidence)) {
+      return { ok: false, index, reason: 'certificate evidence must be an array' };
+    }
+    const bad = c.evidence.find((e) => !e || typeof e !== 'object' || typeof e.kind !== 'string' || !isModelFreeEvidence(e));
+    if (bad) {
+      return { ok: false, index, reason: `certificate contains model-dependent evidence (${String((bad as any)?.kind || 'unknown')}); a proof chain must be model-free` };
+    }
+  }
   for (const h of c.hunks) {
     if (!h || typeof h.oldSha !== 'string' || typeof h.newSha !== 'string') {
       return { ok: false, index, reason: 'hunk certificate is missing its text hashes' };
+    }
+    if (h.evidence !== undefined) {
+      if (!Array.isArray(h.evidence)) {
+        return { ok: false, index, reason: 'hunk certificate evidence must be an array' };
+      }
+      const bad = h.evidence.find((e) => !e || typeof e !== 'object' || typeof e.kind !== 'string' || !isModelFreeEvidence(e));
+      if (bad) {
+        return { ok: false, index, reason: `certificate contains model-dependent evidence (${String((bad as any)?.kind || 'unknown')}); a proof chain must be model-free` };
+      }
+    }
+  }
+  // Semantic invariants: do not trust the builder's own body shape even when
+  // the hash covers it. A certificate whose rules contradict its hunks is not
+  // a certificate for any operation this engine knows how to emit.
+  if (c.kind === 'update') {
+    const derived = [...new Set(c.hunks.map((h) => h.rule))].sort();
+    const declared = [...new Set(c.rules)].sort();
+    if (JSON.stringify(derived) !== JSON.stringify(declared)) {
+      return { ok: false, index, reason: 'rules do not match hunk rules' };
+    }
+    if (c.rules.length === 0 && c.hunks.length === 0) {
+      return { ok: false, index, reason: 'update certificate has no hunks' };
+    }
+  } else if (c.kind === 'add' || c.kind === 'write') {
+    if (c.rules.length !== 1 || c.rules[0] !== 'insert' || c.contentSha == null) {
+      return { ok: false, index, reason: `${c.kind} certificate must carry one insert rule and content hash` };
+    }
+  } else if (c.kind === 'delete') {
+    if (c.rules.length !== 1 || c.rules[0] !== 'delete' || c.hunks.length) {
+      return { ok: false, index, reason: 'delete certificate must carry one delete rule and no hunks' };
+    }
+  } else if (c.kind === 'move') {
+    if (c.rules.length || c.hunks.length) {
+      return { ok: false, index, reason: 'move certificate must carry no rules or hunks' };
     }
   }
   return { ok: true, index };

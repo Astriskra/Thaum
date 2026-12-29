@@ -28,6 +28,7 @@ import {
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { config } from './config.js';
+import { writeJournalEcc } from './journal-ecc.js';
 
 /** The directory holding the journal, backups and index for one repo root. */
 export function journalDir(root: string): string {
@@ -309,6 +310,7 @@ export function appendJournal(root: string, entry: Record<string, unknown>, prev
     rotate(root);
     writeHead(root, { ...next, active: 0 });
   }
+  try { writeJournalEcc(root); } catch { /* parity metadata is best-effort on append; audit --repair reports absence */ }
   return hash;
 }
 
