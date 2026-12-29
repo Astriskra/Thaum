@@ -16,6 +16,12 @@ import {
   rat, compareRationals, formatRational, type Rational,
 } from './posterior.js';
 
+export {
+  calibrationReport, properScores, activeQuestions, chooseBestQuestion, bayesUpdate,
+  type CalibrationReport, type Forecast, type QuestionModel, type QuestionGain,
+  type ActiveQuestionResult,
+} from './calibration.js';
+
 export interface VoiCosts {
   readCost: Rational;
   failureLoss: Rational;

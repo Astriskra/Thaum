@@ -58,6 +58,8 @@ export interface FeedbackContext {
   attempted?: boolean;
 }
 
+import { diagnoseFailure, type FailureDiagnosis } from './diagnosis.js';
+
 export interface FailureInsight {
   reason: string;
   /** The path the rejected call named, when it named one. */
@@ -76,6 +78,8 @@ export interface FailureInsight {
    * evidence. Truthful: it describes the decision, not a retry that did not run.
    */
   rationale: string;
+  /** Exact probabilistic cause posterior and best active diagnostic question. */
+  probabilistic?: FailureDiagnosis;
 }
 
 const trim = (text: unknown, max = 300): string => {
@@ -160,6 +164,23 @@ export function analyzeFailure(failure: FeedbackFailure, ctx: FeedbackContext = 
   let count: number | null = null;
   let suggestedPath: string | null = null;
 
+  // Probabilistic diagnosis is advisory evidence attached after the symbolic
+  // action is fixed; it never changes the deterministic recovery choice.
+  const finish = (out: FailureInsight): FailureInsight => ({
+    ...out,
+    probabilistic: diagnoseFailure({
+      reason: out.reason,
+      guidance: out.guidance,
+      count: out.count,
+      suggestedPath: out.suggestedPath,
+      tried: out.tried,
+      action: out.action,
+      canRead: ctx.canRead,
+      canAsk: ctx.canAsk,
+      replaceAll: ctx.replaceAll,
+    }),
+  });
+
   if (!said) {
     rationale = 'the harness rejected the call without saying why, so there is nothing specific to act on; I report it rather than retrying blindly.';
   } else if (IDENTICAL_RE.test(said)) {
@@ -202,7 +223,7 @@ export function analyzeFailure(failure: FeedbackFailure, ctx: FeedbackContext = 
   // Without a read tool the engine cannot re-read the file, so a recovery that
   // depends on that must not be claimed; the report says why instead.
   if (ctx.canRead === false && (action === 'reread' || action === 'ask' || action === 'replace-all' || action === 'fix-path')) {
-    return {
+    return finish({
       ...base,
       reason,
       action: 'none',
@@ -210,7 +231,7 @@ export function analyzeFailure(failure: FeedbackFailure, ctx: FeedbackContext = 
       suggestedPath,
       tried: false,
       rationale: 'there is no read tool exposed by the harness, so I cannot re-read the file to repair this; re-send the change with more context or read the file yourself.',
-    };
+    });
   }
 
   // A retry that already ran and was rejected again is not repeated.
@@ -218,7 +239,7 @@ export function analyzeFailure(failure: FeedbackFailure, ctx: FeedbackContext = 
     const retried = action === 'fix-path'
       ? 'I already tried the path the harness named and the harness rejected the edit there too'
       : 'I already re-read the file and re-emitted the edit from its current bytes, and the harness rejected it again';
-    return {
+    return finish({
       ...base,
       reason,
       action: 'none',
@@ -226,10 +247,10 @@ export function analyzeFailure(failure: FeedbackFailure, ctx: FeedbackContext = 
       suggestedPath,
       tried: true,
       rationale: `${retried}, so I report it instead of looping.`,
-    };
+    });
   }
 
-  return { ...base, reason, action, count, suggestedPath, rationale };
+  return finish({ ...base, reason, action, count, suggestedPath, rationale });
 }
 
 /** Reason about every rejected call in the turn, in order. */

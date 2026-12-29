@@ -25,6 +25,7 @@ import {
   type CallSiteHit,
 } from './code-intel.js';
 import type { Hunk, Op, Opts, Question } from './types.js';
+import { rat, subR, mulR, formatRational, type Rational } from './posterior.js';
 
 export interface ApiCallSite {
   file: string;
@@ -40,6 +41,10 @@ export interface ApiCallSite {
   transitiveCallers?: number;
   centrality?: number;
   rankReason?: string;
+  /** Exact rational probability that this call site is affected, as `num/den`. */
+  impactProbability?: string;
+  impactProbabilityDecimal?: number;
+  probabilityReason?: string;
 }
 
 export interface ApiChange {
@@ -393,10 +398,33 @@ function toApiCallSite(hit: CallSiteHit): ApiCallSite {
  * many transitive callers (and many direct callers) is more likely to turn a
  * signature change into a real breakage than an isolated leaf call.
  */
+function directBreakProbability(change: ApiChange): { p: Rational; reason: string } {
+  switch (change.kind) {
+    case 'api-removed':
+      return { p: rat(9n, 10n), reason: 'api-removed direct break P=9/10' };
+    case 'api-renamed':
+      return { p: rat(3n, 4n), reason: 'api-renamed direct break P=3/4' };
+    case 'type-changed':
+      return { p: rat(3n, 5n), reason: 'type-changed direct break P=3/5' };
+    case 'signature-changed': {
+      if (change.breaking) {
+        const p = change.removedParams.length ? rat(4n, 5n) : rat(7n, 10n);
+        return { p, reason: `breaking signature change P=${p.num}/${p.den}` };
+      }
+      const requiredAdded = change.addedParams.some((p) => p.required);
+      const p = requiredAdded ? rat(3n, 5n) : rat(1n, 4n);
+      return { p, reason: `non-breaking signature change P=${p.num}/${p.den}` };
+    }
+    default:
+      return { p: rat(1n, 2n), reason: 'generic API change P=1/2' };
+  }
+}
+
 function callSiteImpactRanking(
   index: CodeIndex,
   hits: readonly CallSiteHit[],
-): Map<CallSiteHit, { score: number; transitive: number; centrality: number; reason: string }> {
+  direct: Rational = rat(1n, 2n),
+): Map<CallSiteHit, { score: number; transitive: number; centrality: number; reason: string; probability: Rational; probabilityReason: string }> {
   const incoming = new Map<string, Set<string>>();
   const outgoing = new Map<string, Set<string>>();
   for (const ref of ((index as any).refs || []) as Array<Record<string, any>>) {
@@ -410,10 +438,10 @@ function callSiteImpactRanking(
     if (!out) { out = new Set(); outgoing.set(from, out); }
     out.add(to);
   }
-  const result = new Map<CallSiteHit, { score: number; transitive: number; centrality: number; reason: string }>();
+  const result = new Map<CallSiteHit, { score: number; transitive: number; centrality: number; reason: string; probability: Rational; probabilityReason: string }>();
   for (const hit of hits) {
     const key = hit.callerId || `module:${hit.file}`;
-    const seen = new Set<string>([key]);
+    const seen = new Map<string, number>([[key, 0]]);
     const queue: Array<{ id: string; depth: number }> = [{ id: key, depth: 0 }];
     let transitive = 0;
     while (queue.length && transitive < 200) {
@@ -421,7 +449,7 @@ function callSiteImpactRanking(
       if (cur.depth >= 6) continue;
       for (const parent of incoming.get(cur.id) ?? []) {
         if (seen.has(parent)) continue;
-        seen.add(parent);
+        seen.set(parent, cur.depth + 1);
         transitive += 1;
         queue.push({ id: parent, depth: cur.depth + 1 });
       }
@@ -429,11 +457,27 @@ function callSiteImpactRanking(
     const centrality = incoming.get(key)?.size ?? 0;
     const outDegree = outgoing.get(key)?.size ?? 0;
     const score = transitive * 4 + centrality * 2 + outDegree + (hit.callerName ? 1 : 0);
+    // Noisy-or over unique ancestor callers: each depth-d ancestor transmits
+    // impact with probability 2^-d. Exact rational arithmetic, independent paths
+    // are an explicit modelling assumption (advisory, never a proof).
+    let survive = rat(1n, 1n);
+    let ancestors = 0;
+    for (const [id, depth] of seen) {
+      if (id === key || depth <= 0) continue;
+      ancestors += 1;
+      const pDepth = rat(1n, 1n << BigInt(Math.min(depth, 16)));
+      survive = mulR(survive, subR(rat(1n, 1n), pDepth));
+    }
+    const transitiveProb = subR(rat(1n, 1n), survive);
+    const combined = subR(rat(1n, 1n), mulR(subR(rat(1n, 1n), direct), subR(rat(1n, 1n), transitiveProb)));
+    const probability = combined.num < 0n ? rat(0n, 1n) : combined.num > combined.den ? rat(1n, 1n) : combined;
     result.set(hit, {
       score,
       transitive,
       centrality,
       reason: `transitive callers=${transitive}, direct callers=${centrality}, outgoing calls=${outDegree}`,
+      probability,
+      probabilityReason: `direct ${formatRational(direct, 4)} noisy-or transitive ${formatRational(transitiveProb, 4)} over ${ancestors} ancestor(s)`,
     });
   }
   return result;
@@ -619,7 +663,8 @@ export function analyzeApiImpact(ops: readonly Op[], opts: Opts = {}): ApiImpact
       for (const pending of pendingSites) {
         const hits = findCallSitesForDeclaration(index, pending.file, pending.name, pending.key)
           .filter((h) => !isCallSiteEdited(h.file, h.line, edits));
-        const ranked = callSiteImpactRanking(index, hits);
+        const direct = directBreakProbability(pending.change);
+        const ranked = callSiteImpactRanking(index, hits, direct.p);
         pending.change.callSites = hits.map((hit) => {
           const impact = ranked.get(hit);
           return {
@@ -630,6 +675,9 @@ export function analyzeApiImpact(ops: readonly Op[], opts: Opts = {}): ApiImpact
               transitiveCallers: impact.transitive,
               centrality: impact.centrality,
               rankReason: impact.reason,
+              impactProbability: `${impact.probability.num}/${impact.probability.den}`,
+              impactProbabilityDecimal: Number(formatRational(impact.probability, 6)),
+              probabilityReason: `${direct.reason}; ${impact.probabilityReason}`,
             } : {}),
           };
         }).sort((a, b) => (b.impactScore ?? 0) - (a.impactScore ?? 0)

@@ -21,7 +21,7 @@ import { join, resolve } from 'node:path';
 import { hunkOld } from './diff-parser.js';
 import { locate } from './anchors.js';
 import { stripHarnessRef } from './normalize.js';
-import { rankByPosterior, entropyBits, distributionFromCounts, rat, compareRationals } from './stats.js';
+import { rankByPosterior, entropyBits, distributionFromCounts, rat, compareRationals, formatRational, type Rational } from './stats.js';
 import { chooseReading, type ReadingScore } from './codelength.js';
 import type {
   Candidate, Change, Hunk, Op, Opts, Question, QuestionOption, Run, ScanResult, Scope,
@@ -535,6 +535,58 @@ function rankedCandidates<T extends { path: string; tier?: string; count?: numbe
 export function candidateEntropyBits(list: readonly { path: string; tier?: string; count?: number }[]): number {
   if (list.length < 2) return 0;
   return entropyBits(list.map(candidateWeight));
+}
+
+export interface CandidatePosteriorRow<T> {
+  item: T;
+  path: string;
+  p: Rational;
+  probability: number;
+  weight: Rational;
+}
+
+export interface CandidatePosterior<T> {
+  ok: boolean;
+  rows: CandidatePosteriorRow<T>[];
+  entropyBits: number;
+  top?: CandidatePosteriorRow<T>;
+  topConfidence?: Rational;
+  topProbability?: number;
+  explanation: string;
+}
+
+/**
+ * Exact posterior distribution over ambiguous candidate files from their
+ * tier/count weights. Advisory confidence for resolution/questions; the
+ * deterministic candidate order and tie-to-question behaviour are unchanged.
+ */
+export function candidatePosterior<T extends { path: string; tier?: string; count?: number }>(
+  list: readonly T[],
+): CandidatePosterior<T> {
+  if (!list.length) {
+    return { ok: false, rows: [], entropyBits: 0, explanation: 'no candidates to score' };
+  }
+  const weights = list.map(candidateWeight);
+  const probs = distributionFromCounts(weights.map((w) => w.num));
+  const rows: CandidatePosteriorRow<T>[] = list.map((item, i) => {
+    const p = probs[i] ?? rat(0n, 1n);
+    return {
+      item, path: item.path, p, probability: Number(formatRational(p, 6)), weight: weights[i]!,
+    };
+  }).sort((a, b) => compareRationals(b.p, a.p) || a.path.localeCompare(b.path));
+  const top = rows[0];
+  const entropy = entropyBits(weights);
+  const topConfidence = rows.length === 1 ? rat(1n, 1n) : (rows.filter((r) => compareRationals(r.p, top!.p) === 0).length > 1 ? top!.p : top!.p);
+  return {
+    ok: true,
+    rows,
+    entropyBits: entropy,
+    ...(top ? { top } : {}),
+    ...(top ? { topConfidence, topProbability: top.probability } : {}),
+    explanation: top
+      ? `top path ${top.path} P=${formatRational(top.p, 4)}; entropy=${entropy.toFixed(4)} bits over ${rows.length} candidate(s)`
+      : 'no candidates to score',
+  };
 }
 
 /**

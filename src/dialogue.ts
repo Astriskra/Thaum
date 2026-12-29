@@ -15,6 +15,10 @@
 
 import type { SemanticFrame } from './semantic.js';
 import { requestPhaseOf } from './turn-phase.js';
+import {
+  hmmForward, hmmSmooth, hmmViterbi, hmmPredictNext,
+  type HmmModel, type DistributionEntry,
+} from './hmm.js';
 
 export type DialoguePhase = 'idle' | 'clarifying' | 'editing' | 'done' | 'blocked';
 
@@ -196,19 +200,133 @@ export function discourseContext(session = 'default'): {
   lastIntent: string;
   lastTargets: string[];
   lastQuestion?: { headers: string[]; options: string[] };
+  /** Advisory HMM belief over the latent conversational mode. */
+  belief?: DialogueBelief;
 } {
   const key = session || 'default';
   const state = dialogueState(key);
+  const belief = dialogueBelief(key);
   return {
     sessionId: key,
     turn: state.turn,
     lastIntent: state.lastIntent,
     lastTargets: state.lastTargets,
     ...(state.lastQuestion ? { lastQuestion: state.lastQuestion } : {}),
+    ...(belief.ok ? { belief } : {}),
   };
 }
 
 /** Event log size, for diagnostics and tests. */
 export function dialogueEventCount(session = 'default'): number {
   return dialogueEvents(session || 'default').length;
+}
+
+/** Fixed rational HMM over latent user conversational mode. */
+export const DIALOGUE_HMM: HmmModel = {
+  name: 'dialogue-intent-hmm-v1',
+  states: ['edit', 'clarify', 'question', 'chat'],
+  observations: ['edit', 'ask', 'question', 'chat'],
+  initial: { edit: '1/4', clarify: '1/4', question: '1/4', chat: '1/4' },
+  transition: {
+    edit: { edit: '7/10', clarify: '1/10', question: '3/20', chat: '1/20' },
+    clarify: { clarify: '3/5', edit: '1/5', question: '1/10', chat: '1/10' },
+    question: { edit: '3/20', clarify: '1/20', question: '7/10', chat: '1/10' },
+    chat: { edit: '3/20', clarify: '1/20', question: '1/5', chat: '3/5' },
+  },
+  emission: {
+    edit: { edit: '4/5', ask: '1/10', question: '1/20', chat: '1/20' },
+    clarify: { edit: '1/20', ask: '7/10', question: '1/5', chat: '1/20' },
+    question: { edit: '1/20', ask: '1/10', question: '4/5', chat: '1/20' },
+    chat: { edit: '1/20', ask: '1/20', question: '1/10', chat: '4/5' },
+  },
+};
+
+/** Map a recorded decision to the HMM observation vocabulary. */
+export function dialogueObservation(event: DialogueEvent): string {
+  const d = event.decision;
+  if (d.outcome === 'ask' || d.question || /ask/i.test(String(d.format || ''))) return 'ask';
+  if (d.mode === 'tools' || Number(d.ops) > 0) return 'edit';
+  if (['reaction', 'greeting', 'unknown', 'chat', 'smalltalk'].includes(String(d.intent || '').toLowerCase())) return 'chat';
+  return 'question';
+}
+
+export interface JsonDistributionEntry {
+  /** Exact probability as `num/den` (JSON-safe). */
+  p: string;
+  probability: number;
+}
+
+function jsonDistribution(dist: Record<string, DistributionEntry> | undefined): Record<string, JsonDistributionEntry> | undefined {
+  if (!dist) return undefined;
+  const out: Record<string, JsonDistributionEntry> = {};
+  for (const [state, entry] of Object.entries(dist)) {
+    out[state] = { p: `${entry.p.num}/${entry.p.den}`, probability: entry.probability };
+  }
+  return out;
+}
+
+export interface DialogueBelief {
+  ok: boolean;
+  session: string;
+  model: string;
+  observations: string[];
+  /** Current filtering posterior P(state_t | observations). */
+  distribution?: Record<string, JsonDistributionEntry>;
+  smoothed?: Array<{ t: number; observation: string; distribution: Record<string, JsonDistributionEntry> }>;
+  viterbiPath?: string[];
+  nextState?: string;
+  nextStateDistribution?: Record<string, JsonDistributionEntry>;
+  nextObservation?: Record<string, JsonDistributionEntry>;
+  topState?: string;
+  confidence?: string;
+  entropyBits?: number;
+  reason?: string;
+  explanation: string;
+}
+
+/**
+ * Exact probabilistic belief over the session's latent conversational mode.
+ * It is advisory evidence about what the user is likely doing next; symbolic
+ * routing and proofs are unchanged.
+ */
+export function dialogueBelief(session = 'default'): DialogueBelief {
+  const key = session || 'default';
+  const events = dialogueEvents(key);
+  const observations = events.slice(-32).map(dialogueObservation);
+  const forward = hmmForward(DIALOGUE_HMM, observations);
+  if (!forward.ok) {
+    return {
+      ok: false, session: key, model: DIALOGUE_HMM.name || 'dialogue-intent-hmm-v1',
+      observations, reason: forward.reason || 'forward filtering failed',
+      explanation: `dialogue belief unavailable: ${forward.reason || 'forward filtering failed'}`,
+    };
+  }
+  const smooth = hmmSmooth(DIALOGUE_HMM, observations);
+  const vit = hmmViterbi(DIALOGUE_HMM, observations);
+  const predict = hmmPredictNext(DIALOGUE_HMM, observations);
+  const top = forward.state || 'unknown';
+  const confidence = forward.confidence ? `${forward.confidence.num}/${forward.confidence.den}` : '0/1';
+  const jsonDist = jsonDistribution(forward.distribution);
+  return {
+    ok: true,
+    session: key,
+    model: DIALOGUE_HMM.name || 'dialogue-intent-hmm-v1',
+    observations,
+    ...(jsonDist ? { distribution: jsonDist } : {}),
+    ...(smooth.smoothed ? {
+      smoothed: smooth.smoothed.map((step) => ({
+        t: step.t, observation: step.observation, distribution: jsonDistribution(step.distribution)!,
+      })),
+    } : {}),
+    ...(vit.ok && vit.path ? { viterbiPath: vit.path } : {}),
+    ...(predict.ok ? {
+      ...(predict.nextState ? { nextState: predict.nextState } : {}),
+      ...(predict.stateDistribution ? { nextStateDistribution: jsonDistribution(predict.stateDistribution) } : {}),
+      ...(predict.nextObservation ? { nextObservation: jsonDistribution(predict.nextObservation) } : {}),
+      ...(predict.entropyBits != null ? { entropyBits: predict.entropyBits } : {}),
+    } : {}),
+    topState: top,
+    confidence,
+    explanation: `HMM ${DIALOGUE_HMM.name}: top state ${top} (${confidence}) over ${observations.length} observation(s); next likely state ${predict.nextState || 'unknown'}`,
+  };
 }
