@@ -118,7 +118,7 @@ const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-API-Key, X-Symbolic-Prefer, X-Symbolic-Preflight, X-Symbolic-Verify, X-Symbolic-Root, X-Symbolic-Feedback, X-Request-Id',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Expose-Headers': 'X-Symbolic-In-Tokens, X-Symbolic-Out-Tokens, X-Symbolic-Ops, X-Symbolic-Format, X-Symbolic-Phase, X-Symbolic-Strategy, X-Symbolic-Warnings, X-Symbolic-Warning-Details, X-Symbolic-Duration-Ms, X-Symbolic-Receipts, X-Symbolic-Certificates, X-Symbolic-Certificate-Digest, X-Symbolic-Variant, X-Symbolic-Context-Used, X-Symbolic-Context-Limit, X-Symbolic-Context-Percent, X-Symbolic-Context-Remaining, X-Symbolic-Context-Source, X-Symbolic-Context-Accuracy, X-Symbolic-Max-Output, X-Symbolic-Posterior, X-Request-Id',
+  'Access-Control-Expose-Headers': 'X-Symbolic-In-Tokens, X-Symbolic-Out-Tokens, X-Symbolic-Tokens-Counted, X-Symbolic-Ops, X-Symbolic-Format, X-Symbolic-Phase, X-Symbolic-Strategy, X-Symbolic-Warnings, X-Symbolic-Warning-Details, X-Symbolic-Duration-Ms, X-Symbolic-Receipts, X-Symbolic-Certificates, X-Symbolic-Certificate-Digest, X-Symbolic-Variant, X-Symbolic-Context-Used, X-Symbolic-Context-Limit, X-Symbolic-Context-Percent, X-Symbolic-Context-Remaining, X-Symbolic-Context-Source, X-Symbolic-Context-Accuracy, X-Symbolic-Max-Output, X-Symbolic-Posterior, X-Request-Id',
 };
 
 // Used by the /parse debugging endpoint when no tool schema is supplied.
@@ -577,12 +577,30 @@ function record(
   stats.durations.maxMs = Math.max(stats.durations.maxMs, ms);
 }
 
+/**
+ * Human-facing token usage for logs. Canned/unmeasured turns never counted
+ * tokens, so printing `in~0` would look like a measured zero; say `skip`.
+ */
+export function tokenLogText(meta: {
+  inTokens?: number; outTokens?: number; tokensMeaningful?: boolean; canned?: boolean;
+}): string {
+  const counted = meta.tokensMeaningful !== false && meta.canned !== true;
+  return counted ? `in~${meta.inTokens ?? 0} out~${meta.outTokens ?? 0}` : 'in~skip out~skip';
+}
+
+/** True when the response's token numbers were actually measured/counted. */
+function tokensCounted(meta: Decision['meta']): boolean {
+  return meta.tokensMeaningful !== false && meta.canned !== true;
+}
+
 function symbolicHeaders(result: Decision, requestId: string, ms: number): Record<string, string> {
+  const counted = tokensCounted(result.meta);
   const headers: Record<string, string> = {
     'X-Request-Id': requestId,
     'X-Symbolic-Duration-Ms': String(ms),
-    'X-Symbolic-In-Tokens': String(result.meta.inTokens),
-    'X-Symbolic-Out-Tokens': String(result.meta.outTokens),
+    'X-Symbolic-In-Tokens': counted ? String(result.meta.inTokens) : 'skip',
+    'X-Symbolic-Out-Tokens': counted ? String(result.meta.outTokens) : 'skip',
+    'X-Symbolic-Tokens-Counted': counted ? '1' : '0',
     'X-Symbolic-Ops': String(result.meta.ops || 0),
     'X-Symbolic-Format': String(result.meta.format || 'unknown'),
     'X-Symbolic-Phase': String(result.meta.phase || 'unknown'),
@@ -623,7 +641,7 @@ function logLine(cfg: Opts, entry: Record<string, any>): void {
     return;
   }
   console.log(logText('info', `${entry.route} · fmt=${entry.format} · ops=${entry.ops} · calls=${entry.calls} `
-    + `· in~${entry.inTokens} out~${entry.outTokens} · ${entry.ms}ms`
+    + `· ${tokenLogText(entry)} · ${entry.ms}ms`
     + (entry.warningCount ? ` · warn=${entry.warningCount}` : '')));
   for (const w of entry.warnings || []) writeLog('warn', w);
 }
@@ -964,6 +982,8 @@ async function handle(
       calls: result.toolCalls.length,
       inTokens: result.meta.inTokens,
       outTokens: result.meta.outTokens,
+      tokensMeaningful: result.meta.tokensMeaningful,
+      canned: result.meta.canned,
       ms,
       warningCount: result.meta.warnings?.length || 0,
       warnings: result.meta.warnings,

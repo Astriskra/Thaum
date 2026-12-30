@@ -9,6 +9,7 @@ import { parseReaction, isKeyboardMash } from '../src/reactions.js';
 import { decide } from '../src/respond.js';
 import { inputClassOf } from '../src/input-class.js';
 import { parseIntent, HELP } from '../src/intents.js';
+import { tokenLogText } from '../src/server.js';
 import { resetDialogue } from '../src/dialogue.js';
 import { resetPending } from '../src/pending.js';
 import { resetHistory } from '../src/history.js';
@@ -98,6 +99,22 @@ test('apology and keyboard mashing take the canned zero-token fast path, never H
 
 test('apology and keyboard mashing replies are state-aware and short after help or failure', () => {
   reset();
+  const standaloneApology = ask('sorry', [], { sessionId: 'sorry-alone' });
+  assert.equal(standaloneApology.meta.format, 'nl:reaction');
+  assert.equal(standaloneApology.meta.inTokens, 0);
+  assert.match(standaloneApology.text, /Sorry for what|what happened/i);
+  assert.doesNotMatch(standaloneApology.text, /No need to apologize|No worries|All good/i,
+    'without a known reason, do not absolve the user unprompted');
+
+  reset();
+  const standaloneZh = ask('抱歉', [], { sessionId: 'sorry-zh-alone' });
+  assert.equal(standaloneZh.meta.format, 'nl:reaction');
+  assert.equal(standaloneZh.meta.inTokens, 0);
+  assert.match(standaloneZh.text, /为什么|怎么了|什么|怎么/);
+  assert.doesNotMatch(standaloneZh.text, /^(?:没事|没关系|不用道歉)/,
+    'Chinese standalone apology asks why instead of forgiving by default');
+
+  reset();
   const afterHelp = ask('sorry', [{ role: 'assistant', content: HELP }], { sessionId: 'sorry-help' });
   assert.equal(afterHelp.meta.format, 'nl:reaction');
   assert.equal(afterHelp.meta.inTokens, 0);
@@ -122,4 +139,10 @@ test('apology and keyboard mashing replies are state-aware and short after help 
   const undo = ask('sorry, undo', [], { sessionId: 'sorry-undo' });
   assert.notEqual(undo.meta.intent, 'reaction');
   assert.equal(undo.meta.format === 'nl:reaction', false);
+});
+
+test('unmeasured canned responses report skip tokens rather than a measured zero', () => {
+  assert.equal(tokenLogText({ inTokens: 0, outTokens: 0, tokensMeaningful: false, canned: true }), 'in~skip out~skip');
+  assert.equal(tokenLogText({ inTokens: 0, outTokens: 0, canned: true }), 'in~skip out~skip');
+  assert.equal(tokenLogText({ inTokens: 12, outTokens: 4, tokensMeaningful: true }), 'in~12 out~4');
 });

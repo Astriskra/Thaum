@@ -555,8 +555,10 @@ function englishReply(value: ReactionValue, ctx: ReactionContext): string {
       if (ctx.previousAct === 'help') return pickIntensity(tier, 'No worries — that was a lot.', 'No worries. That was a wall of text.', 'No need to apologize — that was a lot to read.');
       if (ctx.previousAct === 'fallback') return pickIntensity(tier, 'All good.', 'All good — I missed that one.', 'All good — that miss was on me.');
       if (ctx.previousAct === 'edit-failure') return pickIntensity(tier, 'No need to apologize. Want me to retry?', 'All good — want me to retry or unpack the failure?', 'Please don\'t apologize — want me to retry or unpack it?');
+      if (ctx.previousAct === 'edit-success') return pickIntensity(tier, 'No need — it landed fine.', 'All good — it landed fine.', 'No need to apologize — the edit landed fine.');
       if (ctx.previousAct === 'question') return pickIntensity(tier, 'No worries — take your time.', 'No worries. Your call.', 'All good — take your time.');
-      return pickIntensity(tier, 'No need to apologize.', 'No worries.', 'All good — no need to apologize.');
+      if (ctx.previousAct === 'explanation') return pickIntensity(tier, 'No need — what do you need?', 'No need to apologize — what do you need?', 'No need to apologize — what can I help with?');
+      return pickIntensity(tier, 'Sorry for what?', 'Sorry for what — did something go wrong?', 'Sorry for what? Tell me what happened and I will look.');
     }
     case 'mash': {
       if (ctx.previousAct === 'help') return pickIntensity(tier, 'Looks like a keyboard slip. Name one command and I will keep it short.', 'Keyboard slip? Name one command and I will keep it short.', 'Looks like a keyboard slip — tell me the one command you want.');
@@ -627,7 +629,10 @@ function chineseReply(value: ReactionValue, ctx: ReactionContext): string {
       if (ctx.previousAct === 'help') return pickIntensity(tier, '没事，刚才确实太长了。', '没关系，刚才是一大段。', '不用道歉，刚才确实太长了。');
       if (ctx.previousAct === 'fallback') return pickIntensity(tier, '没事。', '没关系，刚才没接住。', '没事，刚才是我没认出。');
       if (ctx.previousAct === 'edit-failure') return pickIntensity(tier, '不用道歉。要我重试吗？', '没事，要我重试还是拆开说失败原因？', '别道歉，要我重试还是讲清楚哪里失败？');
-      return pickIntensity(tier, '没事。', '没关系。', '不用道歉。');
+      if (ctx.previousAct === 'edit-success') return pickIntensity(tier, '不用，顺利改好了。', '没事，改动已经落地了。', '不用道歉，这次改得很顺。');
+      if (ctx.previousAct === 'question') return pickIntensity(tier, '没关系，慢慢来。', '没事，你慢慢说。', '不用道歉，慢慢来。');
+      if (ctx.previousAct === 'explanation') return pickIntensity(tier, '不用，需要我做什么？', '不用道歉，你想让我做什么？', '不用道歉，需要我帮什么？');
+      return pickIntensity(tier, '怎么突然道歉？', '为什么道歉——出什么事了吗？', '怎么突然道歉？告诉我发生了什么，我看看。');
     }
     case 'mash': {
       if (ctx.previousAct === 'help') return pickIntensity(tier, '看起来是键盘滑了一下。说一个命令，我简短讲。', '乱敲了？说一个命令名，我简短说。', '像是键盘乱敲——说你想用的那个命令就行。');
