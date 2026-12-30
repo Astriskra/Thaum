@@ -15,6 +15,9 @@ import { readMetrics } from './metrics.js';
 import { betaEstimate, formatRational, compareRationals, rat } from './stats.js';
 import { gittinsIndex, gittinsIntervalsOverlap } from './gittins.js';
 import { loadBehavior } from './behavior-store.js';
+import { posteriorMeanWeights } from './expert.js';
+import { binaryFailureConformal } from './conformal.js';
+import { evaluateStrategyRules } from './decision-list.js';
 import type { Opts } from './types.js';
 
 export interface CaseContext {
@@ -103,6 +106,11 @@ export interface RepairStrategyEstimate {
   rankReason?: string;
   behaviorStrength?: string;
   behaviorChosen?: boolean;
+  expertWeight?: string;
+  expertChosen?: boolean;
+  conformalFailurePValue?: string;
+  strategyRule?: { id: string; action: string; when: Record<string, string>; precision: string; bayesFactor: string; mdlGainBits: number };
+  strategyRuleChosen?: boolean;
 }
 
 function strategyActions(reason: string): string[] {
@@ -213,8 +221,36 @@ export function rankedRepairStrategies(
       overlaps: false,
       mean: est.p,
       bStrength: rat(0n, 1n),
+      eWeight: rat(0n, 1n),
+      expertWeight: '0/1',
+      expertChosen: false,
+      conformalFailurePValue: '1/1',
+      strategyRuleChosen: false,
+      strategyRule: undefined as RepairStrategyEstimate['strategyRule'],
     };
   });
+  const expert = posteriorMeanWeights(Object.fromEntries(
+    rows.map((r) => [r.action, { successes: r.successes, failures: r.failures }]),
+  ));
+  const topExpert = expert.rows[0]?.expert;
+  const ruleContext = { ...(failure.context || {}), kind: failure.kind, reason: failure.reason };
+  const ruleEval = evaluateStrategyRules(root, ruleContext, opts, now);
+  const preferredRule = ruleEval.preferred;
+  for (const row of rows) {
+    row.eWeight = expert.weights[row.action] ?? rat(0n, 1n);
+    row.expertWeight = `${row.eWeight.num}/${row.eWeight.den}`;
+    row.expertChosen = row.trials > 0 && topExpert === row.action;
+    const conformal = binaryFailureConformal(row.successes, row.failures);
+    row.conformalFailurePValue = `${conformal.num}/${conformal.den}`;
+    if (preferredRule && preferredRule.action === row.action) {
+      row.strategyRule = {
+        id: preferredRule.id, action: preferredRule.action, when: preferredRule.when,
+        precision: preferredRule.precision, bayesFactor: preferredRule.bayesFactor,
+        mdlGainBits: preferredRule.mdlGainBits,
+      };
+      row.strategyRuleChosen = true;
+    }
+  }
   const behaviorState = root ? loadBehavior(root, opts, now) : null;
   const behaviorContext = `${failure.kind}:${failure.reason}`;
   const behaviorActive = !!behaviorState && behaviorState.ok && behaviorState.loaded;
@@ -238,7 +274,10 @@ export function rankedRepairStrategies(
       rankReason: overlap ? 'index interval overlaps; fell back to mean' : 'gittins index interval',
       explanation: `${row.explanation}; Gittins [${formatRational(row.gi.lo, 4)}, ${formatRational(row.gi.hi, 4)}]`
         + (overlap ? ' — interval overlaps; fell back to mean' : '')
-        + (behaviorActive ? `; behavior strength=${formatRational(row.bStrength, 4)}` : ''),
+        + (behaviorActive ? `; behavior strength=${formatRational(row.bStrength, 4)}` : '')
+        + `; expert weight=${row.expertWeight}`
+        + `; conformal failure p=${row.conformalFailurePValue}`
+        + (row.strategyRuleChosen && row.strategyRule ? `; strategy rule ${row.strategyRule.action} (precision ${row.strategyRule.precision}, BF ${row.strategyRule.bayesFactor})` : ''),
       behaviorStrength: `${row.bStrength.num}/${row.bStrength.den}`,
       ...(behaviorChoice && behaviorChoice.action === row.action ? { behaviorChosen: true } : {}),
     };
@@ -246,6 +285,11 @@ export function rankedRepairStrategies(
     if (anyBehavior) {
       const bc = compareRationals(b.bStrength, a.bStrength);
       if (bc !== 0) return bc;
+    }
+    if (!anyBehavior && preferredRule) {
+      const ar = a.action === preferredRule.action ? 1 : 0;
+      const br = b.action === preferredRule.action ? 1 : 0;
+      if (ar !== br) return br - ar;
     }
     const overlap = gittinsIntervalsOverlap(a.gi, b.gi);
     if (!overlap) {
@@ -259,8 +303,9 @@ export function rankedRepairStrategies(
     return compareRationals(b.mean, a.mean)
       || b.successes - a.successes
       || b.samples - a.samples
+      || compareRationals(b.eWeight, a.eWeight)
       || a.order - b.order;
-  }).map(({ order: _order, weighted: _weighted, gi: _gi, overlaps: _overlaps, mean: _mean, bStrength: _bStrength, ...row }) => row);
+  }).map(({ order: _order, weighted: _weighted, gi: _gi, overlaps: _overlaps, mean: _mean, bStrength: _bStrength, eWeight: _eWeight, ...row }) => row);
 }
 
 /** Append a case, superseding an older case with the same signature/binding. */

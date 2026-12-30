@@ -1,0 +1,603 @@
+// Exact deterministic decision-list learning from fixed-vocabulary ledger rows.
+//
+// Greedy sequential covering (CN2/RIPPER-style) with exact rational Bayesian
+// evidence and MDL bits. Features are only fixed-vocabulary ledger tags (never
+// paths, source text, or raw session ids); rules are data, deterministic for a
+// given ledger, and must satisfy support, precision, Bayes-factor and MDL gates.
+// No model, no randomness, no floating point in any decision.
+import { createHash } from 'node:crypto';
+import {
+  rat, subR, mulR, divR, cmpR, type Rational,
+} from './posterior.js';
+import { codelengthBits } from './sequential.js';
+import { betaBinomialMarginal } from './expert.js';
+import { activeLearning, appendLearning, type LearningEntry } from './learn-store.js';
+import type { Opts } from './types.js';
+
+export const DECISION_FEATURE_KEYS = [
+  'lang', 'tier', 'rule', 'shape', 'size', 'candidates', 'kind', 'reason',
+  'transition', 'format', 'intent', 'strategy', 'harness',
+] as const;
+
+export type DecisionFeatureKey = typeof DECISION_FEATURE_KEYS[number];
+
+export interface LedgerExample {
+  id: string;
+  features: Record<string, string>;
+  label: string;
+  strategy?: string;
+  turn?: string;
+  session?: string;
+  pathHash?: string;
+}
+
+export interface DecisionListRule {
+  id: string;
+  when: Record<string, string>;
+  then: string;
+  matches: number;
+  positives: number;
+  negatives: number;
+  precision: Rational;
+  laplace: Rational;
+  bayesFactor: Rational;
+  mdlGainBits: number;
+  evidence: string[];
+  counterexamples: string[];
+  reason: string;
+}
+
+export interface DecisionListResult {
+  ok: boolean;
+  reason?: string;
+  rules: DecisionListRule[];
+  defaultLabel: string;
+  positiveLabel: string;
+  negativeLabel: string;
+  totalExamples: number;
+  positives: number;
+  negatives: number;
+  explanation: string;
+}
+
+export interface LearnDecisionListOptions {
+  positiveLabel?: string;
+  negativeLabel?: string;
+  maxRules?: number;
+  maxConditions?: number;
+  minSupport?: number;
+  minPrecision?: Rational;
+  minBayesFactor?: Rational;
+  allowEmptyRule?: boolean;
+  maxFeatures?: number;
+  excludeFeatures?: readonly string[];
+}
+
+function token(value: unknown): string {
+  return String(value ?? '').trim().toLowerCase().replace(/[^a-z0-9_:.+-]+/g, '_').slice(0, 40);
+}
+
+/** Fixed-vocabulary features from a ledger row's tags; unknown values dropped. */
+export function featuresFromTags(
+  tags: Record<string, unknown> | null | undefined,
+  exclude: readonly string[] = [],
+): Record<string, string> {
+  const skip = new Set(exclude.map(String));
+  const out: Record<string, string> = {};
+  if (!tags || typeof tags !== 'object') return out;
+  for (const key of [...DECISION_FEATURE_KEYS].sort()) {
+    if (skip.has(key)) continue;
+    const raw = (tags as Record<string, unknown>)[key];
+    if (raw === undefined || raw === null) continue;
+    const value = token(raw);
+    if (!value || value === 'unknown' || value === 'other' || value === '*') continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+/** Extract labeled fixed-vocabulary examples from the metrics ledger. */
+export function ledgerExamples(
+  rows: readonly Record<string, any>[],
+  opts: { includeFeedback?: boolean; excludeFeatures?: readonly string[] } = {},
+): LedgerExample[] {
+  const out: LedgerExample[] = [];
+  for (const row of rows || []) {
+    if (!row || typeof row !== 'object') continue;
+    const tags = row.tags && typeof row.tags === 'object' ? row.tags as Record<string, any> : {};
+    const id = typeof row.hash === 'string' && row.hash ? row.hash : `seq:${String(row.seq ?? out.length)}`;
+    if (row.name === 'tool_verdict') {
+      if (tags.verdict !== 'ok' && tags.verdict !== 'failed') continue;
+      const strategy = tags.strategy !== undefined ? token(tags.strategy) : '';
+      out.push({
+        id,
+        features: featuresFromTags(tags, opts.excludeFeatures),
+        label: tags.verdict === 'ok' ? 'ok' : 'failed',
+        ...(strategy ? { strategy } : {}),
+        ...(tags.turn ? { turn: String(tags.turn) } : {}),
+        ...(tags.session ? { session: String(tags.session) } : {}),
+        ...(tags.pathHash ? { pathHash: String(tags.pathHash) } : {}),
+      });
+    } else if (opts.includeFeedback !== false && row.name === 'feedback') {
+      if (tags.ok !== 'ok' && tags.ok !== 'bad') continue;
+      out.push({
+        id,
+        features: featuresFromTags(tags, opts.excludeFeatures),
+        label: tags.ok === 'ok' ? 'ok' : 'failed',
+        ...(tags.turn ? { turn: String(tags.turn) } : {}),
+        ...(tags.session ? { session: String(tags.session) } : {}),
+        ...(tags.pathHash ? { pathHash: String(tags.pathHash) } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+export function matchesWhen(when: Readonly<Record<string, string>>, features: Readonly<Record<string, string>>): boolean {
+  for (const [k, v] of Object.entries(when || {})) {
+    if (String(features?.[k] ?? '').toLowerCase() !== String(v).toLowerCase()) return false;
+  }
+  return true;
+}
+
+function rationalPow(base: Rational, exp: bigint): Rational {
+  if (exp <= 0n) return rat(1n, 1n);
+  let result = rat(1n, 1n);
+  let b = base;
+  let e = exp;
+  while (e > 0n) {
+    if (e & 1n) result = mulR(result, b);
+    b = mulR(b, b);
+    e >>= 1n;
+  }
+  return result;
+}
+
+function codeBits(p: Rational): bigint {
+  if (p.num <= 0n) return 0n;
+  if (p.num >= p.den) return codelengthBits(rat(1n, 1n)).lo;
+  return codelengthBits(p).lo;
+}
+
+function mdlGainBits(tp: number, fp: number, p0: Rational, precision: Rational, conditions: number): number {
+  const baseline = BigInt(tp) * codeBits(p0) + BigInt(fp) * codeBits(subR(rat(1n, 1n), p0));
+  const rule = BigInt(tp) * codeBits(precision) + BigInt(fp) * codeBits(subR(rat(1n, 1n), precision));
+  const description = BigInt(conditions) * 16n + 8n;
+  const gain = baseline - rule - description;
+  // Keep it within a JSON-safe integer; tiny datasets can be negative.
+  const capped = gain > 1_000_000_000n ? 1_000_000_000n : gain < -1_000_000_000n ? -1_000_000_000n : gain;
+  return Number(capped);
+}
+
+interface ScoredRule {
+  when: Record<string, string>;
+  positives: LedgerExample[];
+  negatives: LedgerExample[];
+  precision: Rational;
+  laplace: Rational;
+  bayesFactor: Rational;
+  mdlGainBits: number;
+}
+
+function betterRule(a: ScoredRule, b: ScoredRule): number {
+  return cmpR(a.bayesFactor, b.bayesFactor)
+    || cmpR(a.precision, b.precision)
+    || a.positives.length - b.positives.length
+    || b.negatives.length - a.negatives.length
+    || Object.keys(a.when).length - Object.keys(b.when).length
+    || JSON.stringify(a.when).localeCompare(JSON.stringify(b.when));
+}
+
+function scoreRule(
+  when: Record<string, string>,
+  positives: LedgerExample[],
+  negatives: LedgerExample[],
+  p0: Rational,
+): ScoredRule {
+  const tp = positives.length;
+  const fp = negatives.length;
+  const n = tp + fp;
+  const precision = n > 0 ? rat(BigInt(tp), BigInt(n)) : rat(0n, 1n);
+  const laplace = rat(BigInt(tp + 1), BigInt(n + 2));
+  const marginal = betaBinomialMarginal(tp, fp);
+  const nullLik = mulR(rationalPow(p0, BigInt(tp)), rationalPow(subR(rat(1n, 1n), p0), BigInt(fp)));
+  const bayesFactor = nullLik.num > 0n ? divR(marginal, nullLik) : rat(0n, 1n);
+  return {
+    when, positives, negatives, precision, laplace, bayesFactor,
+    mdlGainBits: mdlGainBits(tp, fp, p0, precision, Object.keys(when).length),
+  };
+}
+
+function ruleId(when: Record<string, string>, then: string): string {
+  return `dl_${createHash('sha1').update(JSON.stringify({ when, then })).digest('hex').slice(0, 12)}`;
+}
+
+/** Learn a deterministic exact binary decision list. */
+export function learnBinaryDecisionList(
+  examples: readonly LedgerExample[],
+  opts: LearnDecisionListOptions = {},
+): DecisionListResult {
+  const clean = (examples || []).filter((e) => e && typeof e.label === 'string');
+  const labels = [...new Set(clean.map((e) => e.label))].sort();
+  if (clean.length === 0) {
+    return {
+      ok: false, reason: 'no labeled examples', rules: [], defaultLabel: '', positiveLabel: '', negativeLabel: '',
+      totalExamples: 0, positives: 0, negatives: 0, explanation: 'no labeled examples',
+    };
+  }
+  const positiveLabel = opts.positiveLabel ?? (labels.includes('failed') ? 'failed' : labels[labels.length - 1]!);
+  const negativeLabel = opts.negativeLabel ?? (labels.find((l) => l !== positiveLabel) ?? 'other');
+  const posAll = clean.filter((e) => e.label === positiveLabel);
+  const negAll = clean.filter((e) => e.label !== positiveLabel);
+  if (!posAll.length || !negAll.length) {
+    return {
+      ok: false, reason: 'decision-list learning needs both positive and negative examples', rules: [],
+      defaultLabel: posAll.length ? positiveLabel : negativeLabel,
+      positiveLabel, negativeLabel, totalExamples: clean.length, positives: posAll.length, negatives: negAll.length,
+      explanation: `cannot learn a decision list with ${posAll.length} positive and ${negAll.length} negative example(s)`,
+    };
+  }
+  const maxRules = Math.max(1, Math.min(64, Math.floor(opts.maxRules ?? 12)));
+  const maxConditions = Math.max(0, Math.min(5, Math.floor(opts.maxConditions ?? 2)));
+  const minSupport = Math.max(1, Math.floor(opts.minSupport ?? 2));
+  const minPrecision = opts.minPrecision ?? rat(3n, 4n);
+  const minBayesFactor = opts.minBayesFactor ?? rat(1n, 1n);
+  const allowEmptyRule = opts.allowEmptyRule === true;
+  const maxFeatures = Math.max(1, Math.min(32, Math.floor(opts.maxFeatures ?? 12)));
+  const exclude = new Set(opts.excludeFeatures || []);
+  const p0 = rat(BigInt(posAll.length), BigInt(clean.length));
+  const baseScore = scoreRule({}, posAll, negAll, p0);
+
+  let remaining = [...posAll];
+  const rules: DecisionListRule[] = [];
+  for (let r = 0; r < maxRules && remaining.length; r += 1) {
+    let when: Record<string, string> = {};
+    let currentPos = [...remaining];
+    let current = baseScore;
+    let chosen: ScoredRule | null = null;
+    for (let depth = 0; depth < maxConditions; depth += 1) {
+      const featureKeys = [...new Set(currentPos.flatMap((e) => Object.keys(e.features || {})))]
+        .filter((k) => !(k in when) && !exclude.has(k) && (DECISION_FEATURE_KEYS as readonly string[]).includes(k))
+        .sort()
+        .slice(0, maxFeatures);
+      let best: ScoredRule | null = null;
+      for (const key of featureKeys) {
+        const values = [...new Set(currentPos.map((e) => e.features?.[key]).filter((v): v is string => !!v))].sort();
+        for (const value of values) {
+          const nextWhen = { ...when, [key]: value };
+          const tp = currentPos.filter((e) => matchesWhen(nextWhen, e.features));
+          if (!tp.length) continue;
+          const fp = negAll.filter((e) => matchesWhen(nextWhen, e.features));
+          const candidate = scoreRule(nextWhen, tp, fp, p0);
+          if (!best || betterRule(candidate, best) < 0) best = candidate;
+        }
+      }
+      if (!best) break;
+      // Only extend while the conjunction strictly improves the exact Bayes factor.
+      if (cmpR(best.bayesFactor, current.bayesFactor) <= 0) break;
+      when = best.when;
+      currentPos = best.positives;
+      current = best;
+      chosen = best;
+    }
+    if (!chosen) break;
+    if (!allowEmptyRule && Object.keys(chosen.when).length === 0) break;
+    if (chosen.positives.length < minSupport) break;
+    if (cmpR(chosen.precision, minPrecision) < 0) break;
+    if (cmpR(chosen.bayesFactor, minBayesFactor) < 0) break;
+    if (cmpR(chosen.bayesFactor, baseScore.bayesFactor) <= 0) break;
+    if (cmpR(chosen.bayesFactor, rat(1n, 1n)) <= 0) break;
+    const id = ruleId(chosen.when, positiveLabel);
+    if (rules.some((x) => x.id === id)) break;
+    rules.push({
+      id,
+      when: { ...chosen.when },
+      then: positiveLabel,
+      matches: chosen.positives.length + chosen.negatives.length,
+      positives: chosen.positives.length,
+      negatives: chosen.negatives.length,
+      precision: chosen.precision,
+      laplace: chosen.laplace,
+      bayesFactor: chosen.bayesFactor,
+      mdlGainBits: chosen.mdlGainBits,
+      evidence: chosen.positives.map((e) => e.id).sort(),
+      counterexamples: chosen.negatives.map((e) => e.id).sort().slice(0, 20),
+      reason: `${chosen.positives.length} positive vs ${chosen.negatives.length} negative example(s); precision ${chosen.precision.num}/${chosen.precision.den}, BF ${chosen.bayesFactor.num}/${chosen.bayesFactor.den}`,
+    });
+    remaining = remaining.filter((e) => !matchesWhen(chosen!.when, e.features));
+  }
+  const remainingCounts = new Map<string, number>();
+  for (const e of clean) {
+    if (remaining.includes(e)) remainingCounts.set(e.label, (remainingCounts.get(e.label) ?? 0) + 1);
+  }
+  const defaultPool = remainingCounts.size
+    ? [...remainingCounts.entries()]
+    : [...clean.reduce((m, e) => m.set(e.label, (m.get(e.label) ?? 0) + 1), new Map<string, number>()).entries()];
+  defaultPool.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const defaultLabel = defaultPool[0]?.[0] ?? negativeLabel;
+  return {
+    ok: true,
+    rules,
+    defaultLabel,
+    positiveLabel,
+    negativeLabel,
+    totalExamples: clean.length,
+    positives: posAll.length,
+    negatives: negAll.length,
+    explanation: `${rules.length} rule(s) learned over ${clean.length} example(s) (${posAll.length} ${positiveLabel}, ${negAll.length} ${negativeLabel}); default=${defaultLabel}`,
+  };
+}
+
+export function predictDecisionList(
+  result: Pick<DecisionListResult, 'rules' | 'defaultLabel'>,
+  features: Readonly<Record<string, string>>,
+): string {
+  for (const rule of result.rules || []) {
+    if (matchesWhen(rule.when, features)) return rule.then;
+  }
+  return result.defaultLabel;
+}
+
+export interface StrategyRuleValue {
+  id: string;
+  when: Record<string, string>;
+  action: string;
+  priority: number;
+  precision: string;
+  bayesFactor: string;
+  mdlGainBits: number;
+  support: number;
+  negatives: number;
+  evidence: string[];
+  reason: string;
+}
+
+export interface StrategyRuleResult {
+  ok: boolean;
+  reason?: string;
+  rules: StrategyRuleValue[];
+  examples: number;
+  strategies: string[];
+  explanation: string;
+}
+
+/**
+ * Learn contextual strategy rules from `tool_verdict` rows that carry a
+ * `strategy` tag. For each observed strategy, a rule predicts contexts where
+ * that strategy succeeded and competing strategies/outcomes did not.
+ */
+export function learnStrategyRules(
+  rows: readonly Record<string, any>[],
+  opts: LearnDecisionListOptions & { minPrecision?: Rational } = {},
+): StrategyRuleResult {
+  const base = (rows || []).filter((r) => r && r.name === 'tool_verdict'
+    && (r.tags?.verdict === 'ok' || r.tags?.verdict === 'failed')
+    && r.tags?.strategy !== undefined && String(r.tags.strategy).trim() !== '');
+  if (!base.length) {
+    return { ok: false, reason: 'no tool_verdict rows carry a strategy tag', rules: [], examples: 0, strategies: [], explanation: 'no strategy-tagged outcomes to learn from' };
+  }
+  const strategies = [...new Set(base.map((r) => token(r.tags.strategy)).filter(Boolean))].sort();
+  const exclude = [...new Set([...(opts.excludeFeatures || []), 'strategy'])];
+  const allRules: StrategyRuleValue[] = [];
+  const minSupport = Math.max(1, Math.floor(opts.minSupport ?? 2));
+  const minPrecision = opts.minPrecision ?? rat(3n, 4n);
+  const minBF = opts.minBayesFactor ?? rat(1n, 1n);
+  const maxConditions = Math.max(0, Math.min(5, Math.floor(opts.maxConditions ?? 2)));
+  const maxPerStrategy = Math.max(1, Math.min(16, Math.floor(opts.maxRules ?? 4)));
+  const globalSuccess = base.filter((r) => r.tags.verdict === 'ok').length;
+  const p0 = rat(BigInt(globalSuccess), BigInt(base.length));
+  const allowEmptyRule = opts.allowEmptyRule === true;
+  for (const strategy of strategies) {
+    const ownRows = base.filter((r) => token(r.tags.strategy) === strategy);
+    const tagged = ownRows.map((row) => {
+      const tags = row.tags || {};
+      return {
+        id: typeof row.hash === 'string' && row.hash ? row.hash : `seq:${String(row.seq ?? 0)}`,
+        features: featuresFromTags(tags, exclude),
+        ok: tags.verdict === 'ok',
+      };
+    });
+    let remainingPos = tagged.filter((e) => e.ok);
+    const allNeg = tagged.filter((e) => !e.ok);
+    if (remainingPos.length < minSupport) continue;
+    for (let r = 0; r < maxPerStrategy && remainingPos.length; r += 1) {
+      let when: Record<string, string> = {};
+      let currentPos = [...remainingPos];
+      const initial = strategyRuleScore({}, remainingPos.length, allNeg.length, p0);
+      let current: StrategyScoredRule = {
+        when: {}, positives: remainingPos.length, negatives: allNeg.length,
+        precision: initial.precision, laplace: rat(BigInt(remainingPos.length + 1), BigInt(remainingPos.length + allNeg.length + 2)),
+        bayesFactor: allowEmptyRule ? initial.bayesFactor : rat(0n, 1n), mdlGainBits: initial.mdlGainBits,
+      };
+      let chosen: StrategyScoredRule | null = null;
+      for (let depth = 0; depth < maxConditions; depth += 1) {
+        const featureKeys = [...new Set(currentPos.flatMap((e) => Object.keys(e.features)))]
+          .filter((k) => !(k in when) && !exclude.includes(k) && (DECISION_FEATURE_KEYS as readonly string[]).includes(k))
+          .sort();
+        let best: StrategyScoredRule | null = null;
+        for (const key of featureKeys) {
+          const values = [...new Set(currentPos.map((e) => e.features[key]).filter((v): v is string => !!v))].sort();
+          for (const value of values) {
+            const nextWhen = { ...when, [key]: value };
+            const pos = currentPos.filter((e) => matchesWhen(nextWhen, e.features));
+            if (!pos.length) continue;
+            const neg = allNeg.filter((e) => matchesWhen(nextWhen, e.features));
+            const sc = strategyRuleScore(nextWhen, pos.length, neg.length, p0);
+            const candidate: StrategyScoredRule = {
+              when: nextWhen, positives: pos.length, negatives: neg.length,
+              precision: sc.precision, laplace: rat(BigInt(pos.length + 1), BigInt(pos.length + neg.length + 2)),
+              bayesFactor: sc.bayesFactor, mdlGainBits: sc.mdlGainBits,
+            };
+            if (!best || betterStrategyRule(candidate, best) < 0) best = candidate;
+          }
+        }
+        if (!best) break;
+        if (cmpR(best.bayesFactor, current.bayesFactor) <= 0) break;
+        when = best.when;
+        currentPos = remainingPos.filter((e) => matchesWhen(when, e.features));
+        current = best;
+        chosen = best;
+        if (depth + 1 >= maxConditions) break;
+      }
+      if (!chosen) break;
+      if (!allowEmptyRule && Object.keys(chosen.when).length === 0) break;
+      if (chosen.positives < minSupport) break;
+      if (cmpR(chosen.precision, minPrecision) < 0) break;
+      if (cmpR(chosen.bayesFactor, minBF) < 0) break;
+      if (cmpR(chosen.bayesFactor, rat(1n, 1n)) <= 0) break;
+      const id = `sr_${createHash('sha1').update(JSON.stringify({ when: chosen.when, action: strategy })).digest('hex').slice(0, 12)}`;
+      if (allRules.some((rule) => rule.id === id)) break;
+      const evidence = currentPos.map((e) => e.id).sort();
+      allRules.push({
+        id,
+        when: { ...chosen.when },
+        action: strategy,
+        priority: 120,
+        precision: `${chosen.precision.num}/${chosen.precision.den}`,
+        bayesFactor: `${chosen.bayesFactor.num}/${chosen.bayesFactor.den}`,
+        mdlGainBits: chosen.mdlGainBits,
+        support: chosen.positives,
+        negatives: chosen.negatives,
+        evidence,
+        reason: `when ${JSON.stringify(chosen.when)} prefer ${strategy}: ${chosen.positives} success(es), ${chosen.negatives} counterexample(s), precision ${chosen.precision.num}/${chosen.precision.den}, BF ${chosen.bayesFactor.num}/${chosen.bayesFactor.den}`,
+      });
+      remainingPos = remainingPos.filter((e) => !matchesWhen(chosen!.when, e.features));
+    }
+  }
+  allRules.sort((a, b) => {
+    const pa = parseFrac(a.precision);
+    const pb = parseFrac(b.precision);
+    const ba = parseFrac(a.bayesFactor);
+    const bb = parseFrac(b.bayesFactor);
+    return cmpR(bb, ba) || cmpR(pb, pa) || b.support - a.support || a.id.localeCompare(b.id);
+  });
+  const capped = allRules.slice(0, Math.max(1, Math.min(32, Math.floor(opts.maxRules ?? 8) * 2)));
+  return {
+    ok: true,
+    rules: capped,
+    examples: base.length,
+    strategies,
+    explanation: `${capped.length} strategy rule(s) learned from ${base.length} strategy-tagged outcome(s) across ${strategies.length} strategy(ies)`,
+  };
+}
+
+interface StrategyScoredRule {
+  when: Record<string, string>;
+  positives: number;
+  negatives: number;
+  precision: Rational;
+  laplace: Rational;
+  bayesFactor: Rational;
+  mdlGainBits: number;
+}
+
+function betterStrategyRule(a: StrategyScoredRule, b: StrategyScoredRule): number {
+  return cmpR(a.bayesFactor, b.bayesFactor)
+    || cmpR(a.precision, b.precision)
+    || a.positives - b.positives
+    || b.negatives - a.negatives
+    || Object.keys(a.when).length - Object.keys(b.when).length
+    || JSON.stringify(a.when).localeCompare(JSON.stringify(b.when));
+}
+
+function strategyRuleScore(
+  when: Record<string, string>,
+  positives: number,
+  negatives: number,
+  p0: Rational,
+): { precision: Rational; bayesFactor: Rational; mdlGainBits: number } {
+  const n = positives + negatives;
+  const precision = n > 0 ? rat(BigInt(positives), BigInt(n)) : rat(0n, 1n);
+  const laplace = rat(BigInt(positives + 1), BigInt(n + 2));
+  const marginal = betaBinomialMarginal(positives, negatives);
+  const nullLik = mulR(rationalPow(p0, BigInt(positives)), rationalPow(subR(rat(1n, 1n), p0), BigInt(negatives)));
+  const bayesFactor = nullLik.num > 0n ? divR(marginal, nullLik) : rat(0n, 1n);
+  return {
+    precision,
+    bayesFactor,
+    mdlGainBits: mdlGainBits(positives, negatives, p0, laplace, Object.keys(when).length),
+  };
+}
+
+function parseFrac(value: unknown): Rational {
+  const m = /^(-?\d+)\/(\d+)$/.exec(String(value ?? '').trim());
+  if (!m) return rat(0n, 1n);
+  const den = BigInt(m[2]);
+  return den > 0n ? rat(BigInt(m[1]), den) : rat(0n, 1n);
+}
+
+/** Active strategy rules; fail closed on a corrupt learning store. */
+export function strategyRules(root: string, opts: Opts = {}, now = Date.now()): Array<{ entry: LearningEntry; value: StrategyRuleValue }> {
+  return activeLearning(root, 'strategy-rule', opts, now)
+    .map((entry) => ({ entry, value: entry.value as StrategyRuleValue }))
+    .filter((r) => r.value && typeof r.value.when === 'object' && typeof r.value.action === 'string')
+    .sort((a, b) => {
+      const pri = Number(b.value.priority ?? 100) - Number(a.value.priority ?? 100);
+      if (pri !== 0) return pri;
+      const bf = cmpR(parseFrac(b.value.bayesFactor), parseFrac(a.value.bayesFactor));
+      if (bf !== 0) return bf;
+      const pr = cmpR(parseFrac(b.value.precision), parseFrac(a.value.precision));
+      if (pr !== 0) return pr;
+      return String(a.entry.id).localeCompare(String(b.entry.id));
+    });
+}
+
+export interface StrategyRuleEvaluation {
+  matched: Array<{ id: string; action: string; when: Record<string, string>; precision: string; bayesFactor: string; mdlGainBits: number }>;
+  preferred?: { action: string; id: string; when: Record<string, string>; precision: string; bayesFactor: string; mdlGainBits: number };
+  error?: string;
+}
+
+/** Evaluate matching contextual strategy rules for a runtime context. */
+export function evaluateStrategyRules(
+  root: string | null | undefined,
+  context: Record<string, unknown>,
+  opts: Opts = {},
+  now = Date.now(),
+): StrategyRuleEvaluation {
+  if (!root) return { matched: [] };
+  let rules: Array<{ entry: LearningEntry; value: StrategyRuleValue }>;
+  try { rules = strategyRules(root, opts, now); } catch (err) {
+    return { matched: [], error: (err as Error).message };
+  }
+  const features = featuresFromTags(context as Record<string, unknown>);
+  const matched = rules
+    .filter(({ value }) => matchesWhen(value.when, features))
+    .map(({ entry, value }) => ({
+      id: String(entry.id), action: value.action, when: value.when,
+      precision: value.precision, bayesFactor: value.bayesFactor, mdlGainBits: value.mdlGainBits,
+    }));
+  return { matched, ...(matched.length ? { preferred: matched[0] } : {}) };
+}
+
+export function recordStrategyRule(
+  root: string,
+  input: Omit<StrategyRuleValue, 'id'> & { id?: string },
+  opts: Opts = {},
+): LearningEntry {
+  const when: Record<string, string> = {};
+  for (const [k, v] of Object.entries(input.when || {})) {
+    if (!(DECISION_FEATURE_KEYS as readonly string[]).includes(k)) throw new Error(`unsupported strategy rule feature: ${k}`);
+    const value = token(v);
+    if (!value) throw new Error(`empty strategy rule value for ${k}`);
+    when[k] = value;
+  }
+  const action = token(input.action);
+  if (!action) throw new Error('a strategy rule needs an action');
+  const id = input.id || `sr_${createHash('sha1').update(JSON.stringify({ when, action })).digest('hex').slice(0, 12)}`;
+  const value: StrategyRuleValue = {
+    id, when, action,
+    priority: Number.isFinite(Number(input.priority)) ? Number(input.priority) : 120,
+    precision: String(input.precision ?? '0/1'),
+    bayesFactor: String(input.bayesFactor ?? '0/1'),
+    mdlGainBits: Number(input.mdlGainBits) || 0,
+    support: Math.max(0, Math.floor(Number(input.support) || 0)),
+    negatives: Math.max(0, Math.floor(Number(input.negatives) || 0)),
+    evidence: [...new Set((input.evidence || []).map(String))],
+    reason: input.reason || `strategy rule for ${action} when ${JSON.stringify(when)}`,
+  };
+  const row = appendLearning(root, {
+    collection: 'strategy-rule', id, value, evidence: value.evidence, reason: value.reason,
+  }, opts);
+  return { ...row, status: 'active' };
+}

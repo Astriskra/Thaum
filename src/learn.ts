@@ -27,6 +27,8 @@ import { runRules } from './rewrite.js';
 import { mineHistoryRules, mergeRewriteCandidates } from './rule-induction.js';
 import { wilsonInterval, formatRational, rat, compareRationals } from './stats.js';
 import { eProcess, eSufficient, fisherTwoSided } from './sequential.js';
+import { binaryFailureConformal } from './conformal.js';
+import { featuresFromTags, learnStrategyRules, matchesWhen } from './decision-list.js';
 import type { Rational } from './posterior.js';
 import type { CustomRuleInput, Op, Opts, RewriteRule } from './types.js';
 
@@ -38,6 +40,7 @@ export type ProposalKind =
   | 'add-case'
   | 'calibrate-claim'
   | 'add-learning-rule'
+  | 'add-strategy-rule'
   | 'calibrate-language'
   | 'revert-proposal';
 
@@ -72,7 +75,7 @@ export interface ProposalQuorum {
 }
 
 export interface ProposalArtifact {
-  collection?: 'path-profile' | 'case' | 'calibration' | 'rule' | 'language-profile' | 'proposal';
+  collection?: 'path-profile' | 'case' | 'calibration' | 'rule' | 'language-profile' | 'proposal' | 'strategy-rule';
   id?: string;
   value?: unknown;
   /** Extra config keys accepted together with the artefact. */
@@ -202,6 +205,15 @@ function parseAlpha(value: Rational | string | undefined): Rational | null {
   if (value && typeof value === 'object' && typeof value.num === 'bigint' && typeof value.den === 'bigint'
     && value.den > 0n && value.num > 0n && value.num <= value.den) return value;
   return null;
+}
+
+function parseRatText(value: unknown): Rational {
+  const m = /^(-?\d+)\s*\/\s*(\d+)$/.exec(String(value ?? '').trim());
+  if (m) {
+    const den = BigInt(m[2]);
+    if (den > 0n) return rat(BigInt(m[1]), den);
+  }
+  return rat(0n, 1n);
 }
 
 function validCount(n: unknown): bigint | null {
@@ -520,9 +532,10 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
   const profiles = activeEntries('path-profile');
   const cases = activeEntries('case');
   const calibrations = activeEntries('calibration');
+  const strategyRuleEntries = activeEntries('strategy-rule');
   // A corrupted learning store fails closed: artefact proposals are withheld
   // rather than generating duplicates on top of unknown state.
-  const storeOk = profiles !== null && cases !== null && calibrations !== null;
+  const storeOk = profiles !== null && cases !== null && calibrations !== null && strategyRuleEntries !== null;
 
   if (storeOk) {
     const pathFailureGroups = new Map<string, Array<Record<string, any>>>();
@@ -852,6 +865,66 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
         }
       }
     }
+    // Contextual strategy rules learned by exact decision-list induction over
+    // strategy-tagged verdicts (Bayes factor, precision, conformal bound, MDL).
+    const learnedStrategies = learnStrategyRules(rows, {
+      minSupport: Math.max(2, min),
+      maxRules: 8,
+      maxConditions: 2,
+      minPrecision: rat(3n, 4n),
+      minBayesFactor: rat(1n, 1n),
+    });
+    if (learnedStrategies.ok) {
+      for (const sr of learnedStrategies.rules) {
+        if ((strategyRuleEntries || []).some((e) => e.id === sr.id)) continue;
+        if (drafts.some((d) => d.kind === 'add-strategy-rule' && d.key === `strategy-rule:${sr.id}`)) continue;
+        const matchingRows = rows.filter((r) => r.name === 'tool_verdict' && r.tags
+          && matchesWhen(sr.when, featuresFromTags(r.tags, ['strategy'])));
+        const quorum = quorumFor(matchingRows, min);
+        if (quorum.legacy || !quorum.ok) continue;
+        const precision = parseRatText(sr.precision);
+        const bayesFactor = parseRatText(sr.bayesFactor);
+        const conformal = binaryFailureConformal(sr.support, sr.negatives);
+        if (sr.support <= sr.negatives) continue;
+        const prediction = configReplay(
+          'counterfactual replay over contextual strategy outcomes',
+          `${sr.support} successful ${sr.action} outcome(s)`,
+          `prefer ${sr.action} when ${JSON.stringify(sr.when)}; counterexamples ${sr.negatives}`,
+          sr.support,
+          sr.negatives,
+        );
+        const checks: ProposalCheck[] = [
+          { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s), ${quorum.paths} path(s)` },
+          { name: 'strategy-precision', ok: compareRationals(precision, rat(3n, 4n)) >= 0, detail: `${sr.action} precision ${sr.precision} >= 3/4` },
+          { name: 'bayes-factor', ok: compareRationals(bayesFactor, rat(1n, 1n)) > 0, detail: `exact Beta-Binomial BF ${sr.bayesFactor}` },
+          { name: 'conformal-failure-pvalue', ok: compareRationals(conformal, rat(1n, 2n)) <= 0, detail: `binary failure conformal p=${conformal.num}/${conformal.den} <= 1/2` },
+          { name: 'replay-no-regression', ok: prediction.delta > 0, detail: `${sr.support} success(es), ${sr.negatives} counterexample(s); delta +${prediction.delta}` },
+          { name: 'mdl', ok: true, detail: `MDL gain ${sr.mdlGainBits} bit(s)` },
+          { name: 'journal-replay', ok: true, detail: journalReplayDetail(root) },
+        ];
+        const evidenceIds = matchingRows.map(rowId);
+        const value = { ...sr, priority: 120, evidence: evidenceIds };
+        drafts.push({
+          kind: 'add-strategy-rule',
+          key: `strategy-rule:${sr.id}`,
+          value,
+          evidence: quorum.turns,
+          reason: sr.reason,
+          evidenceIds,
+          turns: [...new Set(matchingRows.map(rowTurn).filter(Boolean))],
+          quorum,
+          proof: proofFrom(checks, quorum, prediction),
+          prediction,
+          artifact: {
+            collection: 'strategy-rule',
+            id: sr.id,
+            value: { ...value, evidence: evidenceIds, reason: sr.reason },
+          },
+          journalReplay: journalReplayFor(root, sr.support),
+          applicable: false,
+        });
+      }
+    }
   }
 
   // Explicit rewrite-rule candidates plus deterministic history mining. History
@@ -1039,6 +1112,7 @@ export function accept(root: string, id: unknown, opts: Opts = {}): Proposal & {
     && chosen.kind !== 'add-case'
     && chosen.kind !== 'calibrate-claim'
     && chosen.kind !== 'add-learning-rule'
+    && chosen.kind !== 'add-strategy-rule'
     && chosen.kind !== 'calibrate-language'
     && chosen.kind !== 'revert-proposal') {
     throw new Error(`proposal ${id} is not auto-applicable`);

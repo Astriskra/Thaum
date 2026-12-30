@@ -7,6 +7,7 @@ import { hunkOld, hunkNew } from './diff-parser.js';
 import { detectProfile, scanSyntax } from './lang-profile.js';
 import { readMetrics } from './metrics.js';
 import { betaEstimate, wilsonInterval, formatRational } from './stats.js';
+import { binaryFailureConformal } from './conformal.js';
 import type { Op, Opts } from './types.js';
 
 /** Calibrated confidence for one review finding type from recorded feedback. */
@@ -21,6 +22,8 @@ export interface IssueCalibration {
   /** Wilson 95% interval over the same counts. */
   lower: number;
   upper: number;
+  /** Exact binary conformal failure p-value (1 + bad)/(ok + bad + 1). */
+  conformalFailurePValue?: string;
   source: 'feedback-posterior';
 }
 
@@ -72,6 +75,7 @@ function calibrateIssue(code: string, counts: { ok: number; bad: number } | unde
   if (!counts || counts.ok + counts.bad <= 0) return undefined;
   const est = betaEstimate(counts.ok, counts.bad);
   const interval = wilsonInterval(counts.ok, counts.ok + counts.bad);
+  const conformal = binaryFailureConformal(counts.ok, counts.bad);
   return {
     code,
     samples: est.samples,
@@ -81,6 +85,7 @@ function calibrateIssue(code: string, counts: { ok: number; bad: number } | unde
     probability: Number(formatRational(est.p, 4)),
     lower: Math.round(interval.low * 10000) / 10000,
     upper: Math.round(interval.high * 10000) / 10000,
+    conformalFailurePValue: `${conformal.num}/${conformal.den}`,
     source: 'feedback-posterior',
   };
 }
