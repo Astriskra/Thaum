@@ -29,6 +29,8 @@ export interface BayesModel {
   name?: string;
   variables: readonly VariableSpec[];
   factors: readonly Factor[];
+  /** Optional exogenous/latent variables (for example compiled SCM noise roots). */
+  exogenous?: readonly string[];
 }
 
 export function parseProb(value: ProbInput): Rational | null {

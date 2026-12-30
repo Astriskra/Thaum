@@ -23,6 +23,7 @@ import { lastConfirmed, undoTargets } from './history.js';
 import { config } from './config.js';
 import { packageVersion } from './paths.js';
 import { answerCodeQuestion, codeAnswerJson } from './code-intel.js';
+import { runCausalQuery } from './causal.js';
 import { friendlySnag } from './voice.js';
 
 export const VERSION = packageVersion();
@@ -125,6 +126,26 @@ const TOOLS = [
       required: ['question'],
     },
   },
+  {
+    name: 'causal_query',
+    description: 'Exact causal query over a structural causal model: observation, intervention, counterfactual, identification or a do-calculus check. Read-only; nothing is written.',
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scm: { type: 'object' },
+        kind: { type: 'string', enum: ['observe', 'intervene', 'counterfactual', 'identify', 'do-calculus'] },
+        x: { type: 'string' },
+        y: { type: 'string' },
+        value: { type: 'string' },
+        do: { type: 'object' },
+        evidence: { type: 'object' },
+        observed: { type: 'array', items: { type: 'string' } },
+        rule: { type: 'integer', enum: [1, 2, 3] },
+      },
+      required: ['scm', 'kind'],
+    },
+  },
 ];
 
 function textContent(text: unknown): { content: Array<{ type: 'text'; text: string }> } {
@@ -146,6 +167,16 @@ function containedRoot(requested: unknown): string {
 }
 
 function callTool(name: string, args: Record<string, any> = {}) {
+  if (name === 'causal_query') {
+    const result = runCausalQuery(args);
+    if (result.ok === true) return structured(result);
+    const payload = structured(result);
+    return {
+      isError: true,
+      ...payload,
+      content: [{ type: 'text', text: `Causal query failed: ${String(result.reason ?? 'unknown error')}` }],
+    };
+  }
   if (name === 'ask_codebase' || name === 'code_fact') {
     const root = containedRoot(args.root);
     const question = String(args.question ?? args.query ?? '').trim();

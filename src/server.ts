@@ -17,6 +17,7 @@ import { dialogueState, discourseContext } from './dialogue.js';
 import { planCalls, canonicalPatch } from './tool-adapter.js';
 import { config, MODELS, mergeRequestConfig } from './config.js';
 import { answerCodeQuestion, codeAnswerCacheStats, codeAnswerJson, codeIndexCacheStats } from './code-intel.js';
+import { runCausalQuery } from './causal.js';
 import { workingChangesJson } from './changes.js';
 import { reviewWorkingChangesJson } from './change-review.js';
 import { variantOf, gatesFor } from './variant.js';
@@ -36,7 +37,7 @@ import { reviewOps, reviewText } from './review.js';
 import { recallSession, rememberSession } from './sessions.js';
 import { lastConfirmed, undoTargets } from './history.js';
 import {
-  recordOutcome, recordFeedback, snapshot as metricsSnapshot,
+  record as recordMetric, recordOutcome, recordFeedback, snapshot as metricsSnapshot,
   prometheus, summary as metricsSummary, flush as flushMetrics,
 } from './metrics.js';
 
@@ -743,7 +744,7 @@ async function handle(
         state: '/state',
         endpoints: [
           'POST /v1/chat/completions', 'POST /v1/responses', 'POST /v1/messages',
-          'POST /parse', 'POST /semantic', 'POST /ask', 'POST /reverse', 'POST /review', 'POST /review-changes', 'POST /undo', 'POST /feedback',
+          'POST /parse', 'POST /semantic', 'POST /ask', 'POST /causal', 'POST /reverse', 'POST /review', 'POST /review-changes', 'POST /undo', 'POST /feedback',
           'GET /v1/models', 'GET /v1/models/{id}', 'GET /health', 'GET /healthz',
           'GET /readyz', 'GET /stats', 'GET /state', 'GET /changes', 'GET /ui', 'GET /metrics',
         ],
@@ -849,6 +850,17 @@ async function handle(
       return sendError(res, 400, 'not a recognized codebase fact question — try: where is <symbol> defined? · what is the value of <CONST>? · who calls <fn>? · what does <file> export?', 'invalid_request_error', 'question');
     }
     return sendJson(res, 200, { object: 'code.fact', ...codeAnswerJson(answer) }, { 'X-Request-Id': requestId });
+  }
+
+  if (path === '/causal' || path === '/v1/causal') {
+    const body = await readJsonBody(req, cfg.maxBody);
+    applyRequestMeta(body);
+    const result = runCausalQuery(body);
+    const method = String(result.kind ?? body.kind ?? 'unknown');
+    recordMetric('causal_query', { method, ok: result.ok === true });
+    try { flushMetrics(rootOf(reqCfg), reqCfg); } catch { /* metrics persistence is best-effort */ }
+    const status = result.ok === true ? 200 : 400;
+    return sendJson(res, status, result, { 'X-Request-Id': requestId });
   }
 
   if (path === '/feedback' || path === '/v1/feedback') {

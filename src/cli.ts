@@ -59,6 +59,7 @@ const lazy = {
   learn: () => import('./learn.js'),
   state: () => import('./state.js'),
   behavior: () => import('./behavior-store.js'),
+  causal: () => import('./causal.js'),
   daemon: () => import('./daemon.js'),
   codeIntel: () => import('./code-intel.js'),
   secrets: () => import('./secrets.js'),
@@ -100,6 +101,10 @@ usage:
   thaum refactor inline <file> <name>     symbolic refactorings (certificate + inverse)
   thaum ask "<question>" [--root .] [--file path] [--json]
                                           answer a codebase fact question from the symbolic index
+  thaum causal <model.json> [--kind observe|intervene|counterfactual|identify|do-calculus]
+               [--x X] [--y Y] [--value v] [--do JSON] [--evidence JSON]
+               [--observed A,B] [--rule 1|2|3] [--x-set A,B] [--z-set C,D] [--w E]
+                                          exact causal query over a structural causal model (read-only)
   thaum bump [major|minor|patch|to <ver>] [--all] [--force] [--dry-run] [--json]
                                           bump package versions and sync manifests/lockfiles
   thaum ship [--major|--minor|--patch|--to <ver>] [--all] [--dry-run] [--json]
@@ -178,6 +183,17 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (a === '--import') opts.importFile = value();
     else if (a === '--roll-forward' || a === '--forward') opts.rollForward = true;
     else if (a === '--kind') opts.kind = value();
+    else if (a === '--x') opts.x = value();
+    else if (a === '--y') opts.y = value();
+    else if (a === '--z') opts.z = value();
+    else if (a === '--w') opts.w = value();
+    else if (a === '--evidence') opts.evidence = value();
+    else if (a === '--do') opts.do = value();
+    else if (a === '--observed') opts.observed = value();
+    else if (a === '--rule') opts.rule = value();
+    else if (a === '--x-set') opts.xSet = value();
+    else if (a === '--y-set') opts.ySet = value();
+    else if (a === '--z-set') opts.zSet = value();
     else if (a === '--scope') opts.scope = value();
     else if (a === '--value') opts.value = value();
     else if (a === '--vault') opts.vaultFile = value();
@@ -1189,6 +1205,36 @@ async function cmdRelease(mode: 'bump' | 'ship', opts: ParsedArgs): Promise<void
   process.stdout.write(`\nApplied ${result.applied} file update${result.applied === 1 ? '' : 's'}.\n`);
 }
 
+async function cmdCausal(opts: ParsedArgs): Promise<void> {
+  const modelPath = opts._[1];
+  if (!modelPath) fail('usage: thaum causal <model.json> [--kind observe|intervene|counterfactual|identify|do-calculus]');
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(resolve(String(modelPath)), 'utf8'));
+  } catch (err) {
+    fail(`I couldn't read the SCM JSON ${modelPath}: ${(err as Error).message}`, 1, 'Pass a JSON object with variables, noises and equations.');
+  }
+  const parseJsonOption = (name: string, value: unknown): unknown => {
+    if (value === undefined) return undefined;
+    try { return JSON.parse(String(value)); } catch (err) {
+      fail(`${name} must be valid JSON: ${(err as Error).message}`, 2);
+    }
+  };
+  const body: Record<string, unknown> = { scm: raw, kind: opts.kind ?? 'identify' };
+  for (const key of ['x', 'y', 'z', 'w', 'value', 'observed', 'x-set', 'y-set', 'z-set']) {
+    const optKey = key === 'x-set' ? 'xSet' : key === 'y-set' ? 'ySet' : key === 'z-set' ? 'zSet' : key;
+    if (opts[optKey] !== undefined) body[key] = opts[optKey];
+  }
+  if (opts.y === undefined && opts.query !== undefined) body.y = opts.query;
+  if (opts.evidence !== undefined) body.evidence = parseJsonOption('--evidence', opts.evidence);
+  if (opts.do !== undefined) body.do = parseJsonOption('--do', opts.do);
+  if (opts.rule !== undefined) body.rule = Number(opts.rule);
+  if (opts.observed !== undefined) body.observed = String(opts.observed).split(',').map((s) => s.trim()).filter(Boolean);
+  const { runCausalQuery } = await lazy.causal();
+  const result = runCausalQuery(body);
+  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+}
+
 async function cmdAsk(opts: ParsedArgs): Promise<void> {
   const question = opts._.slice(1).join(' ').trim();
   if (!question) fail('usage: thaum ask "<question>" [--root <dir>] [--file <path>] [--json]');
@@ -1315,6 +1361,7 @@ async function main(): Promise<void> {
     case 'conflict': return cmdConflict(opts);
     case 'refactor': return cmdRefactor(opts);
     case 'ask': return cmdAsk(opts);
+    case 'causal': return cmdCausal(opts);
     case 'bump': return cmdRelease('bump', opts);
     case 'ship': return cmdRelease('ship', opts);
     case 'init': return cmdInit();

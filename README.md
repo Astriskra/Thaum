@@ -245,6 +245,7 @@ works from Claude Desktop, opencode, or any other MCP client.
 | `POST` | `/v1/messages` (also `/messages`) | Anthropic Messages dialect |
 | `POST` | `/parse` (also `/v1/parse`) | debug: `{text, tools?, explain?}` → normalized text, ops, planned calls, warnings, decisions |
 | `POST` | `/semantic` (also `/v1/semantic`) | debug: `{text, session_id?}` → unified `SemanticFrame` plus the session's folded dialogue state |
+| `POST` | `/causal` (also `/v1/causal`) | exact causal query over a structural causal model: observation, intervention, counterfactual, identification or do-calculus (read-only) |
 | `POST` | `/reverse` (also `/v1/reverse`) | compute the reverse patch for `{text}` or `{ops}` |
 | `POST` | `/review` (also `/v1/review`) | deterministic lint of `{text}` or `{ops}` |
 | `POST` | `/undo` (also `/v1/undo`) | reverse of the last confirmed patch |
@@ -971,6 +972,39 @@ is passed.
 
 ---
 
+## Causal models
+`src/causal.ts` adds Pearl's ladder to the engine, in the same exact rational
+arithmetic as everything else. A structural causal model is data — domains,
+noise masses, and a deterministic table per equation — and it compiles to the
+same `BayesModel` the Bayesian engine already queries, so the three layers
+cannot disagree about the graph.
+
+| Layer | Call | Computes |
+| --- | --- | --- |
+| association | `observe(scm, y, evidence)` | `P(y | evidence)` |
+| intervention | `interventional(scm, {X: x}, y)` | `P(y | do(X = x))` by graph surgery |
+| counterfactual | `counterfactual(scm, {query, evidence, do})` | `P(y_x | evidence)` by abduction–action–prediction |
+
+`doCalculusRule` checks rules 1–3 by d-separation in the mutilated graphs and
+returns the separating set or the surviving path. `identifyEffect` tries the
+backdoor criterion, then the front-door criterion, over the variables an
+analyst can actually observe, and says so when neither applies — the ID
+algorithm and partial-identification bounds are not implemented.
+
+`src/causal-discovery.ts` runs the PC skeleton, v-structure orientation and
+Meek's rules over an exact joint distribution, so conditional independence is
+proved by cross-multiplication rather than assumed from a p-value. It accepts a
+compiled SCM, any `BayesModel`, or counted rows via `jointFromCounts`.
+
+`POST /causal` (also `/v1/causal`), the MCP tool `causal_query`, and
+`thaum causal <model.json>` expose the same read-only query facade; Rational
+fields are serialized as exact `num/den` strings. Everything here is advisory
+analysis: it never edits a file. Its output is a claim about a model the caller
+supplied, with the worlds, separating sets and criterion checks shown alongside
+the number.
+
+---
+
 ## CLI
 
 ```bash
@@ -986,6 +1020,9 @@ thaum recover [--root .] [--force]
 thaum normalize messy.txt [--explain]
 thaum parse patch.diff [--explain] [--json]
 thaum review patch.diff [--json]
+thaum causal model.json --kind observe|intervene|counterfactual|identify|do-calculus
+                       [--x X] [--y Y] [--value 1] [--do '{"X":"1"}']
+                       [--evidence '{"Y":"1"}'] [--observed X,M,Y] [--rule 2]
 thaum audit [--root .] [--json]
 thaum replay [--root .] [--json]
 thaum stats [--json]

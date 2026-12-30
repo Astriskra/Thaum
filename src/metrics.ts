@@ -34,6 +34,7 @@ const TAG_KEYS = new Set([
   'turn', 'state', 'session', 'pathHash', 'artifact', 'rule', 'profile', 'case',
   'fact', 'proof', 'replay', 'quorum',
   'size', 'candidates', 'shape', 'transition', 'txn', 'call', 'harness', 'budget',
+  'method',
 ]);
 
 const SAFE = /^[a-z0-9_:.+-]{1,40}$/;
