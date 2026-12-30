@@ -19,7 +19,9 @@ export type ReactionKind =
   | 'amusement'
   | 'approval'
   | 'interrupt'
-  | 'skepticism';
+  | 'skepticism'
+  | 'apology'
+  | 'mash';
 
 export type ReactionScript = 'latin' | 'han' | 'punctuation';
 export type ReactionPunctuation = 'none' | 'question' | 'exclamation' | 'ellipsis' | 'period' | 'mixed';
@@ -80,6 +82,14 @@ const EN_KINDS: Record<string, ReactionKind> = {
   // confusion
   'huh': 'confusion', 'hm': 'confusion', 'hmm': 'confusion', 'eh': 'confusion',
   'what': 'confusion', 'say what': 'confusion', 'wait what': 'confusion',
+  'uh': 'confusion', 'uhh': 'confusion', 'um': 'confusion', 'umm': 'confusion',
+  'er': 'confusion', 'erm': 'confusion',
+  // apology / social repair
+  'sorry': 'apology', 'so sorry': 'apology', 'very sorry': 'apology',
+  'sorry about that': 'apology', 'sorry for that': 'apology',
+  'sorry for the trouble': 'apology', 'sorry to bother you': 'apology',
+  'my bad': 'apology', 'my apologies': 'apology', 'apologies': 'apology',
+  'pardon': 'apology', 'excuse me': 'apology',
   // acknowledgement
   'ok': 'acknowledgement', 'okay': 'acknowledgement', 'k': 'acknowledgement',
   'kk': 'acknowledgement', 'got it': 'acknowledgement', 'gotcha': 'acknowledgement',
@@ -122,6 +132,9 @@ const ZH_KINDS: Record<string, ReactionKind> = {
   '好的': 'acknowledgement', '行': 'acknowledgement', '可以': 'acknowledgement',
   '收到': 'acknowledgement', '明白': 'acknowledgement', '懂了': 'acknowledgement',
   '好嘞': 'acknowledgement', '中': 'acknowledgement',
+  // apology / social repair
+  '抱歉': 'apology', '对不起': 'apology', '不好意思': 'apology', '我的错': 'apology',
+  '抱歉啊': 'apology', '不好意思啊': 'apology',
   // amusement
   '草': 'amusement', '哈': 'amusement', '笑死': 'amusement', '乐': 'amusement',
   // approval
@@ -159,8 +172,39 @@ function collapseLatinRepeats(body: string): string {
   return body.toLowerCase().replace(/([a-z])\1+/g, '$1');
 }
 
+/** Dictionary aliases for words whose normal spelling has repeated letters (sorry → sory). */
+const EN_COLLAPSED_KINDS: Record<string, ReactionKind> = {};
+for (const [phrase, kind] of Object.entries(EN_KINDS)) {
+  EN_COLLAPSED_KINDS[collapseLatinRepeats(phrase)] = kind;
+}
+
 function collapseHanRepeats(body: string): string {
   return body.replace(/\s+/g, '').replace(/([\u3400-\u4dbf\u4e00-\u9fff])\1+/gu, '$1');
+}
+
+const KEYBOARD_ROWS = ['qwertyuiop', 'asdfghjkl', 'zxcvbnm'];
+
+/**
+ * Deterministic keyboard-mash detector: a whole-message single token of
+ * adjacent keys (e.g. asdfghjkl, qwerty, zxcv) or a long same-key run.
+ * Ordinary words are protected by requiring a contiguous four-key row run and
+ * by only treating the message as a reaction when it is the whole message.
+ */
+export function isKeyboardMash(input: unknown): boolean {
+  const body = String(input ?? '').trim();
+  if (!/^[A-Za-z]{4,24}$/.test(body)) return false;
+  const lower = body.toLowerCase();
+  if (EN_KINDS[collapseLatinRepeats(lower)]) return false;
+  if (/([a-z])\1{3,}/.test(lower)) return true;
+  for (const row of KEYBOARD_ROWS) {
+    const reverse = [...row].reverse().join('');
+    for (const seq of [row, reverse]) {
+      for (let i = 0; i + 4 <= seq.length; i += 1) {
+        if (lower.includes(seq.slice(i, i + 4))) return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -220,7 +264,7 @@ export function parseReaction(input: unknown): ReactionValue | null {
   }
 
   if (!/^[A-Za-z0-9\s'’-]+$/.test(body)) return null;
-  if (body.split(/\s+/).length > 3) return null;
+  if (body.split(/\s+/).length > 4) return null;
   const letters = body.replace(/[^A-Za-z]/g, '');
   if (letters.length > 24) return null;
   let c: ReactionCase = 'none';
@@ -229,10 +273,24 @@ export function parseReaction(input: unknown): ReactionValue | null {
     else if (/^[A-Z][a-z]+$/.test(body)) c = 'title';
     else c = 'lower';
   }
-  const base = collapseLatinRepeats(body).replace(/\s+/g, ' ').trim();
-  const kind = EN_KINDS[base];
+  const rawBase = body.toLowerCase().replace(/\s+/g, ' ').trim();
+  const collapsed = collapseLatinRepeats(body).replace(/\s+/g, ' ').trim();
+  const base = EN_KINDS[rawBase] ? rawBase : collapsed;
+  let kind = EN_KINDS[rawBase] ?? EN_KINDS[collapsed] ?? EN_COLLAPSED_KINDS[collapsed];
+  if (!kind && isKeyboardMash(body)) kind = 'mash';
   if (!kind) return null;
-  const repeats = maxRepeat(body);
+  if (kind === 'mash') {
+    const repeats = Math.max(0, maxRepeat(body) - maxRepeat(base));
+    let intensity = 1;
+    if (c === 'upper') intensity += 1;
+    if (repeats >= 1) intensity += 1;
+    if (punctuation === 'exclamation' || (punctuation === 'mixed' && /[!！]/.test(punctRaw))) intensity += 1;
+    return {
+      text: raw, kind, base: body.toLowerCase(), intensity: Math.min(3, intensity) as 1 | 2 | 3,
+      case: c, repeats, punctuation, script: 'latin', locale: 'en',
+    };
+  }
+  const repeats = Math.max(0, maxRepeat(body) - maxRepeat(base));
   let intensity = 1;
   if (c === 'upper') intensity += 1;
   if (repeats >= 1) intensity += 1;
@@ -493,6 +551,19 @@ function englishReply(value: ReactionValue, ctx: ReactionContext): string {
       if (ctx.previousAct === 'edit-success') return pickIntensity(tier, 'Pausing. Go ahead.', 'Paused — go ahead.', 'Paused. I am listening.');
       return pickIntensity(tier, 'Pausing. Go ahead.', 'Paused. Go ahead.', 'Paused — I am listening.');
     }
+    case 'apology': {
+      if (ctx.previousAct === 'help') return pickIntensity(tier, 'No worries — that was a lot.', 'No worries. That was a wall of text.', 'No need to apologize — that was a lot to read.');
+      if (ctx.previousAct === 'fallback') return pickIntensity(tier, 'All good.', 'All good — I missed that one.', 'All good — that miss was on me.');
+      if (ctx.previousAct === 'edit-failure') return pickIntensity(tier, 'No need to apologize. Want me to retry?', 'All good — want me to retry or unpack the failure?', 'Please don\'t apologize — want me to retry or unpack it?');
+      if (ctx.previousAct === 'question') return pickIntensity(tier, 'No worries — take your time.', 'No worries. Your call.', 'All good — take your time.');
+      return pickIntensity(tier, 'No need to apologize.', 'No worries.', 'All good — no need to apologize.');
+    }
+    case 'mash': {
+      if (ctx.previousAct === 'help') return pickIntensity(tier, 'Looks like a keyboard slip. Name one command and I will keep it short.', 'Keyboard slip? Name one command and I will keep it short.', 'Looks like a keyboard slip — tell me the one command you want.');
+      if (ctx.previousAct === 'fallback') return pickIntensity(tier, 'Looks like a keyboard slip — what did you mean?', 'Keyboard slip? Tell me what you meant.', 'Keyboard slip — say what you meant and I will try again.');
+      if (ctx.previousAct === 'edit-failure') return pickIntensity(tier, 'Looks like a keyboard slip — want the failure unpacked?', 'Keyboard slip? Want me to unpack the failure?', 'Looks like a keyboard slip — want me to explain what failed?');
+      return pickIntensity(tier, 'Looks like a keyboard slip — what did you mean?', 'Keyboard slip? What did you mean?', 'Looks like a keyboard slip — tell me what you meant.');
+    }
     case 'skepticism': {
       if (ctx.previousAct === 'help') return pickIntensity(tier, 'Fair — I did dump the manual. Ask for a specific command.', 'Fair. That was a manual — ask for a specific command.', 'Fair enough. Name the command and I will keep it short.');
       if (ctx.previousAct === 'edit-success') return pickIntensity(tier, 'Yes, it landed. Want the diff or the proof?', 'It really landed. Want the proof?', 'Seriously, it landed — want the certificate?');
@@ -551,6 +622,18 @@ function chineseReply(value: ReactionValue, ctx: ReactionContext): string {
     }
     case 'interrupt': {
       return pickIntensity(tier, '停。你说。', '等等，你说。', '先停一下，我听着。');
+    }
+    case 'apology': {
+      if (ctx.previousAct === 'help') return pickIntensity(tier, '没事，刚才确实太长了。', '没关系，刚才是一大段。', '不用道歉，刚才确实太长了。');
+      if (ctx.previousAct === 'fallback') return pickIntensity(tier, '没事。', '没关系，刚才没接住。', '没事，刚才是我没认出。');
+      if (ctx.previousAct === 'edit-failure') return pickIntensity(tier, '不用道歉。要我重试吗？', '没事，要我重试还是拆开说失败原因？', '别道歉，要我重试还是讲清楚哪里失败？');
+      return pickIntensity(tier, '没事。', '没关系。', '不用道歉。');
+    }
+    case 'mash': {
+      if (ctx.previousAct === 'help') return pickIntensity(tier, '看起来是键盘滑了一下。说一个命令，我简短讲。', '乱敲了？说一个命令名，我简短说。', '像是键盘乱敲——说你想用的那个命令就行。');
+      if (ctx.previousAct === 'fallback') return pickIntensity(tier, '像是键盘乱敲——你想说什么？', '乱敲了？你想表达什么？', '看起来是键盘乱敲——说下你的意思，我再试。');
+      if (ctx.previousAct === 'edit-failure') return pickIntensity(tier, '像是键盘乱敲——要我展开失败原因吗？', '乱敲了？要我拆开说失败原因吗？', '看起来是键盘乱敲——要我解释哪里失败吗？');
+      return pickIntensity(tier, '像是键盘乱敲——你想说什么？', '乱敲了？你想表达什么？', '看起来是键盘乱敲——说一下你的意思。');
     }
     case 'skepticism': {
       if (ctx.previousAct === 'help') return pickIntensity(tier, '确实，刚才把手册倒出来了。说个命令名，我简短说。', '确实是一大段。你想看哪个命令？', '好吧，刚才确实太长了。说具体命令，我简短回答。');

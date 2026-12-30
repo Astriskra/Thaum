@@ -2436,10 +2436,15 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   const originalText = stripHarnessRef(lastUserIdx >= 0 ? textOf(messages[lastUserIdx]) : '');
   const inputClaim = classifyInput(lastUserIdx >= 0 ? textOf(messages[lastUserIdx]) : '');
   const inputKind = inputClassOf(inputClaim);
+  const fastReaction = inputKind === 'reaction'
+    ? parseReaction(lastUserIdx >= 0 ? textOf(messages[lastUserIdx]) : '')
+    : null;
+  const contextFreeReaction = fastReaction?.kind === 'apology' || fastReaction?.kind === 'mash';
   if (lastUserIdx >= 0
     && lastUserIdx === messages.length - 1
     && messages[lastUserIdx]?.role === 'user'
-    && (inputKind === 'greeting' || inputKind === 'noop' || (inputKind === 'reaction' && !recentPending()))) {
+    && (inputKind === 'greeting' || inputKind === 'noop'
+      || (inputKind === 'reaction' && (!recentPending() || contextFreeReaction)))) {
     const fast = cannedDecision(body, opts, messages, lastUserIdx, inputClaim);
     fast.meta.phase = requestPhaseOf(fast.meta.format, fast.mode);
     if (originalText.trim()) {

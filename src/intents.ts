@@ -1005,7 +1005,7 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   // An interjection followed by a real instruction ("oh, and also rename a to b")
   // is a task, not a reaction. Only a known interjection plus a separator and
   // connector is stripped; questions/quotes like `What does "oh" mean?` stay put.
-  const embedded = /^(?:(?:oh|ah|wow|whoa|huh|ok|okay|lol|wait|oh\s+no|yikes|nice|cool|really|seriously|卧槽|啊|哦|嗯|草|等等|好的|明白)\s*[,，、]\s*)(?:(?:and\s+)?(?:also|now|but|then|please)\s+)?(.+)$/iu.exec(text);
+  const embedded = /^(?:(?:sorry|apologies|oh|ah|wow|whoa|huh|ok|okay|lol|wait|oh\s+no|yikes|nice|cool|really|seriously|卧槽|啊|哦|嗯|草|等等|好的|明白|抱歉|对不起|不好意思)\s*[,，、]\s*)(?:(?:and\s+)?(?:also|now|but|then|please)\s+)?(.+)$/iu.exec(text);
   if (embedded && embedded[1] && embedded[1].trim() && !parseReaction(embedded[1])) {
     return parseIntent(embedded[1].trim(), opts);
   }
