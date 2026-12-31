@@ -15,16 +15,35 @@
 import { createHash } from 'node:crypto';
 import { hunkOld, hunkNew } from './diff-parser.js';
 import { locateIn, indexOf } from './file-index.js';
-import { resolveHunk, type ResolvePolicy } from './hunk-resolution.js';
-import { detectProfile } from './lang-profile.js';
+import { simulateUpdate } from './update-oracle.js';
 import { reverseHunks } from './reverse.js';
 import {
   type Claim, type EvidenceRef,
-  proven, observed, unknown, contradicted, allOf,
+  proven, observed, unknown, contradicted, allOf, nonEmptyEvidence,
 } from './claim.js';
 import type { Change, Hunk, Op, UpdateOp } from './types.js';
 
 const sha256 = (text: unknown): string => createHash('sha256').update(String(text ?? '')).digest('hex');
+
+function exactOccurrences(text: string, needle: string): number {
+  if (!needle) return 0;
+  let count = 0;
+  let pos = 0;
+  while (pos <= text.length) {
+    const at = text.indexOf(needle, pos);
+    if (at < 0) break;
+    count += 1;
+    pos = at + needle.length;
+  }
+  return count;
+}
+
+function uniqueOccurrenceCount(text: string, index: ReturnType<typeof indexOf>, needle: string): number {
+  return Math.max(
+    exactOccurrences(text, needle),
+    locateIn(index, needle, { unify: false, fuzzy: false }).count,
+  );
+}
 
 /** Known file contents/hashes available to the calculus. */
 export type FileSnapshot =
@@ -120,7 +139,7 @@ export function touchedPaths(op: Op): { paths: string[]; complete: boolean } {
   return { paths: p ? [p] : [], complete: p.length > 0 };
 }
 
-function structuralProblem(op: Op): string | null {
+export function validateOpShape(op: Op): string | null {
   if (!op || typeof op !== 'object') return 'not an operation';
   if (op.unresolved) return 'the operation is not resolved to a concrete target';
   if (op.kind === 'update') {
@@ -151,7 +170,7 @@ function structuralProblem(op: Op): string | null {
  * Without one it returns `unknown` — never a silent pass.
  */
 export function applicable(op: Op, state?: CalculusState): Claim<boolean> {
-  const problem = structuralProblem(op);
+  const problem = validateOpShape(op);
   if (problem) return contradicted(false, problem);
   const path = pathOf(op) as string;
 
@@ -207,25 +226,17 @@ export function applicable(op: Op, state?: CalculusState): Claim<boolean> {
   // the plan can no longer print a precondition the engine itself violates: a
   // hunk that re-anchors by growing context is applicable, and one that matches
   // several regions and cannot be grown is not.
-  const index = indexOf(snap.text);
-  const profile = detectProfile(target, snap.text, {});
+  const sim = simulateUpdate(snap.text, update, {});
   const evidence: EvidenceRef[] = [];
-  for (const h of update.hunks || []) {
+  for (const step of sim.steps) {
+    if (!step.outcome.ok) break;
+    const res = step.resolution;
+    const h = step.hunk;
     const old = hunkOld(h);
-    const nw = hunkNew(h);
-    if (old === nw && h.atEof !== true) continue;
-    const all = update.replaceAll === true || h.replaceAll === true;
-    const policy: ResolvePolicy = {
-      ...(profile ? { profile } : {}),
-      ...(Number.isFinite(h.startOld) ? { startOld: Number(h.startOld) } : {}),
-      replaceAll: all,
-    };
-    const res = resolveHunk(index, h, policy);
     switch (res.kind) {
       case 'noop':
         continue;
       case 'context-free':
-        // An insert with no anchor and no line prior has no position to prove.
         return unknown(`an insert-only hunk in ${target} has no anchor text to prove its position`, { about: [target] });
       case 'eof-append':
         evidence.push({ kind: 'append', id: target, digest: sha256(res.append.addLines.join('\n')) });
@@ -234,6 +245,9 @@ export function applicable(op: Op, state?: CalculusState): Claim<boolean> {
       case 'reanchored':
         evidence.push(pathEvidence('anchor', target, sha256(old)));
         continue;
+      case 'repaired':
+        evidence.push(pathEvidence('anchor-repaired', target, sha256(old)));
+        continue;
       case 'already-applied':
         evidence.push({ kind: 'already-applied', id: target, note: `the new text is already present (${res.evidence})` });
         continue;
@@ -241,9 +255,6 @@ export function applicable(op: Op, state?: CalculusState): Claim<boolean> {
         return contradicted(false, `hunk old text matches ${res.count} regions in ${target}`, pathEvidence('anchor-ambiguous', target), { about: [target] });
       case 'stale':
         return contradicted(false, `hunk old text is not present in ${target}`, pathEvidence('anchor-miss', target), { about: [target] });
-      case 'repaired':
-        evidence.push(pathEvidence('anchor-repaired', target, sha256(old)));
-        continue;
       case 'truncated':
       case 'unresolved':
         return unknown(`the hunk in ${target} cannot be resolved (${res.kind})`, { about: [target] });
@@ -253,11 +264,24 @@ export function applicable(op: Op, state?: CalculusState): Claim<boolean> {
       }
     }
   }
+  if (sim.failure) {
+    const kind = sim.failure.resolutionKind;
+    if (kind === 'ambiguous') {
+      return contradicted(false, `hunk old text matches ${sim.failure.count ?? 0} regions in ${target}`, pathEvidence('anchor-ambiguous', target), { about: [target] });
+    }
+    if (kind === 'stale') {
+      return contradicted(false, `hunk old text is not present in ${target}`, pathEvidence('anchor-miss', target), { about: [target] });
+    }
+    if (kind === 'truncated' || kind === 'unresolved') {
+      return unknown(`the hunk in ${target} cannot be resolved (${kind})`, { about: [target] });
+    }
+    return contradicted(false, sim.failure.reason || `hunk in ${target} cannot be applied`, pathEvidence('anchor-miss', target), { about: [target] });
+  }
   if (!evidence.length) {
     // Every hunk is a no-op; the operation changes nothing.
     return proven(true, [{ kind: 'noop', id: target, note: 'every hunk leaves the text unchanged' }], { about: [target] });
   }
-  return proven(true, evidence, { about: [target] });
+  return proven(true, nonEmptyEvidence(evidence, 'applicable'), { about: [target] });
 }
 
 /* ------------------------------- inversion ------------------------------- */
@@ -279,19 +303,50 @@ export interface InvertResult {
 }
 
 /** The inverse of one operation, with an explicit claim about its existence. */
-export function invertOp(op: Op, _state?: CalculusState): OpInversion {
+export function invertOp(op: Op, state?: CalculusState): OpInversion {
   const index = 0;
   if (!op || typeof op !== 'object') {
     const claim = contradicted(false, 'not an operation');
     return { index, claim, inverse: null, reason: claim.reason };
   }
   if (op.kind === 'update') {
-    if (!op.path || !Array.isArray(op.hunks)) {
+    if (!op.path || !Array.isArray(op.hunks) || !op.hunks.length) {
       const claim = contradicted(false, 'the update has no path or hunks to reverse');
       return { index, claim, inverse: null, reason: claim.reason };
     }
+    const snap = snapshotOf(state, op.path);
+    if (!snap.known || !snap.exists || snap.text === undefined) {
+      const claim = unknown<boolean>(`cannot prove an inverse for the update to ${op.path} without its current content`, { about: [op.path] });
+      return { index, claim, inverse: null, reason: claim.reason };
+    }
+    const idx = indexOf(snap.text);
+    for (const h of op.hunks) {
+      const old = hunkOld(h);
+      const next = hunkNew(h);
+      if (!old || old === next || h.atEof === true) {
+        const claim = unknown<boolean>(`cannot invert an insert-only or no-op hunk in ${op.path}`, { about: [op.path] });
+        return { index, claim, inverse: null, reason: claim.reason };
+      }
+      if (op.replaceAll === true || h.replaceAll === true) {
+        const nextCount = uniqueOccurrenceCount(snap.text, idx, next);
+        if (nextCount !== 1) {
+          const claim = unknown<boolean>(`cannot invert a replace-all in ${op.path}: the new text occurs ${nextCount} times`, { about: [op.path] });
+          return { index, claim, inverse: null, reason: claim.reason };
+        }
+      }
+      const oldCount = uniqueOccurrenceCount(snap.text, idx, old);
+      if (oldCount !== 1) {
+        const claim = unknown<boolean>(`cannot invert the update to ${op.path}: the old text occurs ${oldCount} times`, { about: [op.path] });
+        return { index, claim, inverse: null, reason: claim.reason };
+      }
+    }
     const inverse: Op = { ...op, hunks: reverseHunks(op.hunks) };
-    const claim = proven(true, [{ kind: 'structural', id: 'reverse-hunks', note: `update on ${op.path}` }], { about: [op.path] });
+    const claim = proven(true, [{
+      kind: 'structural',
+      id: 'reverse-hunks',
+      digest: sha256(`${op.path}\u0000${snap.digest ?? ''}`),
+      note: `update on ${op.path} has a unique anchored pre-image`,
+    }], { about: [op.path] });
     return { index, claim, inverse };
   }
   if (op.kind === 'add') {
@@ -446,57 +501,38 @@ export function commutes(a: Op, b: Op, state?: CalculusState): Claim<boolean> {
         && r.anchorSha !== sha256(h.old).slice(0, 16)) return false;
       return true;
     };
-    // E4: line-count-stable pure replacements can commute from exact unique
-    // receipts and line priors alone; the line spans were proven disjoint above.
-    const lineStable = (hs: HunkText[], spans: Array<[number, number] | null>): boolean =>
-      hs.every((h, i) => {
-        if (h.old === h.next) return true;
-        if (!h.old) return false;
-        if (spans[i] == null) return false;
-        if (!exactReceipt(h)) return false;
-        const start = h.hunk.startOld;
-        if (start == null || !Number.isFinite(start)) return false;
-        return h.old.split('\n').length === h.next.split('\n').length;
-      }) && hs.some((h) => Boolean(h.old) && h.old !== h.next);
-    if (lineStable(ha, spansA) && lineStable(hb, spansB)) {
-      const activeSpansA = ha.map((h, i) => (!h.old || h.old === h.next ? null : spansA[i]))
-        .filter((s): s is [number, number] => s !== null);
-      const activeSpansB = hb.map((h, i) => (!h.old || h.old === h.next ? null : spansB[i]))
-        .filter((s): s is [number, number] => s !== null);
-      if (activeSpansA.every(([a0, a1]) => activeSpansB.every(([b0, b1]) => a1 < b0 || b1 < a0))) {
-        return proven(true, [{
-          kind: 'disjoint-line-spans-stable',
-          id: path,
-          note: 'both updates preserve line counts, carry exact unique receipts and have disjoint line spans',
-        }], { about });
-      }
-    }
-    // E3: exact unique receipts carry resolved byte ranges, allowing a
-    // snapshot-free interval proof.
-    const receiptRanges = (hs: HunkText[]): Array<[number, number]> | null => {
+    // E3: exact unique receipts carry resolved byte ranges only when they were
+    // resolved against the same snapshot digest; comparing coordinates from
+    // different file versions proves nothing, so fall through to content proof.
+    const receiptRanges = (hs: HunkText[]): { snapshotSha: string; ranges: Array<[number, number]> } | null => {
       const out: Array<[number, number]> = [];
+      let snapshotSha: string | null = null;
       for (const h of hs) {
         if (!h.old || h.old === h.next) continue;
         if (!exactReceipt(h)) return null;
         const r = h.hunk.receipt!;
+        if (typeof r.snapshotSha !== 'string' || !r.snapshotSha) return null;
+        if (snapshotSha === null) snapshotSha = r.snapshotSha;
+        else if (snapshotSha !== r.snapshotSha) return null;
         if (!Number.isFinite(r.offset) || !Number.isFinite(r.length)) return null;
         const start = Number(r.offset);
         const length = Number(r.length);
         if (start < 0 || length < 0) return null;
         out.push([start, start + length]);
       }
-      return out;
+      return snapshotSha && out.length ? { snapshotSha, ranges: out } : null;
     };
     const receiptA = receiptRanges(ha);
     const receiptB = receiptRanges(hb);
-    if (receiptA && receiptB && receiptA.length && receiptB.length) {
+    if (receiptA && receiptB && receiptA.snapshotSha === receiptB.snapshotSha) {
       const intervalsOverlap = (a0: number, a1: number, b0: number, b1: number): boolean => a0 < b1 && b0 < a1;
-      const overlaps = receiptA.some(([a0, a1]) => receiptB.some(([b0, b1]) => intervalsOverlap(a0, a1, b0, b1)));
+      const overlaps = receiptA.ranges.some(([a0, a1]) => receiptB.ranges.some(([b0, b1]) => intervalsOverlap(a0, a1, b0, b1)));
       if (!overlaps) {
         return proven(true, [{
           kind: 'disjoint-ranges-receipt',
           id: path,
-          note: 'both old texts carry exact unique anchor byte ranges and those ranges do not overlap',
+          digest: receiptA.snapshotSha,
+          note: 'both old texts carry exact unique anchor byte ranges against the same snapshot and those ranges do not overlap',
         }], { about });
       }
       return unknown(`the exact anchor byte ranges overlap on ${path}`, { about });
@@ -606,8 +642,8 @@ function lineDiffChanges(oldText: string, newText: string): Change[] {
  * when an operation is structurally invalid.
  */
 export function compose(a: Op, b: Op, state?: CalculusState): ComposeResult {
-  const problemA = structuralProblem(a);
-  const problemB = structuralProblem(b);
+  const problemA = validateOpShape(a);
+  const problemB = validateOpShape(b);
   if (problemA || problemB) {
     const reason = problemA || problemB || 'not composable';
     return { status: 'undefined', ops: [], claim: contradicted(false, reason), reason };
@@ -664,23 +700,22 @@ export function compose(a: Op, b: Op, state?: CalculusState): ComposeResult {
           const before = snap.text;
           const beforeIndex = indexOf(before);
           for (const p of pairs) {
-            const firstB = before.indexOf(p.rb.old);
-            const firstA = before.indexOf(p.ra.old);
-            if (!(firstA >= 0 && (firstB < 0 || firstB >= firstA))) {
-              return {
-                status: 'unknown',
-                ops: [a, b],
-                claim: unknown(`cannot reduce the replace chain on ${path}: an occurrence of the intermediate text precedes the replaced text`, { about: [path] }),
-                reason: 'the second replacement could hit an earlier occurrence of the intermediate text',
-              };
-            }
-            const aCount = locateIn(beforeIndex, p.ra.old, { unify: false, fuzzy: false }).count;
+            const aCount = uniqueOccurrenceCount(before, beforeIndex, p.ra.old);
             if (aCount !== 1) {
               return {
                 status: 'unknown',
                 ops: [a, b],
                 claim: unknown(`cannot reduce the replace chain on ${path}: the first old text occurs ${aCount} times`, { about: [path] }),
                 reason: 'the first old text is not unique, so the second replace could target a different occurrence',
+              };
+            }
+            const bCount = uniqueOccurrenceCount(before, beforeIndex, p.rb.old);
+            if (bCount !== 0) {
+              return {
+                status: 'unknown',
+                ops: [a, b],
+                claim: unknown(`cannot reduce the replace chain on ${path}: the intermediate text already occurs ${bCount} time(s)`, { about: [path] }),
+                reason: 'the intermediate text is not unique in the pre-image, so the second replace is ambiguous',
               };
             }
           }
@@ -696,7 +731,7 @@ export function compose(a: Op, b: Op, state?: CalculusState): ComposeResult {
               kind: 'composition',
               id: 'replace-chain',
               digest: sha256(pairs.map((p) => `${p.ra.old}\u0000${p.rb.next}`).join('\u0001')),
-              note: `${path}: A→B→C reduces to A→C with a unique A before any B for ${pairs.length} hunk(s)`,
+              note: `${path}: A→B→C reduces to A→C with a unique A and no intermediate B in the pre-image for ${pairs.length} hunk(s)`,
             }], { about: [path] }),
           };
         }
@@ -715,7 +750,7 @@ export function compose(a: Op, b: Op, state?: CalculusState): ComposeResult {
     return {
       status: 'sequential',
       ops: [a, b],
-      claim: proven(true, commutesClaim.evidence, { about: commutesClaim.about }),
+      claim: proven(true, nonEmptyEvidence(commutesClaim.evidence, 'commutation'), { about: commutesClaim.about }),
     };
   }
   return {
@@ -782,12 +817,11 @@ export function composeSequence(ops: readonly Op[] | null | undefined, state?: C
 
 /** Expose the structural validity check for plan construction. */
 export function validateOp(op: Op): Claim<boolean> {
-  const problem = structuralProblem(op);
+  const problem = validateOpShape(op);
   if (problem) return contradicted(false, problem);
   const path = pathOf(op);
   const evidence: EvidenceRef[] = [{ kind: 'structural', id: String(op.kind), ...(path ? { note: path } : {}) }];
-  return observed(true, evidence, { about: path ? [path] : [] });
+  return observed(true, nonEmptyEvidence(evidence, 'operation validation'), { about: path ? [path] : [] });
 }
 
 // Note: callers import `Claim` and the constructors directly from claim.ts.
-

@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { OperantConditioning } from '../src/behavior.js';
 import { verifyOps } from '../src/anchors.js';
 import { applyOpsToDisk } from '../src/apply.js';
-import { globToNfa, nfaAccepts } from '../src/automata.js';
+import { globToNfa, nfaAccepts, type Nfa } from '../src/automata.js';
 import { analyzeApiImpact } from '../src/api-impact.js';
 import { parseAny } from '../src/diff-parser.js';
 
@@ -77,7 +77,17 @@ test('B5: glob * stays in one segment, ** crosses separators, budget returns unk
   const deep = globToNfa('root/**');
   assert.equal(nfaAccepts(deep, 'root/a/b.ts'), true);
   assert.equal(nfaAccepts(deep, 'root/a/b/c'), true);
-  assert.equal(nfaAccepts(deep, `root/${'a'.repeat(50)}`, 3), 'unknown');
+  assert.equal(nfaAccepts(deep, `root/${'a'.repeat(50)}`, 3), true, 'long paths do not exhaust the active-width budget');
+  const branch: Nfa = {
+    states: 4, start: 0, accepts: new Set([3]),
+    transitions: [
+      [{ ch: 'a', to: 1 }, { ch: 'a', to: 2 }],
+      [{ ch: 'x', to: 3 }],
+      [{ ch: 'x', to: 3 }],
+      [],
+    ],
+  };
+  assert.equal(nfaAccepts(branch, 'ax', 1), 'unknown', 'an actually too-small width budget fails closed');
 });
 
 test('B6: API impact reports un-applicable hunks instead of silently skipping', () => {

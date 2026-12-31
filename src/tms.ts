@@ -14,7 +14,7 @@
 
 import {
   type Claim, type ClaimStatus, type EvidenceRef, type ClaimOptions,
-  derived, proven, observed, unknown, isKnown, isPass, isClaim, invalidate,
+  derived, proven, observed, unknown, isKnown, isPass, isClaim, invalidate, nonEmptyEvidence,
 } from './claim.js';
 
 export type ArtifactKind = 'file-hash' | 'symbol-table' | 'dependency-version' | 'manual';
@@ -213,11 +213,12 @@ export function preferenceClaim<T = unknown>(
       claim: unknown<PreferenceBody<T>>(`preference ${id} has no evidence`, options),
     };
   }
+  const witness = nonEmptyEvidence(evidence, `preference ${id}`);
   const claim = status === 'proven'
-    ? proven(body, evidence, options)
+    ? proven(body, witness, options)
     : status === 'derived'
       ? derived(body, evidence, options)
-      : observed(body, evidence, options);
+      : observed(body, witness, options);
   return { id, claim };
 }
 

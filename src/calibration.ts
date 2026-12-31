@@ -31,9 +31,10 @@ export interface CalibrationBin {
   lo: Rational;
   hi: Rational;
   count: number;
-  expected: Rational;
-  observed: Rational;
-  absGap: Rational;
+  /** Present only when count > 0; empty bins report no data rather than a fake point. */
+  expected?: Rational;
+  observed?: Rational;
+  absGap?: Rational;
 }
 
 export interface CalibrationReport {
@@ -127,7 +128,7 @@ export function calibrationReport(forecasts: readonly Forecast[], binCount = 10)
     const lo = rat(BigInt(i), B);
     const hi = rat(BigInt(i + 1), B);
     if (!bucket.length) {
-      bins.push({ index: i, lo, hi, count: 0, expected: lo, observed: lo, absGap: rat(0n, 1n) });
+      bins.push({ index: i, lo, hi, count: 0 });
       continue;
     }
     let sumP = rat(0n, 1n);
@@ -262,7 +263,8 @@ export function activeQuestions(
     for (const a of answerList) {
       const m = new Map<string, Rational>();
       for (const h of hypotheses) {
-        m.set(h, mulR(parsed.dist.get(h)!, parseProb(q.likelihood[h]![a] as ProbInput)!));
+        const like = parseProb((q.likelihood[h]?.[a] ?? 0) as ProbInput) ?? rat(0n, 1n);
+        m.set(h, mulR(parsed.dist.get(h)!, like));
       }
       joint.set(a, m);
     }

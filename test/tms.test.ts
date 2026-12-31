@@ -77,6 +77,7 @@ test('re-derivation runs providers before dependents and rejects evidence-free r
     },
   });
   tms.addClaim('bad', observed('old', [ev('old')], { about: ['file:a.ts'] }), {
+    // @ts-expect-error evidence-free rederive must not type-check either
     rederive: () => observed('forged', [], { about: ['file:a.ts'] }),
   });
   const report = tms.applyChanges([change('file:a.ts')]);

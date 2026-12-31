@@ -96,7 +96,7 @@ export function nfaAccepts(
   if (explored > limit) return 'unknown';
   for (const ch of input) {
     states = step(nfa, states, ch);
-    explored += Math.max(1, states.size);
+    if (states.size > explored) explored = states.size;
     if (explored > limit) return 'unknown';
     if (!states.size) return false;
   }
@@ -113,6 +113,43 @@ const META = process.platform === 'win32'
 export interface PathContainmentResult {
   verdict: Containment;
   reason: string;
+  /** Resolved absolute path when lexical resolution was possible. */
+  abs?: string;
+}
+
+/**
+ * Shared lexical containment decision. `rejectMeta` keeps shell-policy
+ * containment fail-closed on expansion metacharacters; filesystem callers that
+ * accept literal shell-looking names can disable that check and add realpath
+ * verification themselves.
+ */
+export function resolveContainedPath(
+  path: string,
+  root: string,
+  opts: { rejectMeta?: boolean } = {},
+): PathContainmentResult {
+  const raw = String(path ?? '');
+  if (!raw) return { verdict: 'unknown', reason: 'empty path' };
+  if (opts.rejectMeta !== false && META.test(raw)) {
+    return { verdict: 'unknown', reason: 'path contains shell-expansion metacharacters or escapes' };
+  }
+  if (raw.includes('\0')) return { verdict: 'unknown', reason: 'path contains NUL' };
+  const base = resolve(root);
+  const abs = resolve(base, raw);
+  const rel = relative(base, abs);
+  if (rel === '') return { verdict: 'inside', reason: 'path is the root itself', abs };
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    return { verdict: 'outside', reason: `resolved path escapes root (${rel.split(sep).slice(0, 2).join('/')})`, abs };
+  }
+  const baseNorm = base.replace(/\\/g, '/');
+  const normalized = abs.replace(/\\/g, '/');
+  const basePrefix = baseNorm.endsWith('/') ? baseNorm : `${baseNorm}/`;
+  // `base/**` is provably equivalent to the prefix test below; no glob
+  // interpolation of the root is needed.
+  if (normalized === baseNorm || normalized.startsWith(basePrefix)) {
+    return { verdict: 'inside', reason: 'path is under the root prefix (exact base/** equivalence)', abs };
+  }
+  return { verdict: 'unknown', reason: 'resolved path is not under the declared root prefix', abs };
 }
 
 /**
@@ -121,32 +158,5 @@ export interface PathContainmentResult {
  * (fail closed); a `..` escape is outside.
  */
 export function pathContainmentVerdict(path: string, root: string): PathContainmentResult {
-  const raw = String(path ?? '');
-  if (!raw) return { verdict: 'unknown', reason: 'empty path' };
-  if (META.test(raw)) return { verdict: 'unknown', reason: 'path contains shell-expansion metacharacters or escapes' };
-  if (raw.includes('\0')) return { verdict: 'unknown', reason: 'path contains NUL' };
-  const base = resolve(root);
-  const abs = resolve(base, raw);
-  const rel = relative(base, abs);
-  if (rel === '') return { verdict: 'inside', reason: 'path is the root itself' };
-  if (rel.startsWith('..') || isAbsolute(rel)) {
-    return { verdict: 'outside', reason: `resolved path escapes root (${rel.split(sep).slice(0, 2).join('/')})` };
-  }
-  const baseNorm = base.replace(/\\/g, '/');
-  const normalized = abs.replace(/\\/g, '/');
-  const basePrefix = baseNorm.endsWith('/') ? baseNorm : `${baseNorm}/`;
-  // `base/**` is provably equivalent to the prefix test below.
-  if (normalized === baseNorm || normalized.startsWith(basePrefix)) {
-    return { verdict: 'inside', reason: 'path is under the root prefix (exact base/** equivalence)' };
-  }
-  // Fallback for unusual lexical shapes: cached NFA cross-check.
-  const policy = compiledGlob(`${baseNorm}/**`);
-  const accepted = nfaAccepts(policy, normalized);
-  if (accepted === 'unknown') {
-    return { verdict: 'unknown', reason: 'root path automaton exceeded its state budget' };
-  }
-  if (!accepted) {
-    return { verdict: 'unknown', reason: 'lexical containment was not accepted by the root automaton' };
-  }
-  return { verdict: 'inside', reason: 'accepted by root path automaton' };
+  return resolveContainedPath(path, root, { rejectMeta: true });
 }

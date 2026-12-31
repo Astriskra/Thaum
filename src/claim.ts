@@ -138,8 +138,19 @@ function requireModelShaPin<T>(evidence: readonly EvidenceRef[], opts: ClaimOpti
   return unknown<T>('model-dependent evidence requires a valid modelSha artifact pin', opts);
 }
 
+/** Evidence list guaranteed to contain at least one witness. */
+export type NonEmptyEvidence = readonly [EvidenceRef, ...EvidenceRef[]];
+
+/** Narrow a computed evidence array after an explicit non-empty check. */
+export function nonEmptyEvidence(evidence: readonly EvidenceRef[], context = 'claim'): NonEmptyEvidence {
+  if (!Array.isArray(evidence) || evidence.length === 0) {
+    throw new TypeError(`${context} requires at least one EvidenceRef`);
+  }
+  return evidence as unknown as NonEmptyEvidence;
+}
+
 /** A property established by an independent check (hash match, parser, verifier). */
-export function proven<T>(value: T, evidence: readonly EvidenceRef[], opts: ClaimOptions = {}): Claim<T> {
+export function proven<T>(value: T, evidence: NonEmptyEvidence, opts: ClaimOptions = {}): Claim<T> {
   const clean = requireEvidence(evidence);
   const refused = modelFreeFailure<T>(clean, opts);
   if (refused) return refused;
@@ -147,7 +158,7 @@ export function proven<T>(value: T, evidence: readonly EvidenceRef[], opts: Clai
 }
 
 /** A direct observation (file bytes, tool result, git status). */
-export function observed<T>(value: T, evidence: readonly EvidenceRef[], opts: ClaimOptions = {}): Claim<T> {
+export function observed<T>(value: T, evidence: NonEmptyEvidence, opts: ClaimOptions = {}): Claim<T> {
   const clean = requireEvidence(evidence);
   const refused = modelFreeFailure<T>(clean, opts);
   if (refused) return refused;

@@ -42,6 +42,8 @@ export interface Receipt {
   /** Resolved byte offset/length in the read snapshot for an exact unique anchor. */
   offset?: number;
   length?: number;
+  /** Digest of the exact snapshot those offsets/line priors were resolved against. */
+  snapshotSha?: string;
   /** All candidate placements produced identical bytes; witnesses name the count. */
   quotient?: { kind: 'quotient'; witnesses: number; digest: string };
 }

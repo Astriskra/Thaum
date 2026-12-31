@@ -293,7 +293,7 @@ test('E3: exact unique receipts prove disjoint byte ranges without a snapshot an
   assert.equal(overlap.status, 'unknown');
 });
 
-test('E4: line-count-stable exact replacements commute from line spans without receipts offsets', () => {
+test('E4 retired: line spans alone cannot prove commutation without a shared snapshot', () => {
   const file = 'one\ntwo\nthree\nfour\n';
   const make = (oldText: string, newText: string, startOld: number): Op => ({
     kind: 'update', path: 'b.txt',
@@ -307,11 +307,8 @@ test('E4: line-count-stable exact replacements commute from line spans without r
   const b = make('three', 'THREE', 3);
   const stable = commutes(a, b, { files: { 'b.txt': file } });
   assert.equal(stable.status, 'proven');
-  // With content supplied the receipt-less path still proves via snapshot; the
-  // stable evidence path is reached when content is unavailable.
   const noState = commutes(a, b);
-  assert.equal(noState.status, 'proven');
-  assert.ok(noState.evidence?.some((e) => e.kind === 'disjoint-line-spans-stable'));
+  assert.equal(noState.status, 'unknown', 'line spans without a shared snapshot are not proof');
 
   const changing = make('one\ntwo', 'X', 1);
   const fourth = make('four', 'FOUR', 4);

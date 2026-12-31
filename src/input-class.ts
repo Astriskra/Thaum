@@ -2,7 +2,7 @@
 // pipeline runs. Greetings and no-ops must never pay for history analysis,
 // token counting, normalization or semantic framing.
 
-import { proven, isPass, type Claim, type EvidenceRef } from './claim.js';
+import { proven, isPass, type Claim } from './claim.js';
 import { isGreeting } from './intents.js';
 import { stripHarnessRef } from './normalize.js';
 import { parseReaction } from './reactions.js';
@@ -20,8 +20,7 @@ const QUESTION_START_RE = /^(?:who|what|where|when|why|which|how|is|are|was|were
 const QUESTION_TAIL_RE = /(?:[?？]\s*$|(?:吗|呢|什么|哪个|哪里|为什么|怎么|是否)[?？]?\s*$)/u;
 
 function claimOf(kind: InputClass, raw: string, id: string, reason: string, note: string): Claim<InputClassValue> {
-  const evidence: EvidenceRef[] = [{ kind: 'input-class', id, note }];
-  return proven({ kind, text: raw, reason }, evidence, { about: ['input:last-user'] });
+  return proven({ kind, text: raw, reason }, [{ kind: 'input-class', id, note }], { about: ['input:last-user'] });
 }
 
 /**

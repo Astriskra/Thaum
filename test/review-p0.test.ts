@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { parseProb, infer, inferJoint, cptFactor, type BayesModel } from '../src/bayes.js';
-import { combine, decide, belief, vacuity, type Mass } from '../src/belief.js';
+import { combine, decide, belief, vacuity, THETA, type Mass } from '../src/belief.js';
 import { rat } from '../src/posterior.js';
 import { commutes } from '../src/calculus.js';
 import type { Op } from '../src/types.js';
@@ -43,8 +43,8 @@ test('P0-2: infer and inferJoint reject a query fixed by evidence instead of ret
 });
 
 test('P0-3: combine normalizes by this combination K only, not cumulative input conflict', () => {
-  const a: Mass = { m: new Map([['p1', rat(1n, 2n)], ['*', rat(1n, 2n)]]), conflict: rat(1n, 2n) };
-  const b: Mass = { m: new Map([['p1', rat(1n, 2n)], ['*', rat(1n, 2n)]]), conflict: rat(1n, 2n) };
+  const a: Mass = { m: new Map([['p1', rat(1n, 2n)], [THETA, rat(1n, 2n)]]), conflict: rat(1n, 2n) };
+  const b: Mass = { m: new Map([['p1', rat(1n, 2n)], [THETA, rat(1n, 2n)]]), conflict: rat(1n, 2n) };
   const combined = combine(a, b);
   assert.equal(frac(combined.conflict), '0/1');
   assert.equal(frac(combined.mass.lastConflict!), '0/1');
@@ -52,8 +52,11 @@ test('P0-3: combine normalizes by this combination K only, not cumulative input 
   assert.equal(frac(belief(combined.mass, 'p1')), '3/4');
   assert.equal(frac(vacuity(combined.mass)), '1/4');
   const decision = decide(combined.mass, { minBelief: rat(1n, 2n), maxConflict: rat(1n, 4n) });
-  assert.equal(decision.claim.status, 'proven');
-  assert.equal(decision.top, 'p1');
+  assert.equal(decision.claim.status, 'unknown');
+  assert.equal(decision.top, null, 'a refused decision never exposes a top placement');
+  assert.equal(decision.candidate, 'p1');
+  assert.equal(frac(decision.conflict), '1/1');
+  assert.equal(frac(decision.lastConflict!), '0/1');
 });
 
 test('P0-4: commutes refuses same-line updates and verifies real content intervals', () => {

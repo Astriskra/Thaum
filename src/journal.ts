@@ -43,6 +43,19 @@ export function journalDir(root: string): string {
  */
 export type JournalRow = Record<string, any>;
 
+/** Journal schema version emitted for new rows. */
+export const JOURNAL_SCHEMA_VERSION = 2;
+export type JournalBeforeKind = 'file' | 'symlink' | 'absent';
+export type JournalAfterKind = JournalBeforeKind;
+export interface JournalV2Meta {
+  schema: typeof JOURNAL_SCHEMA_VERSION;
+  beforeKind: JournalBeforeKind;
+  afterKind: JournalAfterKind;
+  contentEncoding: 'utf8';
+  eol: string;
+  bom: boolean;
+}
+
 export interface JournalRead {
   entries: JournalRow[];
   /** Lines that could not be parsed, with their origin. Never silently dropped. */

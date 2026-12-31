@@ -21,10 +21,9 @@ import { resolve, dirname, relative, isAbsolute, basename, join, sep } from 'nod
 import { uptime as osUptime } from 'node:os';
 import { createHash } from 'node:crypto';
 import { applyOpsToText } from './anchors.js';
-import { indexOf } from './file-index.js';
-import {
-  resolveHunk, applyResolution, type ResolvePolicy,
-} from './hunk-resolution.js';
+import { resolveContainedPath } from './automata.js';
+import { simulateUpdate } from './update-oracle.js';
+import { validateOpShape } from './calculus.js';
 import { detectProfile } from './lang-profile.js';
 import {
   classifyFileRole, isExcludedFileRole, isExplicitlyAllowedTarget, excludedTargetNotice,
@@ -33,7 +32,8 @@ import { reviewOps } from './review.js';
 import { lshBands, lshBandSimilarity } from './similarity.js';
 import {
   journalDir, journalEntries, auditJournal, readJournal, appendJournal, lookupIdem, recordIdem, journalSignature,
-  scanJournalRowsReverse,
+  scanJournalRowsReverse, JOURNAL_SCHEMA_VERSION,
+  type JournalBeforeKind, type JournalAfterKind,
 } from './journal.js';
 
 const sha1 = (buf: unknown): string => createHash('sha1').update(buf as any).digest('hex');
@@ -84,12 +84,38 @@ export function preImageHash(original: Buffer | null): string | null {
  * `recover`: whichever of the two finishes the job, the bytes end up the same.
  */
 export function restorePreImages(
-  rows: ReadonlyArray<{ abs: string; rel: string; original: Buffer | null; mode?: number | null; beforeSymlink?: string | null }>,
+  rows: ReadonlyArray<{
+    abs: string;
+    rel: string;
+    original: Buffer | null;
+    mode?: number | null;
+    beforeSymlink?: string | null;
+    beforeKind?: JournalBeforeKind;
+  }>,
 ): string[] {
   const failed: string[] = [];
   for (const row of rows) {
     try {
-      if (typeof row.beforeSymlink === 'string' && row.beforeSymlink.length > 0) {
+      const kind = row.beforeKind;
+      if (kind === 'file') {
+        if (!row.original) throw new Error('file pre-image missing bytes');
+        try {
+          if (lstatSync(row.abs).isSymbolicLink()) rmSync(row.abs, { force: true });
+        } catch { /* absent */ }
+        writeAtomic(row.abs, row.original, row.mode ?? null);
+      } else if (kind === 'absent') {
+        try { lstatSync(row.abs); rmSync(row.abs, { force: true }); } catch { /* absent */ }
+      } else if (kind === 'symlink' && typeof row.beforeSymlink === 'string' && row.beforeSymlink.length > 0) {
+        try { lstatSync(row.abs); rmSync(row.abs, { force: true }); } catch { /* absent */ }
+        mkdirSync(dirname(row.abs) || '.', { recursive: true });
+        symlinkSync(row.beforeSymlink, row.abs);
+        if (row.original) {
+          const targetAbs = isAbsolute(row.beforeSymlink)
+            ? row.beforeSymlink
+            : resolve(dirname(row.abs), row.beforeSymlink);
+          writeAtomic(targetAbs, row.original, row.mode ?? null);
+        }
+      } else if (typeof row.beforeSymlink === 'string' && row.beforeSymlink.length > 0) {
         try { lstatSync(row.abs); rmSync(row.abs, { force: true }); } catch { /* absent */ }
         mkdirSync(dirname(row.abs) || '.', { recursive: true });
         symlinkSync(row.beforeSymlink, row.abs);
@@ -139,6 +165,86 @@ export function landedCount(value: number): Landed {
   return value as Landed;
 }
 
+/** Stable machine-readable failure codes for structured apply/recovery reports. */
+export type ApplyFailureCode =
+  | 'ambiguous' | 'stale' | 'binary' | 'invalid-utf8' | 'dangling-symlink'
+  | 'already-exists' | 'not-found' | 'no-hunks' | 'nul-content'
+  | 'outside-root' | 'invalid-path' | 'duplicate-target' | 'move-self'
+  | 'context-free' | 'eof-append' | 'unreadable' | 'special-file'
+  | 'conflict' | 'stale-plan' | 'lock' | 'journal' | 'legacy-journal'
+  | 'backup-mismatch' | 'commit-failed' | 'review' | 'unknown';
+
+export interface ApplyFailure {
+  path: string;
+  code: ApplyFailureCode;
+  detail: string;
+}
+
+function failurePathFromMessage(detail: string): string {
+  const patterns: RegExp[] = [
+    /oldString matches \d+ regions in (.+?)(?:;|$)/,
+    /oldString not found in (.+)$/,
+    /^(.+?) is a binary file/,
+    /^(.+?) is not valid UTF-8/,
+    /^(.+?) is a dangling symlink/,
+    /^(.+?) already exists/,
+    /^move target (.+?) already exists/,
+    /^cannot (?:update|delete) (.+?): file does not exist/,
+    /^cannot move (.+?): file does not exist/,
+    /^update (.+?) has no hunks/,
+    /^(.+?): content contains NUL/,
+    /^refusing path outside root: (.+)$/,
+    /^refusing move target outside root: (.+)$/,
+    /^duplicate real target (.+?) \(/,
+    /^cannot move (.+?) onto itself/,
+    /context-free insertion to (.+?) without/,
+    /end-of-file append to (.+)$/,
+    /^cannot read (.+?):/,
+    /for (.+?):/,
+  ];
+  for (const re of patterns) {
+    const m = re.exec(detail);
+    if (m && m[1]) return canonicalRelPath(m[1]);
+  }
+  return '';
+}
+
+export function classifyApplyFailure(detail: string, pathHint = ''): ApplyFailure {
+  const d = String(detail ?? '');
+  const code: ApplyFailureCode =
+    /oldString matches \d+ regions/i.test(d) ? 'ambiguous'
+      : /oldString not found|old text is not present/i.test(d) ? 'stale'
+        : /\bbinary file\b/i.test(d) ? 'binary'
+          : /not valid UTF-8/i.test(d) ? 'invalid-utf8'
+            : /dangling symlink/i.test(d) ? 'dangling-symlink'
+              : /already exists/i.test(d) ? 'already-exists'
+                : /has no hunks/i.test(d) ? 'no-hunks'
+                  : /content contains NUL/i.test(d) ? 'nul-content'
+                    : /outside root|escapes root/i.test(d) ? 'outside-root'
+                      : /invalid (?:move )?path contains NUL/i.test(d) ? 'invalid-path'
+                        : /duplicate real target/i.test(d) ? 'duplicate-target'
+                          : /onto itself/i.test(d) ? 'move-self'
+                            : /context-free insertion/i.test(d) ? 'context-free'
+                              : /end-of-file append/i.test(d) ? 'eof-append'
+                                : /special file|FIFO\/socket\/device/i.test(d) ? 'special-file'
+                                  : /cannot read|unreadable/i.test(d) ? 'unreadable'
+                                    : /legacy v1 symlink row/i.test(d) ? 'legacy-journal'
+                                      : /backup .* does not match its content address|backup is missing|backup is unreadable|malformed v2 journal row/i.test(d) ? 'backup-mismatch'
+                                        : /CONFLICT |changed since that transaction|drifted/i.test(d) ? 'conflict'
+                                          : /another apply is running|apply lock/i.test(d) ? 'lock'
+                                            : /journal .* could not be read/i.test(d) ? 'journal'
+                                              : /could not restore .* half-applied|rolled back .* file/i.test(d) ? 'commit-failed'
+                                                : /file does not exist|does not exist/i.test(d) ? 'not-found'
+                                                  : /review/i.test(d) ? 'review'
+                                                    : 'unknown';
+  const path = pathHint || failurePathFromMessage(d);
+  return { path: canonicalRelPath(path), code, detail: d };
+}
+
+function structuredFailures(errors: readonly string[]): ApplyFailure[] {
+  return errors.map((detail) => classifyApplyFailure(detail)).filter((f) => f.detail.length > 0);
+}
+
 /** What `applyOpsToDisk` reports, whether it wrote or refused. */
 export interface ApplyResult {
   /** Number of mutating changes that actually landed; NO_LANDED on dry-run/refusal. */
@@ -148,6 +254,8 @@ export interface ApplyResult {
   dryRun: boolean;
   results: Array<Record<string, unknown>>;
   errors: string[];
+  /** Machine-readable structured form of `errors`; `errors` remains the rendered text. */
+  failures?: ApplyFailure[];
   blocked?: boolean;
   journal?: string;
   idempotent?: boolean;
@@ -195,9 +303,10 @@ export function containedPath(root: string, p: string): string | null {
   const raw = String(p ?? '');
   if (!raw || raw.includes('\0')) return null;
   const base = resolve(root);
-  const abs = resolve(base, raw);
-  const rel = relative(base, abs);
-  if (!rel || isEscapeRel(rel)) return null;
+  const lexical = resolveContainedPath(raw, root, { rejectMeta: false });
+  if (lexical.verdict !== 'inside' || !lexical.abs) return null;
+  const abs = lexical.abs;
+  if (resolve(abs) === base) return null;
 
   let probe = abs;
   const tail = [];
@@ -258,6 +367,11 @@ function readTextFile(abs: string): ReadText {
 
 function encodeText(text: unknown, { bom = false, eol = '\n' }: { bom?: boolean; eol?: string } = {}): string {
   return `${bom ? '\uFEFF' : ''}${String(text).replace(/\n/g, eol)}`;
+}
+
+/** Canonical LF text for write/add content; every consumer uses this boundary. */
+function canonicalContent(raw: unknown): string {
+  return String(raw ?? '').replace(/\r\n?/g, '\n');
 }
 
 /**
@@ -505,6 +619,7 @@ export interface ReplayRow {
 /** The result of replaying the journal against its own backups. */
 export interface ReplayReport {
   ok: boolean;
+  reason?: string;
   /** The hash chain still validates. */
   chain: boolean;
   txns: number;
@@ -582,6 +697,43 @@ export function replayJournal(root: string): ReplayReport {
           });
           continue;
         }
+        if (Number(row.schema ?? 1) >= JOURNAL_SCHEMA_VERSION) {
+          const bk = row.beforeKind;
+          if (bk !== 'file' && bk !== 'symlink' && bk !== 'absent') {
+            rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: 'schema v2 symlink row has invalid beforeKind' });
+            continue;
+          }
+          if (row.contentEncoding !== 'utf8') {
+            rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: 'schema v2 symlink row has unsupported contentEncoding' });
+            continue;
+          }
+          const input = String(row.inputHash ?? row.before ?? (row.backup == null ? 'absent' : row.backup));
+          if (bk === 'absent') {
+            if (row.backup != null || input !== 'absent') {
+              rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: 'schema v2 absent pre-image carries a backup' });
+              continue;
+            }
+          } else if (bk === 'file') {
+            const backupName = String(row.backup ?? '');
+            if (!backupName || input !== backupName) {
+              rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: 'schema v2 file pre-image is missing its backup hash' });
+              continue;
+            }
+            if (!verifiedBackupPath(root, backupName).ok) {
+              rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: 'backup content does not match its content address' });
+              continue;
+            }
+          } else {
+            if (typeof row.beforeSymlink !== 'string' || !row.beforeSymlink) {
+              rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: 'schema v2 symlink pre-image is missing beforeSymlink' });
+              continue;
+            }
+            if (row.backup && !verifiedBackupPath(root, String(row.backup)).ok) {
+              rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: 'backup content does not match its content address' });
+              continue;
+            }
+          }
+        }
         checked += 1;
         rows.push({ txn: group.txn, path, op, expected, replayed: want, ok: true });
         continue;
@@ -592,6 +744,21 @@ export function replayJournal(root: string): ReplayReport {
       let text: string | null = null;
       let bom = false;
       let eol = '\n';
+      const v2Row = Number(row.schema ?? 1) >= JOURNAL_SCHEMA_VERSION;
+      if (v2Row) {
+        if (row.contentEncoding !== 'utf8') {
+          rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: 'schema v2 row has unsupported contentEncoding' });
+          continue;
+        }
+        if (row.eol !== '\n' && row.eol !== '\r\n') {
+          rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: 'schema v2 row has invalid eol metadata' });
+          continue;
+        }
+        if (typeof row.bom !== 'boolean') {
+          rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: 'schema v2 row is missing bom metadata' });
+          continue;
+        }
+      }
       const moveSource = moveToFrom.get(path);
       if (moveSource && op !== 'delete') {
         const sourceRow = group.rows.find((r) => String(r.path ?? '') === moveSource && r.op !== 'move');
@@ -630,6 +797,12 @@ export function replayJournal(root: string): ReplayReport {
         bom = pre.bom === true;
         eol = pre.eol || '\n';
       }
+      if (v2Row) {
+        // v2 records the post-image encoding explicitly, which matters when a
+        // move carries bytes between files with different EOL/BOM settings.
+        eol = String(row.eol);
+        bom = row.bom === true;
+      }
 
       // Move source rows are deletions. Other ops for the path are applied in
       // order; move ops themselves are structural and never replayed as text.
@@ -640,7 +813,7 @@ export function replayJournal(root: string): ReplayReport {
         let failure: string | undefined;
         for (const o of pathOps) {
           if (o.kind === 'write' || o.kind === 'add') {
-            text = String(o.content ?? '').replace(/\r\n?/g, '\n');
+            text = canonicalContent(o.content);
             continue;
           }
           if (o.kind === 'delete') { text = null; continue; }
@@ -710,8 +883,18 @@ export function replayJournal(root: string): ReplayReport {
     }
   }
 
+  const rowsOk = rows.every((r) => r.ok);
+  const noChecked = groups.length > 0 && checked === 0;
+  const ok = read.errors.length === 0 && chain && rowsOk && drift.length === 0 && !noChecked;
+  let reason: string | undefined;
+  if (read.errors.length) reason = `journal has ${read.errors.length} unreadable line(s); first at line ${read.errors[0]!.line}: ${read.errors[0]!.reason}`;
+  else if (!chain) reason = 'journal hash chain does not verify';
+  else if (!rowsOk) reason = `${rows.filter((r) => !r.ok).length} journal row(s) failed replay`;
+  else if (drift.length) reason = `${drift.length} file(s) drifted from the journal`;
+  else if (noChecked) reason = 'journal has transactions but no row could be checked';
   return {
-    ok: chain && rows.every((r) => r.ok) && drift.length === 0 && (groups.length === 0 || checked > 0),
+    ok,
+    ...(reason ? { reason } : {}),
     chain,
     txns: groups.length,
     checked,
@@ -751,6 +934,7 @@ function deriveRowPostImage(
   let text: string | null = null;
   let bom = false;
   let eol = '\n';
+  const v2Row = Number(row.schema ?? 1) >= JOURNAL_SCHEMA_VERSION;
   const moveSource = moveToFrom.get(path);
   if (moveSource) {
     const sourceRow = groupRows.find((r) => String(r.path ?? '') === moveSource && r.op !== 'move');
@@ -778,11 +962,17 @@ function deriveRowPostImage(
     bom = pre.bom === true;
     eol = pre.eol || '\n';
   }
+  if (v2Row) {
+    if (row.eol !== '\n' && row.eol !== '\r\n') return { ok: false, error: 'schema v2 row has invalid eol metadata' };
+    if (typeof row.bom !== 'boolean') return { ok: false, error: 'schema v2 row is missing bom metadata' };
+    eol = row.eol;
+    bom = row.bom;
+  }
 
   const pathOps = recorded.filter((o) => o.kind !== 'move' && o.path === path);
   for (const o of pathOps) {
     if (o.kind === 'write' || o.kind === 'add') {
-      text = String(o.content ?? '').replace(/\r\n?/g, '\n');
+      text = canonicalContent(o.content);
       continue;
     }
     if (o.kind === 'delete') { text = null; continue; }
@@ -814,6 +1004,7 @@ export function recoverLast(root: string, opts: Opts = {}): {
   restored: number;
   results: Array<Record<string, unknown>>;
   errors: string[];
+  failures?: ApplyFailure[];
   drift: Array<{ path: string; expected: string | null; actual: string | null; modeExpected?: number | null; modeActual?: number | null; unreadable?: string }>;
   forced: boolean;
   rollForward: boolean;
@@ -825,34 +1016,39 @@ export function recoverLast(root: string, opts: Opts = {}): {
   const entries = read.entries;
   const drift: Array<{ path: string; expected: string | null; actual: string | null; modeExpected?: number | null; modeActual?: number | null; unreadable?: string }> = [];
   if (read.errors.length && !force) {
+    const detail = `the journal could not be read (${read.errors.length} bad line(s), first at line ${read.errors[0].line}); refusing to recover rather than restore from a log with holes in it — run \`thaum audit\`, then re-run with force if you are sure`;
     return {
       restored: 0,
       results: [],
-      errors: [`the journal could not be read (${read.errors.length} bad line(s), first at line ${read.errors[0].line}); refusing to recover rather than restore from a log with holes in it — run \`thaum audit\`, then re-run with force if you are sure`],
+      errors: [detail],
+      failures: [{ path: '', code: 'journal', detail }],
       drift,
       forced: false,
       rollForward,
     };
   }
   if (!entries.length) {
-    return { restored: 0, results: [], errors: ['no journal entries to recover'], drift, forced: force, rollForward };
+    return { restored: 0, results: [], errors: ['no journal entries to recover'], failures: [{ path: '', code: 'not-found', detail: 'no journal entries to recover' }], drift, forced: force, rollForward };
   }
   const txnStates = readTxnStates(root);
   let txn: unknown;
   if (requestedTxn) {
     const match = entries.find((e) => String(e.txn) === requestedTxn);
     if (!match) {
-      return { restored: 0, results: [], errors: [`no journal entries for transaction ${requestedTxn}`], drift, forced: force, rollForward };
+      const detail = `no journal entries for transaction ${requestedTxn}`;
+      return { restored: 0, results: [], errors: [detail], failures: [{ path: '', code: 'not-found', detail }], drift, forced: force, rollForward };
     }
     txn = match.txn;
   } else {
     const recoverable = entries.filter((e) => txnStates.get(String(e.txn ?? '')) !== 'aborted');
     if (!recoverable.length) {
-      return { restored: 0, results: [], errors: [], drift, forced: force, rollForward };
+      return { restored: 0, results: [], errors: [], failures: [], drift, forced: force, rollForward };
     }
     txn = recoverable[recoverable.length - 1].txn;
   }
   const txnId = String(txn);
+  try {
+    return withLock(root, () => {
   const state = txnStates.get(txnId);
   const uncommitted = state === 'begun';
   const groupRows = entries.filter((e) => e.txn === txn);
@@ -861,10 +1057,18 @@ export function recoverLast(root: string, opts: Opts = {}): {
   const errors: string[] = [];
 
   for (const e of slice) {
+    if (Number(e.schema ?? 1) < JOURNAL_SCHEMA_VERSION && (String(e.op ?? '') === 'symlink' || typeof e.symlink === 'string')) {
+      errors.push(`refusing to recover legacy v1 symlink row for ${e.path}: its pre-image kind is not recorded; upgrade the journal or inspect it manually`);
+      continue;
+    }
     const abs = containedPath(root, String(e.path));
     if (!abs) { errors.push(`refusing path outside root: ${e.path}`); continue; }
     const symlinkTarget = e.symlink != null ? String(e.symlink) : null;
     const beforeSymlink = typeof e.beforeSymlink === 'string' ? e.beforeSymlink : undefined;
+    const v2 = Number(e.schema ?? 1) >= JOURNAL_SCHEMA_VERSION;
+    const beforeKind: JournalBeforeKind | null = v2 && (e.beforeKind === 'file' || e.beforeKind === 'symlink' || e.beforeKind === 'absent')
+      ? e.beforeKind
+      : null;
     let currentState: FileHashState | null = null;
     let actual: string | null = null;
     let actualTarget: string | null = null;
@@ -923,9 +1127,30 @@ export function recoverLast(root: string, opts: Opts = {}): {
       }
       if (moved) drift.push({ path: String(e.path), expected: recordedAfter, actual, ...(modeMoved ? { modeExpected, modeActual } : {}) });
 
+      // Schema v2 rows state their pre-image kind explicitly. Handle file and
+      // absent pre-images before the legacy symlink heuristic so a forced
+      // symlink move onto a file restores the file bytes, not the new link.
+      if (beforeKind === 'file') {
+        const backupName = String(e.backup ?? '');
+        if (!backupName) { errors.push(`malformed v2 journal row for ${e.path}: beforeKind=file without backup`); continue; }
+        const backup = verifiedBackupPath(root, backupName);
+        if (!backup.ok) { errors.push(`backup ${backupName} for ${e.path} does not match its content address`); continue; }
+        try { lstatSync(abs); rmSync(abs, { force: true }); } catch { /* absent */ }
+        mkdirSync(dirname(abs) || '.', { recursive: true });
+        writeAtomic(abs, readFileSync(backup.file), modeNumber(e.beforeMode ?? e.mode));
+        results.push({ path: e.path, action: 'restored', beforeKind });
+        continue;
+      }
+      if (beforeKind === 'absent') {
+        try { lstatSync(abs); rmSync(abs, { force: true }); results.push({ path: e.path, action: 'removed', beforeKind }); } catch { /* absent */ }
+        continue;
+      }
+
       // Restore a pre-image that was a symlink (including a removed/moved source
       // link or a legacy symlink row whose pre-image was the link itself).
-      const restoreLinkTarget = beforeSymlink !== undefined ? beforeSymlink : (symlinkTarget !== null ? symlinkTarget : undefined);
+      const restoreLinkTarget = beforeKind === 'symlink'
+        ? beforeSymlink
+        : beforeSymlink !== undefined ? beforeSymlink : (symlinkTarget !== null ? symlinkTarget : undefined);
       if (restoreLinkTarget !== undefined) {
         const backup = e.backup
           ? verifiedBackupPath(root, String(e.backup))
@@ -1004,20 +1229,46 @@ export function recoverLast(root: string, opts: Opts = {}): {
     if (e.symlink != null) {
       const target = String(e.symlink);
       let already = false;
+      let currentIsLink = false;
       try {
-        already = lstatSync(abs).isSymbolicLink() && readlinkSync(abs) === target;
+        currentIsLink = lstatSync(abs).isSymbolicLink();
+        already = currentIsLink && readlinkSync(abs) === target;
       } catch { already = false; }
       if (already) {
         results.push({ path: e.path, action: 'already-applied' });
         continue;
       }
-      const preExpected = preHash;
-      const moved = actual != null && preExpected != null && actual !== preExpected
-        && (postHash == null || actual !== postHash);
-      if (moved && !force) {
-        drift.push({ path: String(e.path), expected: postHash, actual });
-        errors.push(`${e.path} changed since that transaction (expected ${postHash ?? '(absent)'}, found ${actual ?? '(absent)'}); refusing to roll forward — re-run with force to overwrite newer work`);
-        continue;
+      if (v2 && beforeKind === 'file') {
+        const cur = fileHashState(abs);
+        if (cur.status === 'unreadable') {
+          errors.push(`cannot read ${e.path}: ${cur.code}; refusing to roll forward`);
+          continue;
+        }
+        const preExpected = e.backup == null ? null : String(e.backup);
+        const curHash = cur.status === 'present' ? cur.hash : null;
+        const preMatches = preExpected != null && curHash === preExpected;
+        if (!preMatches && !force) {
+          drift.push({ path: String(e.path), expected: preExpected ?? 'absent', actual: curHash });
+          errors.push(`${e.path} changed since that transaction (expected ${preExpected ?? '(absent)'}, found ${curHash ?? '(absent)'}); refusing to roll forward — re-run with force to overwrite newer work`);
+          continue;
+        }
+      } else if (v2 && beforeKind === 'symlink') {
+        const preExpected = beforeSymlink;
+        const preMatches = preExpected != null && currentIsLink && readlinkSync(abs) === preExpected;
+        if (!preMatches && !force) {
+          drift.push({ path: String(e.path), expected: preExpected ?? null, actual: actualTarget });
+          errors.push(`${e.path} changed since that transaction (expected symlink ${preExpected ?? '(unknown)'}, found ${actualTarget ?? '(not a symlink)'}); refusing to roll forward — re-run with force to overwrite newer work`);
+          continue;
+        }
+      } else {
+        const preExpected = preHash;
+        const moved = actual != null && preExpected != null && actual !== preExpected
+          && (postHash == null || actual !== postHash);
+        if (moved && !force) {
+          drift.push({ path: String(e.path), expected: postHash, actual });
+          errors.push(`${e.path} changed since that transaction (expected ${postHash ?? '(absent)'}, found ${actual ?? '(absent)'}); refusing to roll forward — re-run with force to overwrite newer work`);
+          continue;
+        }
       }
       try { lstatSync(abs); rmSync(abs, { force: true }); } catch { /* absent */ }
       symlinkSync(target, abs);
@@ -1065,7 +1316,12 @@ export function recoverLast(root: string, opts: Opts = {}): {
   if (uncommitted && !errors.length) {
     appendTxnState(root, txnId, rollForward ? 'committed' : 'aborted');
   }
-  return { txn, restored: results.length, results, errors, drift, forced: force, rollForward };
+  return { txn, restored: results.length, results, errors, failures: structuredFailures(errors), drift, forced: force, rollForward };
+    });
+  } catch (err) {
+    const detail = (err as Error).message;
+    return { txn, restored: 0, results: [], errors: [detail], failures: [{ path: '', code: 'lock', detail }], drift, forced: force, rollForward };
+  }
 }
 
 /* ----------------------------------- lock --------------------------------- */
@@ -1348,6 +1604,8 @@ interface FileState {
   symlinkTarget?: string;
   /** The link target before this transaction touched the path, if it was a link. */
   originalSymlink?: string;
+  /** What occupied the path before this transaction; authoritative for v2 recovery. */
+  originalKind: JournalBeforeKind;
   dangling: boolean;
   /** Set once a staged temp file exists for this path. */
   tmp?: string;
@@ -1385,7 +1643,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
         const absent: FileState = {
           abs, original: null, binary: false, invalidUtf8: false, text: null,
           bom: false, eol: '\n', deleted: false, mode: null, originalMode: null,
-          isSymlink: false, dangling: false,
+          isSymlink: false, dangling: false, originalKind: 'absent',
         };
         state.set(abs, absent);
         return absent;
@@ -1440,6 +1698,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       mode,
       originalMode: mode,
       isSymlink,
+      originalKind: isSymlink ? 'symlink' : 'file',
       ...(symlinkTarget !== undefined ? { symlinkTarget, originalSymlink: symlinkTarget } : {}),
       dangling,
     };
@@ -1459,17 +1718,25 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   const plannedCount = (): number => results.filter((r) => (
     r.action !== 'already-applied' && r.action !== 'would-edit' && r.action !== 'excluded' && r.action !== 'unchanged'
   )).length;
-  const blocked = (list: ApplyConflict[], planned = plannedCount()): ApplyResult => ({
-    applied: NO_LANDED,
-    planned,
-    dryRun,
-    results: [...results],
-    errors: list.map((c) => c.reason === 'unreadable'
+  const blocked = (list: ApplyConflict[], planned = plannedCount()): ApplyResult => {
+    const errorsOut = list.map((c) => c.reason === 'unreadable'
       ? `cannot read ${c.path}: ${c.unreadable || 'unreadable'}; nothing was written`
-      : `CONFLICT ${c.path}: expected ${c.expected}, found ${c.actual ?? '(absent)'}; nothing was written`),
-    blocked: true,
-    conflicts: list,
-  });
+      : `CONFLICT ${c.path}: expected ${c.expected}, found ${c.actual ?? '(absent)'}; nothing was written`);
+    return {
+      applied: NO_LANDED,
+      planned,
+      dryRun,
+      results: [...results],
+      errors: errorsOut,
+      failures: list.map((c, i) => ({
+        path: canonicalRelPath(c.path),
+        code: c.reason === 'unreadable' ? 'unreadable' : (c.reason === 'changed-since-plan' ? 'stale-plan' : 'conflict'),
+        detail: errorsOut[i]!,
+      })),
+      blocked: true,
+      conflicts: list,
+    };
+  };
 
   for (const [rel, expected] of expectationMap(opts.expectHashes)) {
     const abs = containedPath(rootAbs, rel);
@@ -1477,19 +1744,6 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       conflicts.push({ path: rel, expected, actual: null, reason: 'unreadable', unreadable: 'path is outside root or root is unavailable' });
       continue;
     }
-    try {
-      const rootReal = realpathSync(rootAbs);
-      const targetReal = realpathSync(abs);
-      const realRel = canonicalRelPath(relative(rootReal, targetReal));
-      if (realRel !== canonicalRelPath(rel)) {
-        let isLink = false;
-        try { isLink = lstatSync(abs).isSymbolicLink(); } catch { /* already realpath-validated */ }
-        if (!isLink) {
-          conflicts.push({ path: rel, expected, actual: null, reason: 'unreadable', unreadable: `on-disk realpath resolves to ${realRel}, not ${canonicalRelPath(rel)}` });
-          continue;
-        }
-      }
-    } catch { /* absent path is checked by fileHashState below */ }
     const state = fileHashState(abs);
     if (state.status === 'unreadable') {
       conflicts.push({ path: rel, expected, actual: null, reason: 'unreadable', unreadable: state.message || state.code });
@@ -1512,11 +1766,17 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     });
     const report = reviewOps(reviewable, opts);
     if (!report.ok) {
+      const reviewErrors = report.issues.filter((i) => i.level === 'error').map((i) => i.message);
       return {
         applied: NO_LANDED,
         dryRun,
         results: [...results],
-        errors: report.issues.filter((i) => i.level === 'error').map((i) => i.message),
+        errors: reviewErrors,
+        failures: report.issues.filter((i) => i.level === 'error').map((i) => ({
+          path: canonicalRelPath(i.path ?? ''),
+          code: 'review' as const,
+          detail: i.message,
+        })),
         blocked: true,
       };
     }
@@ -1578,7 +1838,11 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
         errors.push(`${op.path} already exists; use force to overwrite an existing file`);
         continue;
       }
-      st.text = String(op.content ?? '');
+      st.text = canonicalContent(op.content);
+      if (st.text.includes('\0')) {
+        errors.push(`${op.path}: content contains NUL; refusing to write a file this tool cannot re-read`);
+        continue;
+      }
       st.deleted = false;
       st.isSymlink = false;
       delete st.symlinkTarget;
@@ -1621,14 +1885,16 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       if (from.original == null && !from.dangling && !from.isSymlink) { errors.push(`cannot move ${primary}: file does not exist`); continue; }
       if ((to.original != null || to.dangling || to.isSymlink) && !force) { errors.push(`move target ${op.to} already exists; use force to overwrite`); continue; }
       if (from.isSymlink) {
+        // Preserve the destination's pre-image (bytes, mode, old link target and
+        // kind) so schema v2 can restore it if this forced move is rolled back.
         to.isSymlink = true;
         to.symlinkTarget = from.symlinkTarget;
-        to.original = null;
         to.text = null;
         to.deleted = false;
         to.dangling = false;
+        to.bom = false;
+        to.eol = '\n';
         to.mode = from.mode;
-        to.originalMode = from.originalMode;
       } else {
         to.isSymlink = false;
         delete to.symlinkTarget;
@@ -1638,7 +1904,6 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
         to.bom = from.bom;
         to.eol = from.eol;
         to.mode = from.mode;
-        to.originalMode = from.originalMode;
       }
       from.text = null;
       from.deleted = true;
@@ -1649,6 +1914,12 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     }
 
     if (op.kind === 'update') {
+      if (!Array.isArray(op.hunks) || !op.hunks.length) {
+        errors.push(`update ${op.path} has no hunks`);
+        continue;
+      }
+      const shapeProblem = validateOpShape(op);
+      if (shapeProblem) { errors.push(shapeProblem); continue; }
       const st = getState(abs);
       if (!st) continue;
       if (st.invalidUtf8) { errors.push(`${op.path} is not valid UTF-8 text; refusing to edit`); continue; }
@@ -1659,52 +1930,39 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
         errors.push(`cannot update ${op.path}: file does not exist`);
         continue;
       }
-      let text = st.text ?? '';
-      let changed = 0;
-      let already = 0;
       let modeChanged = false;
       if (op.modeChange?.new) {
         const mode = modeNumber(op.modeChange.new);
         if (mode != null && mode !== st.mode) { st.mode = mode; modeChanged = true; mark(st); }
       }
-      // Index and language profile are per text version, not per hunk: a new
-      // FileIndex is only needed after a hunk actually changed the text.
-      let index = indexOf(text);
-      let profile = detectProfile(op.path ?? '', text, opts);
-      for (const h of op.hunks || []) {
-        const policy: ResolvePolicy = {
-          ...(fuzzy ? { fuzzy: true } : {}),
-          ...(Number.isFinite(h.startOld) ? { startOld: Number(h.startOld) } : {}),
-          replaceAll: op.replaceAll === true,
-          ...(profile ? { profile } : {}),
-        };
-        const res = resolveHunk(index, h, policy);
-        const out = applyResolution(index, res, { replaceAll: op.replaceAll === true });
-        if (!out.ok) {
-          if (res.kind === 'ambiguous') {
-            errors.push(op.replaceAll === true
-              ? `oldString matches ${res.count} regions in ${op.path}`
-              : `oldString matches ${res.count} regions in ${op.path}; mark the patch replaceAll to change all of them`);
-          } else if (res.kind === 'context-free') {
-            errors.push(`cannot apply a context-free insertion to ${op.path} without a patch tool or line numbers`);
-          } else if (res.kind === 'eof-append') {
-            errors.push(`cannot apply the end-of-file append to ${op.path}`);
-          } else {
-            errors.push(`oldString not found in ${op.path}`);
-          }
-          continue;
+      const sim = simulateUpdate(st.text ?? '', op, { fuzzy, applyOpts: opts });
+      for (const step of sim.steps) {
+        if (step.outcome.ok && step.resolution.kind === 'already-applied') {
+          results.push({ kind: 'update', path: op.path, action: 'already-applied' });
         }
-        if (out.changed) {
-          text = out.text;
-          changed += 1;
-          index = indexOf(text);
-          profile = detectProfile(op.path ?? '', text, opts);
+      }
+      if (sim.failure) {
+        const kind = sim.failure.resolutionKind;
+        if (kind === 'ambiguous') {
+          const count = sim.failure.count ?? 0;
+          errors.push(op.replaceAll === true
+            ? `oldString matches ${count} regions in ${op.path}`
+            : `oldString matches ${count} regions in ${op.path}; mark the patch replaceAll to change all of them`);
+        } else if (kind === 'context-free') {
+          errors.push(`cannot apply a context-free insertion to ${op.path} without a patch tool or line numbers`);
+        } else if (kind === 'eof-append') {
+          errors.push(`cannot apply the end-of-file append to ${op.path}`);
         } else {
-          already += 1;
-          if (res.kind === 'already-applied') {
-            results.push({ kind: 'update', path: op.path, action: 'already-applied' });
-          }
+          errors.push(`oldString not found in ${op.path}`);
         }
+        continue;
+      }
+      const text = sim.text;
+      const changed = sim.changed;
+      const already = sim.already;
+      if (text.includes('\0')) {
+        errors.push(`${op.path}: content contains NUL; refusing to write a file this tool cannot re-read`);
+        continue;
       }
       if (changed) {
         st.text = text;
@@ -1730,17 +1988,23 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   if (dryRun && !errors.length) {
     const previewRead = readJournal(rootAbs);
     if (previewRead.errors.length) {
+      const detail = `the journal at ${journalPath} could not be read (${previewRead.errors[0]!.file}:${previewRead.errors[0]!.line}: ${previewRead.errors[0]!.reason}); refusing a dry-run plan over a corrupt journal`;
       return {
         applied: NO_LANDED, planned: applied, dryRun, results: [...results], blocked: true, journal: journalPath,
-        errors: [`the journal at ${journalPath} could not be read (${previewRead.errors[0]!.file}:${previewRead.errors[0]!.line}: ${previewRead.errors[0]!.reason}); refusing a dry-run plan over a corrupt journal`],
+        errors: [detail],
+        failures: [{ path: '', code: 'journal', detail }],
       };
     }
   }
   if (errors.length || dryRun) {
-    return { applied: NO_LANDED, planned: applied, dryRun, results, errors, ...(excluded.length ? { excluded } : {}) };
+    return {
+      applied: NO_LANDED, planned: applied, dryRun, results, errors,
+      failures: structuredFailures(errors),
+      ...(excluded.length ? { excluded } : {}),
+    };
   }
   if (!ops || !ops.length) {
-    return { applied: NO_LANDED, planned: 0, dryRun: false, results: [], errors: [] };
+    return { applied: NO_LANDED, planned: 0, dryRun: false, results: [], errors: [], failures: [] };
   }
 
   // Canonical hash over op semantics (sorted keys, NFC/slash paths, normalized
@@ -1931,8 +2195,20 @@ interface PlanRow {
       const symlinkHash = p.symlinkTarget !== undefined ? sha1(Buffer.from(`symlink:${p.symlinkTarget}`, 'utf8')) : null;
       const after = p.symlinkTarget !== undefined ? symlinkHash : p.nextBuf ? sha1(p.nextBuf) : null;
       const beforeSymlink = p.st.originalSymlink;
-      const rowModeChanged = p.symlinkTarget === undefined && p.st.mode != null && p.st.originalMode != null && p.st.mode !== p.st.originalMode;
+      const beforeKind: JournalBeforeKind = p.st.originalKind;
+      const afterKind: JournalAfterKind = p.symlinkTarget !== undefined || (beforeKind === 'symlink' && !p.st.deleted)
+        ? 'symlink'
+        : p.st.deleted || !p.nextBuf
+          ? 'absent'
+          : 'file';
+      const rowModeChanged = afterKind !== 'symlink' && p.st.mode != null && p.st.originalMode != null && p.st.mode !== p.st.originalMode;
       prevHash = appendJournal(rootAbs, {
+        schema: JOURNAL_SCHEMA_VERSION,
+        contentEncoding: 'utf8',
+        eol: afterKind === 'symlink' ? '\n' : p.st.eol,
+        bom: afterKind === 'symlink' ? false : p.st.bom,
+        beforeKind,
+        afterKind,
         txn,
         idem,
         at,
@@ -2002,6 +2278,7 @@ interface PlanRow {
         [...committed].reverse().map((p) => ({
           abs: p.abs, rel: p.rel, original: p.st.original, mode: p.st.originalMode,
           beforeSymlink: p.st.originalSymlink,
+          beforeKind: p.st.originalKind,
         })),
       );
       for (const p of plan) {
@@ -2026,20 +2303,28 @@ interface PlanRow {
 
   if (replayed) return replayed;
   if (lockError) {
-    return { applied: NO_LANDED, dryRun: false, results: [...results], errors: [lockError], blocked: true, journal: journalPath };
+    return {
+      applied: NO_LANDED, dryRun: false, results: [...results], errors: [lockError], blocked: true, journal: journalPath,
+      failures: [{ path: '', code: 'lock', detail: lockError }],
+    };
   }
   if (journalBlocked) {
-    return { applied: NO_LANDED, dryRun: false, results: [], errors: [journalBlocked], blocked: true, journal: journalPath };
+    return {
+      applied: NO_LANDED, dryRun: false, results: [], errors: [journalBlocked], blocked: true, journal: journalPath,
+      failures: [{ path: '', code: 'journal', detail: journalBlocked }],
+    };
   }
   if (conflicts.length) return blocked(conflicts);
   if (commitFailure) {
     return {
       applied: NO_LANDED, dryRun: false, results: [], errors: [commitFailure], blocked: true, journal: journalPath,
+      failures: [{ path: '', code: 'commit-failed', detail: commitFailure }],
     };
   }
 
   return {
-    applied: landedCount(applied), planned: applied, dryRun, results, errors, journal: journalPath,
+    applied: landedCount(applied), planned: applied, dryRun, results, errors,
+    failures: structuredFailures(errors), journal: journalPath,
     ...(excluded.length ? { excluded } : {}),
     ...(nearDuplicateHints ? { nearDuplicateHints } : {}),
   };

@@ -49,7 +49,7 @@ test('exact statistics primitives agree with their definitions', () => {
 });
 
 test('estimated claims carry evidence but never become known or passing', () => {
-  const ev = [{ kind: 'ledger', id: 'feedback-1', note: '12 ok / 2 bad' }];
+  const ev: [{ kind: string; id: string; note: string }] = [{ kind: 'ledger', id: 'feedback-1', note: '12 ok / 2 bad' }];
   const est = estimated(true, ev);
   assert.equal(est.status, 'estimated');
   assert.equal(isEstimated(est), true);

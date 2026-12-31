@@ -13,9 +13,9 @@ import {
   rat, addR, mulR, divR, formatRational,
   type Rational,
 } from './posterior.js';
-import { proven, unknown, type Claim, type EvidenceRef } from './claim.js';
+import { proven, unknown, nonEmptyEvidence, type Claim, type EvidenceRef } from './claim.js';
 
-export const THETA = '*';
+export const THETA = '\u0000Θ';
 export type Key = string;
 export type MassMap = ReadonlyMap<Key, Rational>;
 
@@ -31,14 +31,29 @@ export interface Mass {
 export const ZERO = rat(0n, 1n);
 export const ONE = rat(1n, 1n);
 
-/** Sorted ids joined by a private separator; Θ alone means "any placement". */
+/** Sorted ids joined by an escaped private separator; Θ alone means "any placement". */
 export function keyOf(ids: readonly string[]): Key {
   const clean = [...new Set(ids.map(String).filter((s) => s.length > 0))].sort();
-  return clean.length ? clean.join('\u0001') : THETA;
+  return clean.length
+    ? `\u0001${clean.map((id) => id.replace(/\u0001/g, '\u0001\u0001')).join('\u0001')}`
+    : THETA;
 }
 
 export function idsOf(key: Key): string[] {
-  return key === THETA ? [] : key.split('\u0001').filter(Boolean);
+  if (key === THETA) return [];
+  if (!key.startsWith('\u0001')) return key.split('\u0001').filter(Boolean);
+  const body = key.slice(1);
+  const out: string[] = [];
+  let cur = '';
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i]!;
+    if (ch !== '\u0001') { cur += ch; continue; }
+    if (body[i + 1] === '\u0001') { cur += '\u0001'; i += 1; continue; }
+    out.push(cur);
+    cur = '';
+  }
+  out.push(cur);
+  return out.filter((id) => id.length > 0);
 }
 
 export function universal(key: Key): boolean {
@@ -119,7 +134,7 @@ export function combine(a: Mass, b: Mass): { mass: Mass; conflict: Rational } {
 
 /** Belief in singleton `c`: mass assigned exactly to {c}. */
 export function belief(m: Mass, c: string): Rational {
-  return m.m.get(keyOf([c])) ?? ZERO;
+  return m.m.get(keyOf([c])) ?? m.m.get(c) ?? ZERO;
 }
 
 /** Plausibility in singleton `c`: all mass whose focal set contains c. */
@@ -154,9 +169,15 @@ export interface DecisionOptions {
 }
 
 export interface Decision {
+  /** The certified placement; null whenever the claim is not proven. */
   top: string | null;
+  /** Leading candidate id for diagnostics even when top is refused. */
+  candidate: string | null;
   interval: { bel: Rational; pl: Rational };
+  /** Cumulative conflict carried by the mass (diagnostic and thresholded). */
   conflict: Rational;
+  /** Conflict of the most recent combination (normalization hazard). */
+  lastConflict?: Rational;
   vacuity: Rational;
   /** Candidate intervals used to choose the top, deterministic order. */
   candidates: Array<{ id: string; bel: Rational; pl: Rational }>;
@@ -170,7 +191,8 @@ export interface Decision {
  * evidence. Every refusal remains `unknown` with a concrete reason.
  */
 export function decide(m: Mass, o: DecisionOptions): Decision {
-  const conflict = m.lastConflict ?? m.conflict;
+  const cumulative = m.conflict;
+  const lastConflict = m.lastConflict ?? cumulative;
   const vac = vacuity(m);
   const ids = candidateIds(m);
   const candidates = ids.map((id) => ({ id, bel: belief(m, id), pl: plausibility(m, id) }))
@@ -186,44 +208,54 @@ export function decide(m: Mass, o: DecisionOptions): Decision {
   const about = o.about ? [...o.about] : [];
   const claimOpts = { about };
   const maxVacuity = o.maxVacuity ?? ONE;
+  const conflictExceeded = cumulative.num * o.maxConflict.den >= o.maxConflict.num * cumulative.den
+    || lastConflict.num * o.maxConflict.den >= o.maxConflict.num * lastConflict.den;
 
   if (vac.num * maxVacuity.den >= maxVacuity.num * vac.den) {
     return {
-      top: null, interval, conflict, vacuity: vac, candidates,
+      top: null, candidate: top?.id ?? null, interval, conflict: cumulative, lastConflict,
+      vacuity: vac, candidates,
       claim: unknown<string>('no evidence: the mass is entirely vacuous', claimOpts),
     };
   }
-  if (conflict.num * o.maxConflict.den >= o.maxConflict.num * conflict.den) {
+  if (conflictExceeded) {
     return {
-      top: top?.id ?? null, interval, conflict, vacuity: vac, candidates,
-      claim: unknown<string>(`conflicting evidence (conflict ${formatRational(conflict)} >= ${formatRational(o.maxConflict)})`, claimOpts),
+      top: null, candidate: top?.id ?? null, interval, conflict: cumulative, lastConflict,
+      vacuity: vac, candidates,
+      claim: unknown<string>(
+        `conflicting evidence (cumulative ${formatRational(cumulative)}, last combination ${formatRational(lastConflict)}; threshold ${formatRational(o.maxConflict)})`,
+        claimOpts,
+      ),
     };
   }
   if (!top) {
     return {
-      top: null, interval, conflict, vacuity: vac, candidates,
+      top: null, candidate: null, interval, conflict: cumulative, lastConflict,
+      vacuity: vac, candidates,
       claim: unknown<string>('no candidate placement has any committed mass', claimOpts),
     };
   }
   if (top.bel.num * o.minBelief.den < o.minBelief.num * top.bel.den) {
     return {
-      top: top.id, interval, conflict, vacuity: vac, candidates,
+      top: null, candidate: top.id, interval, conflict: cumulative, lastConflict,
+      vacuity: vac, candidates,
       claim: unknown<string>(
         `top candidate ${top.id} is plausible (${formatRational(top.pl)}) but only believed at ${formatRational(top.bel)} (< ${formatRational(o.minBelief)})`,
         claimOpts,
       ),
     };
   }
-  const evidence: EvidenceRef[] = [
+  const evidence = nonEmptyEvidence([
     ...(o.evidence ?? []),
     {
       kind: 'belief',
       id: top.id,
-      note: `bel ${formatRational(top.bel)}, pl ${formatRational(top.pl)}, conflict ${formatRational(conflict)}, vacuous ${formatRational(vac)}`,
+      note: `bel ${formatRational(top.bel)}, pl ${formatRational(top.pl)}, conflict ${formatRational(cumulative)}, lastConflict ${formatRational(lastConflict)}, vacuous ${formatRational(vac)}`,
     },
-  ];
+  ], 'belief decision');
   return {
-    top: top.id, interval, conflict, vacuity: vac, candidates,
+    top: top.id, candidate: top.id, interval, conflict: cumulative, lastConflict,
+    vacuity: vac, candidates,
     claim: proven(top.id, evidence, claimOpts),
   };
 }
@@ -232,8 +264,10 @@ export function decide(m: Mass, o: DecisionOptions): Decision {
 export function decisionJson(d: Decision): Record<string, unknown> {
   return {
     top: d.top,
+    candidate: d.candidate,
     interval: { bel: `${d.interval.bel.num}/${d.interval.bel.den}`, pl: `${d.interval.pl.num}/${d.interval.pl.den}` },
     conflict: `${d.conflict.num}/${d.conflict.den}`,
+    ...(d.lastConflict ? { lastConflict: `${d.lastConflict.num}/${d.lastConflict.den}` } : {}),
     vacuity: `${d.vacuity.num}/${d.vacuity.den}`,
     claim: { status: d.claim.status, reason: d.claim.reason ?? null, evidence: d.claim.evidence },
     candidates: d.candidates.map((c) => ({

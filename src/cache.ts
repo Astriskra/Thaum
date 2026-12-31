@@ -81,20 +81,18 @@ export function configFingerprint(opts: Opts = {}): string {
 
 const CM_WIDTH = 65536;
 const CM_DEPTH = 4;
-const CM_SEEDS = [
-  0x9e3779b97f4a7c15n,
-  0xbf58476d1ce4e5b9n,
-  0x94d049bb133111ebn,
-  0x165667b19e7cbcbfn,
-] as const;
 
-function fnv1a(key: string, seed: bigint): bigint {
-  let h = 0xcbf29ce484222325n ^ seed;
+function cmIndices(key: string): [number, number, number, number] {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
   for (let i = 0; i < key.length; i += 1) {
-    h ^= BigInt(key.charCodeAt(i));
-    h = (h * 0x100000001b3n) & 0xffffffffffffffffn;
+    const c = key.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ c, 0x85ebca6b) >>> 0;
   }
-  return h;
+  const h3 = Math.imul(h1 ^ h2, 0xc2b2ae35) >>> 0;
+  const h4 = Math.imul(h2 ^ (h1 >>> 1), 0x27d4eb2f) >>> 0;
+  return [h1 % CM_WIDTH, h2 % CM_WIDTH, h3 % CM_WIDTH, h4 % CM_WIDTH];
 }
 
 class CountMinSketch {
@@ -106,8 +104,9 @@ class CountMinSketch {
   }
 
   inc(key: string): void {
+    const indices = cmIndices(key);
     for (let d = 0; d < CM_DEPTH; d += 1) {
-      const idx = Number(fnv1a(key, CM_SEEDS[d]!) % BigInt(CM_WIDTH));
+      const idx = indices[d]!;
       const row = this.rows[d]!;
       if (row[idx]! < 0xffff) row[idx]! += 1;
     }
@@ -121,10 +120,10 @@ class CountMinSketch {
   }
 
   estimate(key: string): number {
+    const indices = cmIndices(key);
     let min = 0xffff;
     for (let d = 0; d < CM_DEPTH; d += 1) {
-      const idx = Number(fnv1a(key, CM_SEEDS[d]!) % BigInt(CM_WIDTH));
-      const value = this.rows[d]![idx]!;
+      const value = this.rows[d]![indices[d]!]!;
       if (value < min) min = value;
     }
     return min;

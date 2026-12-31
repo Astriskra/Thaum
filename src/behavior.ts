@@ -24,6 +24,12 @@ function clamp01(v: Rational): Rational {
 function maxR(a: Rational, b: Rational): Rational { return cmpR(a, b) >= 0 ? a : b; }
 function minR(a: Rational, b: Rational): Rational { return cmpR(a, b) <= 0 ? a : b; }
 
+function trialCount(trials: unknown): number {
+  const raw = Number(trials);
+  if (Number.isFinite(raw) && raw < 0) throw new Error('trials must be a non-negative number');
+  return Math.max(0, Math.floor(Number.isFinite(raw) ? raw : 0));
+}
+
 function fraction(v: Rational | null | undefined): string {
   return v ? `${v.num}/${v.den}` : '0/1';
 }
@@ -125,11 +131,16 @@ export class ClassicalConditioning {
     return this.associations.get(this.key(cs, us));
   }
 
-  /** Summed associative strength elicited by a compound CS. */
-  predict(compound: readonly string[], us: string): Rational {
+  /** Raw summed associative strength (R-W error term; may exceed [0,1]). */
+  private sumV(compound: readonly string[], us: string): Rational {
     let total = ZERO;
     for (const cs of compound) total = addR(total, this.associations.get(this.key(cs, us))?.strength ?? ZERO);
-    return clamp01(total);
+    return total;
+  }
+
+  /** Summed associative strength elicited by a compound CS, response clamped to [0,1]. */
+  predict(compound: readonly string[], us: string): Rational {
+    return clamp01(this.sumV(compound, us));
   }
 
   /** Rescorla-Wagner conditioning trial(s); compound CS produces blocking. */
@@ -142,12 +153,19 @@ export class ClassicalConditioning {
     const alpha = unitRate(options.alpha, rat(1n, 2n), 'alpha');
     const beta = unitRate(options.beta, rat(1n, 2n), 'beta');
     const lambda = parseFraction(options.lambda, ONE);
-    const n = Math.max(1, Math.floor(Number(trials) || 1));
+    const n = trialCount(trials);
+    if (n === 0) {
+      const prediction = this.sumV(compound, us);
+      return {
+        prediction, error: subR(lambda, prediction), delta: ZERO, strengths: {},
+        explanation: `R-W 0 trial(s): no change (P=${fraction(prediction)} λ=${fraction(lambda)})`,
+      };
+    }
     let last: ConditionResult = {
       prediction: ZERO, error: lambda, delta: ZERO, strengths: {}, explanation: '',
     };
     for (let t = 0; t < n; t += 1) {
-      const prediction = this.predict(compound, us);
+      const prediction = this.sumV(compound, us);
       const error = subR(lambda, prediction);
       const deltas: Record<string, Rational> = {};
       const unique = [...new Set(compound.filter(Boolean))];
@@ -183,10 +201,17 @@ export class ClassicalConditioning {
   extinguish(compound: readonly string[], us: string, options: ConditioningOptions = {}, trials = 1): ConditionResult {
     const alpha = unitRate(options.alpha, rat(1n, 2n), 'alpha');
     const beta = unitRate(options.beta, rat(1n, 2n), 'beta');
-    const n = Math.max(1, Math.floor(Number(trials) || 1));
+    const n = trialCount(trials);
+    if (n === 0) {
+      const prediction = this.sumV(compound, us);
+      return {
+        prediction, error: subR(ZERO, prediction), delta: ZERO, strengths: {},
+        explanation: `extinction 0 trial(s): no change (P=${fraction(prediction)})`,
+      };
+    }
     let last: ConditionResult = { prediction: ZERO, error: ZERO, delta: ZERO, strengths: {}, explanation: '' };
     for (let t = 0; t < n; t += 1) {
-      const prediction = this.predict(compound, us);
+      const prediction = this.sumV(compound, us);
       const error = subR(ZERO, prediction);
       const deltas: Record<string, Rational> = {};
       const unique = [...new Set(compound.filter(Boolean))];
@@ -274,7 +299,8 @@ export class ClassicalConditioning {
     const existing = this.habituation.get(key) ?? {
       baseline: ONE, intensity: ONE, exposures: 0, decay: clamp01(decay),
     };
-    const n = Math.max(1, Math.floor(Number(trials) || 1));
+    const n = trialCount(trials);
+    if (n === 0) return existing;
     let intensity = existing.intensity;
     const d = clamp01(decay);
     for (let i = 0; i < n; i += 1) intensity = mulR(intensity, d);
@@ -328,7 +354,8 @@ export class ClassicalConditioning {
     trials = 1,
     options: ConditioningOptions = {},
   ): { plus: ConditionResult[]; minus: ConditionResult[]; explanation: string } {
-    const n = Math.max(1, Math.floor(Number(trials) || 1));
+    const n = trialCount(trials);
+    if (n === 0) return { plus: [], minus: [], explanation: 'discrimination 0 trial(s): no change' };
     const plus: ConditionResult[] = [];
     const minus: ConditionResult[] = [];
     for (let i = 0; i < n; i += 1) {

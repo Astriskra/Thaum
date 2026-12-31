@@ -5,7 +5,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve, relative } from 'node:path';
-import { proven, type Claim, type EvidenceRef } from './claim.js';
+import { proven, nonEmptyEvidence, type Claim, type EvidenceRef } from './claim.js';
 import { compileIgnore, isIgnored } from './resolve.js';
 import type { Op } from './types.js';
 
@@ -96,7 +96,7 @@ function roleClaim(
   reason: string,
   evidence: EvidenceRef[],
 ): Claim<FileRoleValue> {
-  return proven({ path, role, reason }, evidence, { about: [`file:${path}`] });
+  return proven({ path, role, reason }, nonEmptyEvidence(evidence, `file role for ${path}`), { about: [`file:${path}`] });
 }
 
 /** Classify what a file is, with explicit evidence for the classification. */

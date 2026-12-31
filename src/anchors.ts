@@ -447,6 +447,7 @@ function projectResolution(
           tier: res.kind === 'reanchored' ? (res.tier || loc.kind) : 'exact',
           pad: rewrite?.pad ?? 0,
           anchorSha: digest(rewrite?.old || old),
+          snapshotSha: digest(text),
           unique: true,
           ...driftField(loc),
           ...probability,

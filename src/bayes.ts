@@ -254,7 +254,19 @@ export interface EliminationPlan {
 }
 
 /** Per-intermediate-factor entry budget for bounded exact inference. */
-export const ELIMINATION_BUDGET = 1n << 20n;
+export const ELIMINATION_BUDGET = 1n << 16n;
+
+export interface InferenceOptions {
+  /** Optional per-call intermediate-factor entry budget (positive bigint). */
+  budget?: bigint;
+  /** Alias for budget. */
+  eliminationBudget?: bigint;
+}
+
+function inferenceBudget(opts?: InferenceOptions): bigint {
+  const raw = opts?.budget ?? opts?.eliminationBudget;
+  return typeof raw === 'bigint' && raw > 0n ? raw : ELIMINATION_BUDGET;
+}
 
 /** Min-fill over the induced graph with deterministic tie-break. */
 export function eliminationPlan(model: BayesModel, evidence: Record<string, string> = {}): EliminationPlan {
@@ -337,6 +349,7 @@ export function infer(
   model: BayesModel,
   query: string,
   evidence: Record<string, string> = {},
+  opts?: InferenceOptions,
 ): InferenceResult {
   const valid = validateModel(model);
   if (!valid.ok) return { ok: false, reason: valid.reason };
@@ -359,10 +372,12 @@ export function infer(
   }
   const plan = eliminationPlan(model, evidence);
   const planMeta = { width: plan.width, maxBucket: plan.maxBucket.toString() };
-  if (plan.maxBucket > ELIMINATION_BUDGET) {
+  const budget = inferenceBudget(opts);
+  if (plan.maxBucket > budget) {
+    const estimateBytes = plan.maxBucket * 64n;
     return {
       ok: false,
-      reason: `bounded exact inference refused: induced width ${plan.width} builds a ${plan.maxBucket}-entry intermediate factor (budget ${ELIMINATION_BUDGET})`,
+      reason: `bounded exact inference refused: induced width ${plan.width} builds a ${plan.maxBucket}-entry intermediate factor (budget ${budget}; estimated at least ${estimateBytes} bytes at ~64 bytes/entry)`,
       order: plan.order,
       evidence,
       ...planMeta,
@@ -393,10 +408,13 @@ export function infer(
   // After eliminating all non-query vars, marginal scope should be just query (or empty when no factor).
   let partition = rat(0n, 1n);
   const raw = new Map<string, Rational>();
+  let uniformPrior = false;
   for (const qv of qValues) {
     let value = rat(0n, 1n);
     if (marginal.scope.length === 0) {
-      // No dependence on query: uniform factor? Keep 1 only if query not in any factor.
+      // No dependence on query: the query appears in no factor, so this is an
+      // explicit uniform-prior choice, not a derived posterior.
+      uniformPrior = true;
       value = marginal.table.get('') ?? rat(0n, 1n);
     } else {
       for (const [k, v] of marginal.table) {
@@ -431,7 +449,12 @@ export function infer(
     ...planMeta,
     order,
     evidence,
-    explanation: [...steps, `partition Z=${partition.num}/${partition.den}`, `induced width ${plan.width}, max bucket ${plan.maxBucket}${plan.maxBucketVar ? ` at ${plan.maxBucketVar}` : ''}`],
+    explanation: [
+      ...steps,
+      ...(uniformPrior ? [`query ${query} appears in no factor; returned its uniform prior (1/${qValues.length})`] : []),
+      `partition Z=${partition.num}/${partition.den}`,
+      `induced width ${plan.width}, max bucket ${plan.maxBucket}${plan.maxBucketVar ? ` at ${plan.maxBucketVar}` : ''}`,
+    ],
   };
 }
 /** Joint posterior over several query variables. */
@@ -453,6 +476,7 @@ export function inferJoint(
   model: BayesModel,
   queryVars: readonly string[],
   evidence: Record<string, string> = {},
+  opts?: InferenceOptions,
 ): JointInferenceResult {
   const valid = validateModel(model);
   if (!valid.ok) return { ok: false, reason: valid.reason };
@@ -475,10 +499,12 @@ export function inferJoint(
   }
   const plan = eliminationPlan(model, evidence);
   const planMeta = { width: plan.width, maxBucket: plan.maxBucket.toString() };
-  if (plan.maxBucket > ELIMINATION_BUDGET) {
+  const budget = inferenceBudget(opts);
+  if (plan.maxBucket > budget) {
+    const estimateBytes = plan.maxBucket * 64n;
     return {
       ok: false,
-      reason: `bounded exact inference refused: induced width ${plan.width} builds a ${plan.maxBucket}-entry intermediate factor (budget ${ELIMINATION_BUDGET})`,
+      reason: `bounded exact inference refused: induced width ${plan.width} builds a ${plan.maxBucket}-entry intermediate factor (budget ${budget}; estimated at least ${estimateBytes} bytes at ~64 bytes/entry)`,
       queryVars: qs,
       order: plan.order,
       ...planMeta,
@@ -591,7 +617,8 @@ export function cptFactor(
   const table: Record<string, ProbInput> = {};
   const parentAssignments: Array<Record<string, string>> = [{}];
   for (const p of parents) {
-    const dom = parentDomains[p] || [];
+    const dom = parentDomains[p];
+    if (!dom || !dom.length) throw new Error(`cptFactor: parent ${p} has no domain`);
     const next: Array<Record<string, string>> = [];
     for (const a of parentAssignments) for (const v of dom) next.push({ ...a, [p]: v });
     parentAssignments.splice(0, parentAssignments.length, ...next);

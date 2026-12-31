@@ -44,7 +44,9 @@ const updateOp = (path: string, oldLines: string[], newLines: string[], startOld
 /* --------------------------------- claims --------------------------------- */
 
 test('constructors require evidence for proven/observed and keep derived honest', () => {
+  // @ts-expect-error empty evidence must not type-check for proven
   assert.throws(() => proven(true, []), /requires at least one EvidenceRef/);
+  // @ts-expect-error empty evidence must not type-check for observed
   assert.throws(() => observed('x', []), /requires at least one EvidenceRef/);
   const p = proven(true, [ev('check', 'hash')], { about: ['a.js'] });
   assert.equal(p.status, 'proven');
@@ -204,7 +206,9 @@ test('inversion records per-op claims and never claims unknown inverses', () => 
   assert.deepEqual(invertOp({ kind: 'move', from: 'a.js', to: 'b.js' }).inverse, { kind: 'move', from: 'b.js', to: 'a.js' });
 
   const update = updateOp('a.js', ['old'], ['new']);
-  const inv = invertOp(update);
+  assert.equal(invertOp(update).claim.status, 'unknown', 'no snapshot means the update inverse is unproven');
+  assert.equal(invertOp(update).inverse, null);
+  const inv = invertOp(update, baseState({ 'a.js': 'old\n' }));
   assert.equal(inv.claim.status, 'proven');
   assert.equal(inv.inverse!.kind, 'update');
 
@@ -214,7 +218,7 @@ test('inversion records per-op claims and never claims unknown inverses', () => 
   assert.equal(mixture.steps.length, 2);
   assert.equal(mixture.steps[1]!.inverse, null);
 
-  const both = invertOps([updateOp('a.js', ['old'], ['new']), addOp]);
+  const both = invertOps([updateOp('a.js', ['old'], ['new']), addOp], baseState({ 'a.js': 'old\n' }));
   assert.equal(both.invertible.status, 'proven');
   assert.equal(both.inverse[0]!.kind, 'delete', 'inverse order is reversed');
   assert.equal(both.inverse[1]!.kind, 'update');
