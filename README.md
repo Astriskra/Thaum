@@ -819,6 +819,19 @@ the same path counts as resolved.
 the old region gone — then either replies `Verified N change(s).` or emits one
 corrective edit (`sym_fix_*`).
 
+`SYMBOLIC_TEST_AFTER_EDIT=1` (or `testAfterEdit: true`; off by default) runs the
+project's detected test command before the first edit (`sym_test_base_*`) and
+again after it lands (`sym_test_*`). Test output is classified deterministically:
+nonzero/failure markers and node:test `✖`/`ℹ fail N` lines report `Tests failed`
+with the failing test names; ambiguous quiet output is `outcome unknown`, never a
+pass. Direct test commands the user asks to run are reported the same way. If a
+passing baseline is followed by a failing post-edit test, the edit is confirmed
+as the cause: the engine emits the inverse calls (`sym_test_revert_*`), records
+the revert, and reports that the edit was reverted. If the baseline already
+failed or is unknown, no automatic revert happens and the report says the edit
+was left in place; a failed or unconfirmed revert is reported honestly with the
+edit still in place.
+
 ---
 
 Every anchored hunk carries a receipt: `{tier, pad, anchorSha, unique}`.
@@ -991,7 +1004,10 @@ cannot disagree about the graph.
 returns the separating set or the surviving path. `identifyEffect` tries the
 backdoor criterion, then the front-door criterion, over the variables an
 analyst can actually observe, and says so when neither applies — the ID
-algorithm and partial-identification bounds are not implemented.
+algorithm is not implemented. For binary treatment and outcome, `manskiBounds`
+returns exact no-assumption rational ATE bounds (accepting an SCM, observed
+rates, or `(p1, p0, pi)`); their width is exactly 1, and the true effect is
+enclosed without assuming ignorability.
 
 `src/causal-discovery.ts` runs the PC skeleton, v-structure orientation and
 Meek's rules over an exact joint distribution, so conditional independence is
@@ -1204,12 +1220,35 @@ may rank or annotate, never promote a claim or enter the checking path.
 Remaining hardening mechanisms are now wired too: behavior-store writes use a
 bounded stat-keyed snapshot cache, durable append-only log writes for healthy
 files (atomic rewrite only for a first row or torn-tail repair) and a batched
-`recordBehaviorEvents` API; API-impact decisions emit fixed-vocabulary
-`api_impact` rows (`kind`, `shape`, `candidates`, `verdict`) and propagated
-auto-edits feed a safe signed `verify=true` proposal; `ApplyResult.applied` is
-branded `Landed` while refusals/dry-runs use `NO_LANDED`; and `npm run
-lint:any` / the test suite enforce an explicit-`as any` baseline so new code
-cannot raise it.
+`recordBehaviorEvents` API; an expired behavior TTL returns an explicit
+`ok:false`/`expired:true` fail-closed state rather than looking empty; API-impact
+decisions emit fixed-vocabulary `api_impact` rows (`kind`, `shape`, `candidates`,
+`verdict`) and propagated auto-edits feed a safe signed `verify=true` proposal;
+`ApplyResult.applied` is branded `Landed` while refusals/dry-runs use
+`NO_LANDED`, and blocked conflict responses carry the known `planned` count; and
+`npm run lint:any` / the test suite enforce an explicit-`as any` baseline so new
+code cannot raise it.
+
+Exact-math and inference hardening from the latest review: `src/certified-math.ts`
+encloses `ln`/`log2`/Shannon entropy with deterministic rational atanh-series
+brackets (Bayesian inference reports `entropyBounds`; numeric `entropyBits` is
+display-only); variable elimination exposes an induced-graph min-fill
+`eliminationPlan` with `width`, exact `maxBucket` cost and a fail-closed
+`ELIMINATION_BUDGET`, and uses a hash-join factor product; `parseProb` handles
+scientific notation exactly and `infer`/`inferJoint` reject queries fixed by
+evidence; Dempster–Shafer `combine` normalizes by the current combination's
+conflict while keeping cumulative conflict diagnostic; `mapQuery` reports all
+tied MAP assignments and `inferJoint` reports evidence and expanded partitions
+separately; `bestRational` provides exact continued-fraction convergent
+quantization; `sequential.ts` adds exact conjugate `BetaBernoulli`,
+`compoundCredit`, radical-inverse `vanDerCorput` and `betaBinomialEValue`
+(exact null expectation 1, fail-closed); `automata.ts` removes its dead epsilon
+path, caches compiled globs and uses a proven prefix fast path for `root/**`;
+the parse cache is a bounded, aged count-min TinyLFU with a live-key sample (no
+unbounded frequency map); `calc` rejects date-like inputs before arithmetic and
+classifies decimal termination by factoring only 2s and 5s; and `apply` verifies
+real snapshot character intervals for content proofs rather than mixing line
+counts with offsets.
 
 ## Configuration
 
@@ -1239,6 +1278,8 @@ wins over the file, the file wins over the built-in default.
 | `SYMBOLIC_PREFER` | `auto` | `auto` \| `patch` \| `edit` \| `bash` rendering strategy |
 | `SYMBOLIC_PREFLIGHT_READ` | `0` | two-turn read-then-edit mode |
 | `SYMBOLIC_VERIFY` | `0` | read back and verify after applying |
+| `SYMBOLIC_TEST_AFTER_EDIT` | `0` | run the detected test command before and after edits; auto-revert a confirmed regression |
+| `SYMBOLIC_TEST_COMMAND` | *(empty)* | explicit test command override (empty detects from the project) |
 | `SYMBOLIC_DEFAULT_PATH` | *(empty)* | fallback path for diffs with no filename |
 | `SYMBOLIC_ROOT` | *(empty)* | repository root for absolute-path containment |
 | `SYMBOLIC_KEEP_TRAILING_WS` | `0` | preserve byte-exact trailing whitespace |
@@ -1387,7 +1428,7 @@ src/
   types.ts         the domain model: ops, hunks, changes, questions, options
   paths.ts         package-root resolution (works from src/ and dist/src/)
   config.ts        env + thaum.json configuration
-  cache.ts         tiny LRU for normalize+parse
+  cache.ts         bounded count-min TinyLFU cache for normalize+parse
   normalize.ts     messy-whitespace normalization (rewrite system, idempotent)
   rewrite.ts       priority-ordered term-rewriting engine with provenance
   diff-parser.ts   multi-format diff -> internal ops

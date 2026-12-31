@@ -111,5 +111,5 @@ export function describeTestCommand(root: string | null | undefined, opts: Opts 
     const where = root ? ` (${resolve(String(root))})` : '';
     return `I could not determine a test command${where}: checked package.json scripts/dependencies, Cargo.toml, go.mod, pytest config and a Makefile test target.\nSet testCommand (thaum.json "testCommand" / SYMBOLIC_TEST_COMMAND) to declare one. Test-after-edit is ${state}.`;
   }
-  return `Test command: \`${info.command}\` (from ${info.source}). Test-after-edit is ${state} — enable it with thaum.json "testAfterEdit": true, SYMBOLIC_TEST_AFTER_EDIT=1, or the X-Symbolic-Test: 1 header.`;
+  return `Test command: \`${info.command}\` (from ${info.source}). Test-after-edit is ${state} — when on, Thaum runs this before and after edits and reverts an edit only when a passing baseline fails afterward. Enable it with thaum.json "testAfterEdit": true, SYMBOLIC_TEST_AFTER_EDIT=1, or the X-Symbolic-Test: 1 header.`;
 }

@@ -41,6 +41,7 @@ import { analyzeFailures, type FailureInsight } from './feedback.js';
 import { loadBehavior } from './behavior-store.js';
 import { buildCertificates, certificateDigest, classifyEditRule } from './certificate.js';
 import { CallIdPrefix, callIdKind, turnPhaseOf, requestPhaseOf } from './turn-phase.js';
+import { reverseOps } from './reverse.js';
 import type { Op, Question } from './types.js';
 import { classifyInput, inputClassOf, type InputClassValue } from './input-class.js';
 import type { Claim } from './claim.js';
@@ -83,11 +84,27 @@ interface History {
   verifyDone?: boolean;
   fixAttempted?: boolean;
   preflightRead?: boolean;
+  /** True once a baseline test call was emitted in this turn. */
+  baselineTestAttempted?: boolean;
+  /** True once the baseline test call's result has come back. */
+  baselineTestDone?: boolean;
+  baselineTestResult?: TestResult | null;
   /** True once a test-after-edit call was emitted in this turn. */
   testAttempted?: boolean;
   /** True once the test call's result has come back. */
   testDone?: boolean;
-  testResult?: { status: 'passed' | 'failed' | 'unknown'; summary: string; command?: string } | null;
+  testResult?: TestResult | null;
+  /** Result of a user-requested direct test command in this turn. */
+  directTestResult?: TestResult | null;
+  /** Automatic revert emitted after a confirmed post-edit test regression. */
+  revertAttempted?: boolean;
+  revertDone?: boolean;
+  revertResult?: {
+    status: 'reverted' | 'failed' | 'unknown';
+    summary: string;
+    paths?: string[];
+    failures?: string[];
+  } | null;
   /** A clear authentication failure quoted from a command's output, if any. */
   authIssue?: string | null;
   /** A clear network failure classified from a command's output, if any. */
@@ -269,6 +286,28 @@ function normalizePath(p: unknown): string {
   return String(p).replace(/\\/g, '/').replace(/^\.\//, '').normalize('NFC');
 }
 
+function commandOf(args: Record<string, any> | null | undefined): string {
+  if (!args) return '';
+  return String(args.command ?? args.cmd ?? args.script ?? args.commandLine ?? args.command_line ?? '').trim();
+}
+
+const TEST_COMMAND_RE = /(?:^|[;&|]\s*)(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|(?:^|[;&|]\s*)(?:npx\s+)?(?:vitest|jest|mocha)\b|(?:^|[;&|]\s*)pytest\b|(?:^|[;&|]\s*)cargo\s+(?:test|nextest\s+run)\b|(?:^|[;&|]\s*)go\s+test\b|(?:^|[;&|]\s*)rustc\s+(?:[^\n]*\s)?--test\b|(?:^|[;&|]\s*)deno\s+task\s+test\b|(?:^|[;&|]\s*)make\s+test\b/i;
+
+/** Is this shell command a test invocation the engine should read as a test verdict? */
+function isTestCommand(command: string, opts: Opts = {}): boolean {
+  const cmd = String(command || '').trim();
+  if (!cmd) return false;
+  if (TEST_COMMAND_RE.test(cmd)) return true;
+  try {
+    const info = detectTestCommand(opts.rootUnavailable ? null : (opts.root || null), opts);
+    if (!info) return false;
+    const target = info.command.trim();
+    return cmd === target || cmd.startsWith(`${target} `) || cmd.includes(`&& ${target}`) || cmd.includes(`; ${target}`);
+  } catch {
+    return false;
+  }
+}
+
 function callKind(name: unknown): string {
   return classifyToolName(name);
 }
@@ -351,7 +390,7 @@ export function classifyFailure(content: unknown): string | null {
   return verdictClassifyFailure(content);
 }
 
-function analyzeHistory(messages: readonly WireMessage[]): History {
+function analyzeHistory(messages: readonly WireMessage[], opts: Opts = {}): History {
   let lastUserIdx = -1;
   messages.forEach((m, i) => { if (m?.role === 'user') lastUserIdx = i; });
 
@@ -364,7 +403,9 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
   const verifyIds: string[] = [];
   const repairIds: string[] = [];
   const fixIds: string[] = [];
+  const baselineTestIds: string[] = [];
   const testIds: string[] = [];
+  const revertIds: string[] = [];
   const rawResultsById = new Map<string, WireMessage>();
   let lastToolCallCount = 0;
   let mutatingCallCount = 0;
@@ -389,7 +430,9 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
         if (idKind === 'verifyRead') verifyIds.push(id);
         if (idKind === 'repairRead' || idKind === 'repairEdit') repairIds.push(id);
         if (idKind === 'verifyFix') fixIds.push(id);
+        if (idKind === 'testBaseline') baselineTestIds.push(id);
         if (idKind === 'testCheck') testIds.push(id);
+        if (idKind === 'testRevert') revertIds.push(id);
         const call = { id, name, kind, args, index: i };
         if (mutatesCall(call) && i > lastUserIdx) {
           mutatingCallCount += 1;
@@ -421,10 +464,27 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
   const verdicts: ToolVerdict[] = [];
   const turnVerdicts: ToolVerdict[] = [];
   const okCalls: string[] = [];
+  const revertOutcomes: Array<{ id: string; verdict: 'ok' | 'failed' | 'unknown'; message?: string; path?: string | null }> = [];
+  let directTestResult: TestResult | null = null;
   for (const { m, id, index } of toolMsgs) {
     const call = callById.get(id);
     if (!call) continue;
     const judgementKind = verdictKindFor(call);
+    const idKind = callIdKind(id);
+    if (idKind === 'testRevert') {
+      // Auto-revert calls are undo operations triggered by a test regression.
+      // Their result must not be mistaken for a fresh user edit or feed the
+      // repair loop; it only settles whether the revert landed.
+      const revertKind = judgementKind || (call.kind as ToolKind);
+      const verdict = readVerdict(m, revertKind, id, call.name, pathOf(call.args));
+      revertOutcomes.push({
+        id,
+        verdict: verdict.verdict,
+        ...(verdict.message ? { message: verdict.message } : {}),
+        path: pathOf(call.args) ? normalizePath(pathOf(call.args)) : null,
+      });
+      continue;
+    }
     if (!judgementKind) {
       // A read/list/search call is not an edit, so its failure must not be
       // reported as "nothing needed an edit". Structured flags are still the
@@ -438,14 +498,20 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
         const flag = structuredFlag(m);
         const rawDetail = String(textOf(m) || '').replace(/\s+/g, ' ').trim();
         const detail = rawDetail.length > 300 ? `${rawDetail.slice(0, 297)}…` : rawDetail;
+        const command = directKind === 'bash' && idKind === 'ordinary' ? commandOf(call.args) : '';
+        const testOutcome = command && isTestCommand(command, opts)
+          ? classifyTestOutput(textOf(m), flag)
+          : null;
+        if (testOutcome) directTestResult = { ...testOutcome, command };
+        const failed = flag === true || testOutcome?.status === 'failed';
         if (flag === true || flag === false || detail) {
           toolOutcomes.push({
             id,
             kind: directKind,
             tool: String(call.name || ''),
             path: pathOf(call.args) ? normalizePath(pathOf(call.args)) : null,
-            status: flag === true ? 'failed' : 'ok',
-            ...(flag === true && detail ? { detail } : {}),
+            status: failed ? 'failed' : 'ok',
+            ...(failed && detail ? { detail } : {}),
           });
         }
       }
@@ -533,15 +599,54 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
   const verifyDone = !!verifyIds.length && hasResults(verifyIds);
   const repairAttempted = mutatingCalls.some((c) => callIdKind(c.id) === 'repairEdit');
   const fixAttempted = fixIds.length > 0;
+  const baselineTestAttempted = baselineTestIds.length > 0;
+  const baselineTestDone = baselineTestAttempted && hasResults(baselineTestIds);
+  let baselineTestResult: TestResult | null = null;
+  if (baselineTestDone) {
+    const lastBaselineId = baselineTestIds[baselineTestIds.length - 1]!;
+    const raw = rawResultsById.get(lastBaselineId);
+    const call = callById.get(lastBaselineId);
+    baselineTestResult = {
+      ...classifyTestOutput(resultsById.get(lastBaselineId) ?? '', structuredFlag(raw)),
+      command: commandOf(call?.args) || undefined,
+    };
+  }
   const testAttempted = testIds.length > 0;
   const testDone = testAttempted && hasResults(testIds);
-  let testResult: History['testResult'] = null;
+  let testResult: TestResult | null = null;
   if (testDone) {
     const lastTestId = testIds[testIds.length - 1]!;
     const raw = rawResultsById.get(lastTestId);
     const call = callById.get(lastTestId);
-    const command = call?.args?.command ? String(call.args.command) : undefined;
-    testResult = { ...classifyTestOutput(resultsById.get(lastTestId) ?? '', structuredFlag(raw)), command };
+    testResult = {
+      ...classifyTestOutput(resultsById.get(lastTestId) ?? '', structuredFlag(raw)),
+      command: commandOf(call?.args) || undefined,
+    };
+  }
+  const revertAttempted = revertIds.length > 0;
+  const revertDone = revertAttempted && hasResults(revertIds);
+  let revertResult: History['revertResult'] = null;
+  if (revertDone) {
+    const outcomesById = new Map(revertOutcomes.map((o) => [o.id, o]));
+    const ordered = revertIds.map((id) => outcomesById.get(id));
+    const allOk = ordered.every((o) => o?.verdict === 'ok');
+    const failed = ordered.filter((o) => o?.verdict === 'failed');
+    const unknown = ordered.filter((o) => !o || o?.verdict === 'unknown');
+    const paths = [...new Set(ordered.map((o) => o?.path).filter((p): p is string => !!p))];
+    if (allOk) {
+      revertResult = { status: 'reverted', summary: 'reverted', ...(paths.length ? { paths } : {}) };
+    } else {
+      const failures = [
+        ...failed.map((o) => o?.message || 'the harness rejected the revert'),
+        ...unknown.map((o) => 'the harness did not confirm the revert'),
+      ];
+      revertResult = {
+        status: failed.length ? 'failed' : 'unknown',
+        summary: failures.join('; ').slice(0, 400),
+        ...(paths.length ? { paths } : {}),
+        failures,
+      };
+    }
   }
   // Authentication failures are the user's to resolve (login / token refresh).
   // Scan command-like outputs with strict patterns so a grep result that merely
@@ -600,9 +705,16 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
     verifyDone,
     repairAttempted,
     fixAttempted,
+    baselineTestAttempted,
+    baselineTestDone,
+    baselineTestResult,
     testAttempted,
     testDone,
     testResult,
+    directTestResult,
+    revertAttempted,
+    revertDone,
+    revertResult,
     authIssue,
     networkIssue,
     mutatingCallCount,
@@ -703,6 +815,25 @@ function appliedHead(hist: History): string {
   if (files === 1) return `Applied ${plural(n, 'change')} to ${paths[0]}.`;
   if (files > 1) return `Applied ${plural(n, 'change')} across ${files} files.`;
   return `Applied ${plural(n, 'change')}.`;
+}
+
+/** The actual landed operations for this turn, excluding test/revert calls. */
+function landedOpsFromHistory(hist: History): Op[] {
+  const out: Op[] = [];
+  const seen = new Set<string>();
+  for (const id of hist.okCalls || []) {
+    const kind = callIdKind(id);
+    if (kind === 'testRevert' || kind === 'testCheck' || kind === 'testBaseline') continue;
+    const ops = landingForCall(id);
+    if (!ops?.length) continue;
+    for (const op of ops) {
+      const key = JSON.stringify(op);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(op);
+    }
+  }
+  return out;
 }
 
 /** Apply the file-role claim filter to planned ops and record the evidence. */
@@ -833,6 +964,12 @@ function refusalText(refused: ReadonlyArray<{ path?: string | null; reason: stri
 export interface TestOutcome {
   status: 'passed' | 'failed' | 'unknown';
   summary: string;
+  failedTests?: string[];
+  counts?: { passed?: number; failed?: number; skipped?: number };
+}
+
+export interface TestResult extends TestOutcome {
+  command?: string;
 }
 
 /**
@@ -850,24 +987,119 @@ export function classifyTestOutput(content: unknown, isError?: boolean | null): 
   const failed = isError === true
     || /(?:^|\n)\s*exit code[:\s]+[1-9]/i.test(text)
     || /\b[1-9]\d*\s+(?:failed|failing|failures?|errors?)\b/i.test(text)
-    || /\b(?:failures?|failed):\s*[1-9]/i.test(text)
+    || /\b(?:failures?|failed|failing):\s*[1-9]/i.test(text)
+    || /\b(?:failures?|failed|failing)\s+[1-9]\d*\b/i.test(text)
+    || /(?:^|\n)\s*(?:ℹ|#)?\s*fail\s+[1-9]\d*\b/i.test(text)
+    || /\b(?:tests?\s+failed|test\s+suite\s+failed|build\s+failed)\b/i.test(text)
     || /\b(?:FAIL|FAILED|FAILURES)\b/.test(text)
     || /^not ok\b/m.test(text)
+    || /^\s*(?:✖|×|not ok)\s+\d*/m.test(text)
+    || /^\s*FAIL\s+\S+/m.test(text)
+    || /^-{3,}\s+FAIL:\s*\S+/m.test(text)
     || /(?:AssertionError|Traceback \(most recent call last\)|panicked at|npm ERR!|error TS\d+)/.test(text);
-  if (failed) return { status: 'failed', summary };
+  if (failed) {
+    const failedTests: string[] = [];
+    const add = (raw: string): void => {
+      const name = raw.replace(/\s+/g, ' ').trim().replace(/\s+\(\d+(?:\.\d+)?\s*m?s\)$/, '');
+      if (name && !failedTests.includes(name)) failedTests.push(name.slice(0, 160));
+    };
+    for (const line of lines) {
+      const m = /^(?:not ok|✖|×)\s*(?:\d+)?\s*[-:–]?\s*(.+)$/i.exec(line)
+        || /^FAIL\s+(.+)$/.exec(line);
+      if (m && m[1] && !/^\d+\s*(?:failed|failing|passed|tests?)/i.test(m[1])) add(m[1]);
+      // Rust/libtest: `test module::name ... FAILED`
+      const rust = /^test\s+(.+?)\s+\.\.\.\s+FAILED\b/i.exec(line);
+      if (rust && rust[1]) add(rust[1]);
+      // Go: `--- FAIL: TestName (0.00s)`
+      const go = /^-{3,}\s+FAIL:\s*(\S+)/.exec(line);
+      if (go && go[1]) add(go[1]);
+    }
+    const counts: NonNullable<TestOutcome['counts']> = {};
+    const setCount = (key: keyof NonNullable<TestOutcome['counts']>, raw: string): void => {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= 0) counts[key] = n;
+    };
+    for (const m of text.matchAll(/\b(\d+)\s+(?:passed|passing)\b/gi)) setCount('passed', m[1]!);
+    for (const m of text.matchAll(/\b(\d+)\s+(?:failed|failing)\b/gi)) setCount('failed', m[1]!);
+    for (const m of text.matchAll(/\b(\d+)\s+(?:skipped|ignored)\b/gi)) setCount('skipped', m[1]!);
+    const goFailureCount = (text.match(/^-{3,}\s+FAIL:/gm) || []).length;
+    if (goFailureCount > 0) counts.failed = goFailureCount;
+    else if (counts.failed === undefined && failedTests.length) counts.failed = failedTests.length;
+    for (const m of text.matchAll(/^\s*(?:ℹ|#)\s*(pass|fail|skipped)\s+(\d+)\b/gim)) {
+      const rawKey = m[1]!.toLowerCase();
+      const key: 'passed' | 'failed' | 'skipped' = rawKey === 'pass' ? 'passed' : rawKey === 'fail' ? 'failed' : 'skipped';
+      setCount(key, m[2]!);
+    }
+    const normalizedCounts: NonNullable<TestOutcome['counts']> = {};
+    if (counts.passed !== undefined) normalizedCounts.passed = counts.passed;
+    if (counts.failed !== undefined) normalizedCounts.failed = counts.failed;
+    if (counts.skipped !== undefined) normalizedCounts.skipped = counts.skipped;
+    return {
+      status: 'failed',
+      summary,
+      ...(failedTests.length ? { failedTests: failedTests.slice(0, 8) } : {}),
+      ...(Object.keys(normalizedCounts).length ? { counts: normalizedCounts } : {}),
+    };
+  }
+  // Also keep `ℹ pass N` style counts for successful node:test runs.
+  const counts: NonNullable<TestOutcome['counts']> = {};
+  for (const m of text.matchAll(/\b(\d+)\s+pass(?:ed|ing)\b/gi)) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n) && n >= 0) counts.passed = n;
+  }
+  for (const m of text.matchAll(/^\s*(?:ℹ|#)\s*pass\s+(\d+)\b/gim)) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n) && n >= 0) counts.passed = n;
+  }
   const passed = isError === false
     || /\b(?:all\s+)?tests?\s+pass(?:ed|ing)?\b/i.test(text)
     || /\b[1-9]\d*\s+pass(?:ed|ing)?\b/i.test(text)
     || /(?:^|\n)\s*ok\b/m.test(text)
+    || /(?:^|\n)\s*ok\s+\S+/m.test(text)
+    || /^\s*ℹ\s*pass\s+[1-9]\d*\b/m.test(text)
     || /\bPASS\b/.test(text);
-  return { status: passed ? 'passed' : 'unknown', summary };
+  return {
+    status: passed ? 'passed' : 'unknown',
+    summary,
+    ...(Object.keys(counts).length ? { counts } : {}),
+  };
 }
 
-function testResultLine(tr: NonNullable<History['testResult']>): string {
+function testResultLine(tr: TestResult): string {
   const label = tr.status === 'passed' ? 'Tests passed' : tr.status === 'failed' ? 'Tests failed' : 'Tests ran (outcome unknown)';
   const cmd = tr.command ? ` (\`${tr.command}\`)` : '';
   const detail = tr.summary ? ` — ${tr.summary}` : '';
-  return `${label}${cmd}${detail}`;
+  const failing = tr.status === 'failed' && tr.failedTests?.length
+    ? `; failing: ${tr.failedTests.slice(0, 3).join('; ')}`
+    : '';
+  return `${label}${cmd}${detail}${failing}`;
+}
+
+function directTestOutcomeText(tr: TestResult): string {
+  const line = testResultLine(tr);
+  if (tr.status === 'failed') {
+    return `${line}. Nothing was edited. Next: inspect the failing test output above, or tell me which failure to fix.`;
+  }
+  return `${line}. Nothing was edited.`;
+}
+
+function revertResultText(hist: History): string {
+  const tr = hist.testResult;
+  const testLine = tr ? testResultLine(tr) : 'Tests failed after the edit';
+  const baseline = hist.baselineTestResult?.status === 'passed' ? 'Baseline tests passed before the edit. ' : '';
+  const paths = [...new Set([
+    ...(hist.mutatedPaths ? [...hist.mutatedPaths] : []),
+    ...(hist.revertResult?.paths || []),
+  ])].filter(Boolean);
+  const where = paths.length ? ` on ${paths.join(', ')}` : '';
+  if (!hist.revertDone) {
+    return `${testLine}. ${baseline}I'm waiting for the harness to confirm the revert${where}.`;
+  }
+  if (hist.revertResult?.status === 'reverted') {
+    return `${testLine}. ${baseline}This confirms the edit caused the failure, so I reverted it${where}.`;
+  }
+  const why = hist.revertResult?.summary || 'the harness did not confirm the revert';
+  return `${testLine}. ${baseline}I tried to revert the edit${where}, but ${why}. The edit is still in place.`;
 }
 
 function directToolOutcomeText(outcome: NonNullable<History['toolOutcomes']>[number]): string {
@@ -907,14 +1139,36 @@ function directToolOutcomeText(outcome: NonNullable<History['toolOutcomes']>[num
 
 function terminalText(hist: History, feedback: FailureInsight[] = []): string {
   if (hist.errored) return failureText(hist, feedback);
+  if (hist.revertAttempted) return `${revertResultText(hist)}${turnIssueNotes(hist)}`;
   if (!hist.successfulMutations) {
+    if (hist.directTestResult) {
+      return `${directTestOutcomeText(hist.directTestResult)}${turnIssueNotes(hist)}`;
+    }
     const outcomes = Array.isArray(hist.toolOutcomes) ? hist.toolOutcomes : [];
     const lastOutcome = outcomes.length ? outcomes[outcomes.length - 1] : null;
     if (lastOutcome) return `${directToolOutcomeText(lastOutcome)}${turnIssueNotes(hist)}`;
     return `No changes were applied. Nothing in the last message needed an edit — send a diff whenever you're ready, or say \`help\` to see what I can do.${turnIssueNotes(hist)}`;
   }
   const body = `${appliedHead(hist)}${touchedSummary(hist)}`;
-  return `${hist.testResult ? `${body}\n${testResultLine(hist.testResult)}` : body}${turnIssueNotes(hist)}`;
+  const lines: string[] = [body];
+  if (hist.testResult) {
+    lines.push(testResultLine(hist.testResult));
+    if (hist.testResult.status === 'failed') {
+      const base = hist.baselineTestResult;
+      if (base?.status === 'passed') {
+        lines.push('Baseline tests passed before the edit, so this is a regression; the automatic revert could not be planned safely.');
+      } else if (base) {
+        lines.push(`Baseline tests were ${base.status} before the edit, so I cannot confirm the edit caused this failure; the edit was left in place.`);
+      } else {
+        lines.push('No passing baseline test was recorded, so I cannot confirm the edit caused this failure; the edit was left in place.');
+      }
+    } else if (hist.testResult.status === 'passed' && hist.baselineTestResult?.status === 'failed') {
+      lines.push('Baseline tests failed before the edit; they pass now.');
+    }
+  } else if (hist.directTestResult) {
+    lines.push(testResultLine(hist.directTestResult));
+  }
+  return `${lines.join('\n')}${turnIssueNotes(hist)}`;
 }
 
 function withWarnings(text: string, warnings: readonly string[] | null | undefined): string {
@@ -1263,7 +1517,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     }, inTokens);
   }
 
-  const hist = analyzeHistory(messages);
+  const hist = analyzeHistory(messages, runOpts);
   const inputRepeat = repeatStreak(messages);
   const { payload, source } = pickPayload(messages, hist);
   const { norm, parsed, cached } = parseCached(payload, runOpts);
@@ -1658,7 +1912,16 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     );
   }
 
-  if (phase === 'settle') {
+  const baselineReady = !!opts.testAfterEdit
+    && !!hist.baselineTestDone
+    && (hist.successfulMutations ?? 0) === 0
+    && !hist.testAttempted
+    && !hist.errored
+    && parsed.ops.length > 0;
+  if (baselineReady && hist.baselineTestResult?.status === 'failed') {
+    warnings.push(`baseline tests failed before the edit: ${hist.baselineTestResult.summary || 'see test output'}`);
+  }
+  if (phase === 'settle' && !baselineReady) {
     // Failed edit + a recoverable cause + no repair yet -> ask for the file.
     // The harness's own words decide what counts as recoverable: a missing
     // match, an ambiguous match, a stale read, or a path it named as the one
@@ -1741,9 +2004,69 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
               strategy: 'test-after-edit',
               testCommand: testInfo.command,
               testSource: testInfo.source,
+              testPhase: 'post',
+              ...(hist.baselineTestResult ? { baselineTestResult: hist.baselineTestResult } : {}),
             }, inTokens);
           }
         }
+      }
+    }
+    // Confirmed regression auto-revert: baseline passed and post-edit tests
+    // failed. Only a passing baseline proves the edit caused the failure; a
+    // failed/unknown baseline leaves the edit in place and reports the delta.
+    if (opts.testAfterEdit && hist.testDone && hist.testResult?.status === 'failed' && !hist.revertAttempted) {
+      const baseline = hist.baselineTestResult;
+      if (baseline?.status === 'passed') {
+        const landed = landedOpsFromHistory(hist);
+        const reversed = landed.length
+          ? reverseOps(landed)
+          : { ops: [] as Op[], warnings: ['no landed edit operations were found to reverse'] };
+        if (!reversed.ops.length || reversed.warnings.length) {
+          const why = reversed.warnings.join('; ') || 'no landing record was available';
+          return textResult(
+            `${testResultLine(hist.testResult)}. Baseline tests passed before the edit, so this is a regression, but I couldn't safely revert it: ${why}. The edit is still in place.`,
+            {
+              ...meta,
+              format: 'test-result',
+              strategy: 'test-revert-unavailable',
+              testCommand: hist.testResult.command,
+              testResult: hist.testResult,
+              baselineTestResult: baseline,
+            },
+            inTokens,
+          );
+        }
+        const plan = planCalls(reversed.ops, tools, { ...opts, idPrefix: CallIdPrefix.testRevert });
+        warnings.push(...plan.notes);
+        if (!plan.calls.length) {
+          return textResult(
+            `${testResultLine(hist.testResult)}. Baseline tests passed before the edit, so this is a regression, but the harness has no tool to revert the edit. The edit is still in place.`,
+            {
+              ...meta,
+              format: 'test-result',
+              strategy: 'test-revert-unavailable',
+              testCommand: hist.testResult.command,
+              testResult: hist.testResult,
+              baselineTestResult: baseline,
+            },
+            inTokens,
+          );
+        }
+        const revertKey = `auto-revert:${norm.text || JSON.stringify(reversed.ops)}`;
+        rememberApplied(revertKey, reversed.ops);
+        recordLandings(revertKey, plan.landings);
+        attachCertificates(meta, reversed.ops);
+        warnings.push(`test-after-edit regression confirmed: reverting ${landed.length} landed change(s)`);
+        return toolsResult(plan.calls, {
+          ...meta,
+          format: 'test-revert',
+          ops: reversed.ops.length,
+          strategy: 'test-revert',
+          testCommand: hist.testResult.command,
+          testResult: hist.testResult,
+          baselineTestResult: baseline,
+          testPhase: 'revert',
+        }, inTokens);
       }
     }
     if ((hist.successfulMutations ?? 0) > 0 || hist.failures.length) {
@@ -2212,6 +2535,34 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
             pending: false,
             reason: 'no question tool; original hunk kept',
           };
+        }
+      }
+    }
+  }
+
+  // Optional baseline test before the first edit: post-edit failures can only
+  // be attributed to the edit when a pre-edit run passed. This is staged as a
+  // harness bash call and the edit proceeds on the next turn.
+  if (opts.testAfterEdit && ops.length && !hist.baselineTestAttempted && !hist.testAttempted && !hist.fixAttempted) {
+    const testRoot = runOpts.rootUnavailable ? null : (runOpts.root || null);
+    const testInfo = detectTestCommand(testRoot, runOpts);
+    if (testInfo) {
+      const refusal = shellVerdict(testInfo.command);
+      if (refusal) {
+        warnings.push(`test-before-edit refused \`${testInfo.command}\`: ${refusal}`);
+      } else {
+        const call = buildDirectToolCall({ kind: 'bash', values: { command: testInfo.command } }, tools, warnings, runOpts);
+        if (call) {
+          warnings.push(`test-before-edit: running \`${testInfo.command}\` (${testInfo.source})`);
+          return toolsResult([{ ...call, id: makeId(CallIdPrefix.testBaseline) }], {
+            ...meta,
+            format: 'test-baseline-run',
+            ops: 0,
+            strategy: 'test-before-edit',
+            testCommand: testInfo.command,
+            testSource: testInfo.source,
+            testPhase: 'baseline',
+          }, inTokens);
         }
       }
     }

@@ -511,36 +511,46 @@ export function commutes(a: Op, b: Op, state?: CalculusState): Claim<boolean> {
     }
     // Every *active* hunk has to locate, not just the last one: overwriting a
     // single offset per side made this check meaningless for multi-hunk updates.
-    const snapIndex = indexOf(snap.text as string);
-    const offsetsOf = (hs: HunkText[]): number[] | null => {
-      const out: number[] = [];
+    const snapText = snap.text as string;
+    const snapIndex = indexOf(snapText);
+    interface LocatedRange { line: number; start: number; end: number; }
+    const rangesOf = (hs: HunkText[]): LocatedRange[] | null => {
+      const out: LocatedRange[] = [];
       for (const h of hs) {
         if (!h.old || h.old === h.next) continue;
         const loc = locateIn(snapIndex, h.old, { unify: false, fuzzy: false });
         if (loc.count !== 1 || loc.indices.length !== 1) return null;
-        out.push(loc.indices[0]);
+        const line = loc.indices[0]!;
+        const lineStart = snapIndex.offsetOf(line);
+        const at = snapText.indexOf(h.old, lineStart);
+        if (at < 0 || snapText.slice(at, at + h.old.length) !== h.old) return null;
+        out.push({ line, start: at, end: at + h.old.length });
       }
       return out;
     };
-    const offsetsA = offsetsOf(ha);
-    const offsetsB = offsetsOf(hb);
-    if (!offsetsA || !offsetsB) {
+    const rangesA = rangesOf(ha);
+    const rangesB = rangesOf(hb);
+    if (!rangesA || !rangesB) {
       return unknown(`an update on ${path} does not locate uniquely in the current content`, { about });
     }
+    const lineSpanOf = (text: string): number => text ? text.split('\n').length : 0;
     const locatedA = ha.filter((h) => h.old && h.old !== h.next);
     const locatedB = hb.filter((h) => h.old && h.old !== h.next);
-    const lineSpanOf = (text: string): number => text ? text.split('\n').length : 0;
-    const intersects = offsetsA.some((a0, i) => offsetsB.some((b0, j) => {
-      const a1 = a0 + lineSpanOf(locatedA[i]!.old);
-      const b1 = b0 + lineSpanOf(locatedB[j]!.old);
-      return a0 < b1 && b0 < a1;
+    // Keep the conservative line-overlap refusal first: distinct substrings on
+    // one line can still shift each other when replacement lengths differ.
+    const lineOverlap = rangesA.some((ra, i) => rangesB.some((rb, j) => {
+      const a1 = ra.line + lineSpanOf(locatedA[i]!.old);
+      const b1 = rb.line + lineSpanOf(locatedB[j]!.old);
+      return ra.line < b1 && rb.line < a1;
     }));
-    if (offsetsA.length > 0 && offsetsB.length > 0 && !intersects) {
+    if (lineOverlap) return unknown(`the updates on ${path} could touch the same region`, { about });
+    const intersects = rangesA.some((ra) => rangesB.some((rb) => ra.start < rb.end && rb.start < ra.end));
+    if (rangesA.length > 0 && rangesB.length > 0 && !intersects) {
       return proven(true, [{
         kind: 'disjoint-ranges',
         id: path,
         digest: snap.digest,
-        note: 'both old texts locate uniquely in the snapshot and their byte intervals do not overlap',
+        note: 'both old texts locate uniquely in the snapshot, their verified character intervals do not overlap, and their line ranges are disjoint',
       }], { about });
     }
     return unknown(`the updates on ${path} could touch the same region`, { about });

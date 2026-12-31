@@ -79,35 +79,101 @@ export function configFingerprint(opts: Opts = {}): string {
   return hashText(parts.join('\u0000')).slice(0, 16);
 }
 
+const CM_WIDTH = 65536;
+const CM_DEPTH = 4;
+const CM_SEEDS = [
+  0x9e3779b97f4a7c15n,
+  0xbf58476d1ce4e5b9n,
+  0x94d049bb133111ebn,
+  0x165667b19e7cbcbfn,
+] as const;
+
+function fnv1a(key: string, seed: bigint): bigint {
+  let h = 0xcbf29ce484222325n ^ seed;
+  for (let i = 0; i < key.length; i += 1) {
+    h ^= BigInt(key.charCodeAt(i));
+    h = (h * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return h;
+}
+
+class CountMinSketch {
+  private readonly rows: Uint16Array[];
+  private total = 0;
+
+  constructor() {
+    this.rows = Array.from({ length: CM_DEPTH }, () => new Uint16Array(CM_WIDTH));
+  }
+
+  inc(key: string): void {
+    for (let d = 0; d < CM_DEPTH; d += 1) {
+      const idx = Number(fnv1a(key, CM_SEEDS[d]!) % BigInt(CM_WIDTH));
+      const row = this.rows[d]!;
+      if (row[idx]! < 0xffff) row[idx]! += 1;
+    }
+    this.total += 1;
+    if (this.total >= 4096) {
+      for (const row of this.rows) {
+        for (let i = 0; i < row.length; i += 1) row[i] = row[i]! >> 1;
+      }
+      this.total = 0;
+    }
+  }
+
+  estimate(key: string): number {
+    let min = 0xffff;
+    for (let d = 0; d < CM_DEPTH; d += 1) {
+      const idx = Number(fnv1a(key, CM_SEEDS[d]!) % BigInt(CM_WIDTH));
+      const value = this.rows[d]![idx]!;
+      if (value < min) min = value;
+    }
+    return min;
+  }
+
+  clear(): void {
+    for (const row of this.rows) row.fill(0);
+    this.total = 0;
+  }
+}
+
 /**
  * A fixed-size TinyLFU cache. `get` refreshes recency and increments the
- * bounded exact frequency table; on overflow the candidate is admitted only
- * when its frequency is at least the sampled victim's, with oldest-access
- * tie-break. Victim selection samples at most 16 keys (bounded work even when
- * the cache is large). `max <= 0` disables storing without changing the call
- * shape.
+ * bounded aged count-min sketch; on overflow the candidate is admitted only
+ * when its estimated frequency is at least the sampled victim's, with
+ * oldest-access tie-break. Victim selection samples at most 16 keys (bounded
+ * work even when the cache is large). `max <= 0` disables storing without
+ * changing the call shape.
  */
 export function createLru<T = any>(max = 64): Lru<T> {
   const limit = Math.max(0, Number(max) || 0);
   const map = new Map<string, { value: T; order: number }>();
-  const freq = new Map<string, number>();
-  const keys: string[] = [];
+  const freq = new CountMinSketch();
+  const liveKeys: string[] = [];
+  const livePos = new Map<string, number>();
   const SAMPLE = 16;
   let tick = 0;
   let hits = 0;
   let misses = 0;
   let evictions = 0;
 
-  const bump = (key: string, delta = 1): void => {
-    freq.set(key, (freq.get(key) || 0) + delta);
+  const bump = (key: string): void => {
+    freq.inc(key);
   };
 
-  const noteKey = (key: string): void => {
-    if (!map.has(key)) keys.push(key);
-    if (keys.length > Math.max(64, map.size * 4)) {
-      const live = keys.filter((k) => map.has(k));
-      keys.length = 0;
-      keys.push(...live);
+  const addLive = (key: string): void => {
+    if (livePos.has(key)) return;
+    livePos.set(key, liveKeys.length);
+    liveKeys.push(key);
+  };
+
+  const removeLive = (key: string): void => {
+    const at = livePos.get(key);
+    if (at === undefined) return;
+    const last = liveKeys.pop()!;
+    livePos.delete(key);
+    if (at < liveKeys.length) {
+      liveKeys[at] = last;
+      livePos.set(last, at);
     }
   };
 
@@ -119,43 +185,23 @@ export function createLru<T = any>(max = 64): Lru<T> {
   };
 
   const victim = (): string | null => {
-    if (!map.size) return null;
-    if (map.size <= SAMPLE) {
-      let chosen: string | null = null;
-      let worstScore = Infinity;
-      let worstOrder = Infinity;
-      for (const [key, entry] of map) {
-        const score = freq.get(key) ?? 1;
-        if (score < worstScore || (score === worstScore && entry.order < worstOrder)) {
-          chosen = key;
-          worstScore = score;
-          worstOrder = entry.order;
-        }
-      }
-      return chosen;
-    }
-    // Bounded deterministic sample of current keys (TinyLFU-style admission,
-    // not a full O(limit) scan on every set at capacity).
+    if (!liveKeys.length) return null;
     let chosen: string | null = null;
     let worstScore = Infinity;
     let worstOrder = Infinity;
-    const stride = Math.max(1, Math.floor(keys.length / SAMPLE));
-    let examined = 0;
-    for (let i = 0; i < keys.length && examined < SAMPLE; i += stride) {
-      const key = keys[i]!;
+    const n = liveKeys.length;
+    const take = Math.min(SAMPLE, n);
+    for (let s = 0; s < take; s += 1) {
+      const idx = n <= SAMPLE ? s : Math.floor((s * n) / SAMPLE);
+      const key = liveKeys[idx]!;
       const entry = map.get(key);
       if (!entry) continue;
-      examined += 1;
-      const score = freq.get(key) ?? 1;
+      const score = freq.estimate(key);
       if (score < worstScore || (score === worstScore && entry.order < worstOrder)) {
         chosen = key;
         worstScore = score;
         worstOrder = entry.order;
       }
-    }
-    if (chosen == null) {
-      const first = map.keys().next().value as string | undefined;
-      chosen = first ?? null;
     }
     return chosen;
   };
@@ -183,41 +229,30 @@ export function createLru<T = any>(max = 64): Lru<T> {
       }
       if (map.size < limit) {
         map.set(key, { value, order: tick });
+        addLive(key);
         bump(key);
-        noteKey(key);
         return value;
       }
       const cold = victim();
-      const candidateFreq = (freq.get(key) || 0) + 1;
-      if (cold != null && candidateFreq >= (freq.get(cold) ?? 1)) {
+      const candidateFreq = freq.estimate(key) + 1;
+      if (cold != null && candidateFreq >= freq.estimate(cold)) {
         map.delete(cold);
-        freq.delete(cold);
+        removeLive(cold);
         evictions += 1;
         map.set(key, { value, order: tick });
-        freq.set(key, candidateFreq);
-        noteKey(key);
-        if (keys.length > Math.max(64, map.size * 4)) {
-          const live = keys.filter((k) => map.has(k));
-          keys.length = 0;
-          keys.push(...live);
-        }
+        addLive(key);
+        bump(key);
       }
       return value;
     },
     delete(key: string): void {
-      if (map.delete(key)) {
-        freq.delete(key);
-        if (keys.length > Math.max(64, map.size * 4)) {
-          const live = keys.filter((k) => map.has(k));
-          keys.length = 0;
-          keys.push(...live);
-        }
-      }
+      if (map.delete(key)) removeLive(key);
     },
     clear(): void {
       map.clear();
       freq.clear();
-      keys.length = 0;
+      liveKeys.length = 0;
+      livePos.clear();
       tick = 0;
       hits = 0;
       misses = 0;

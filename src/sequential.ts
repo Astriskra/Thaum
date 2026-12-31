@@ -158,3 +158,293 @@ export function codeLengthText(p: Rational): string {
   const bits = codelengthBits(p);
   return `[${bits.lo}, ${bits.hi}) bits (p=${formatRational(p, 6)})`;
 }
+
+/* ----------------------- exact conjugate upgrades ------------------------ */
+
+/** Parse a non-negative rational input (Rational, string, number) for primitives. */
+function asRational(value: Rational | string | number | bigint | undefined, fallback: Rational): Rational {
+  if (value === undefined) return fallback;
+  if (typeof value === 'bigint') return rat(value, 1n);
+  if (typeof value === 'object' && value && typeof value.num === 'bigint' && typeof value.den === 'bigint') {
+    if (value.den <= 0n) throw new Error('denominator must be positive');
+    return rat(value.num, value.den);
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new Error('non-finite rational input');
+    return asRational(String(value), fallback);
+  }
+  const text = String(value).trim();
+  const m = /^([+-]?\d+)\s*\/\s*(\d+)$/.exec(text);
+  if (m) return rat(BigInt(m[1]), BigInt(m[2]));
+  const d = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (!d) throw new Error(`invalid rational input: ${text}`);
+  const frac = d[3] ?? '';
+  const exp = Number(d[4] ?? '0');
+  if (!Number.isSafeInteger(exp) || Math.abs(exp) > 4096) throw new Error('exponent out of range');
+  let num = BigInt(`${d[2]}${frac}`);
+  let den = 10n ** BigInt(frac.length);
+  if (exp >= 0) num *= 10n ** BigInt(exp);
+  else den *= 10n ** BigInt(-exp);
+  return rat(d[1] === '-' ? -num : num, den);
+}
+
+/**
+ * Exact conjugate Beta-Bernoulli model. Prior is Beta(alpha, beta); after s
+ * successes and f failures the posterior is Beta(alpha+s, beta+f), predictive
+ * (alpha+s)/(alpha+beta+s+f), and the ordered-sequence marginal likelihood is
+ * B(alpha+s, beta+f)/B(alpha,beta). No floats.
+ */
+export class BetaBernoulli {
+  readonly alpha: Rational;
+  readonly beta: Rational;
+  readonly priorAlpha: Rational;
+  readonly priorBeta: Rational;
+  readonly successes: bigint;
+  readonly failures: bigint;
+
+  constructor(
+    alpha: Rational | string | number | bigint | { alpha?: Rational | string | number | bigint; beta?: Rational | string | number | bigint } = 1n,
+    beta?: Rational | string | number | bigint,
+  ) {
+    if (typeof alpha === 'object' && alpha && !('num' in alpha)) {
+      this.alpha = asRational(alpha.alpha, rat(1n, 1n));
+      this.beta = asRational(alpha.beta, rat(1n, 1n));
+    } else {
+      this.alpha = asRational(alpha as Rational | string | number | bigint, rat(1n, 1n));
+      this.beta = asRational(beta, rat(1n, 1n));
+    }
+    if (this.alpha.num <= 0n || this.beta.num <= 0n) {
+      throw new Error('Beta parameters must be positive');
+    }
+    this.priorAlpha = this.alpha;
+    this.priorBeta = this.beta;
+    this.successes = 0n;
+    this.failures = 0n;
+  }
+
+  private static fromState(
+    alpha: Rational, beta: Rational, s: bigint, f: bigint,
+    priorAlpha: Rational = alpha, priorBeta: Rational = beta,
+  ): BetaBernoulli {
+    const obj = Object.create(BetaBernoulli.prototype) as BetaBernoulli;
+    (obj as { alpha: Rational }).alpha = alpha;
+    (obj as { beta: Rational }).beta = beta;
+    (obj as { priorAlpha: Rational }).priorAlpha = priorAlpha;
+    (obj as { priorBeta: Rational }).priorBeta = priorBeta;
+    (obj as { successes: bigint }).successes = s;
+    (obj as { failures: bigint }).failures = f;
+    return obj;
+  }
+
+  /** Posterior predictive mean alpha/(alpha+beta) of the current state. */
+  mean(): Rational {
+    return divR(this.alpha, addR(this.alpha, this.beta));
+  }
+
+  /** Alias for the next observation's predictive probability. */
+  predict(): Rational {
+    return this.mean();
+  }
+
+  /** Return a new state after observing successes/failures (default one success). */
+  observe(
+    successes: bigint | number = 1n,
+    failures: bigint | number = 0n,
+  ): BetaBernoulli {
+    const s = BigInt(Math.max(0, Number(successes)));
+    const f = BigInt(Math.max(0, Number(failures)));
+    return BetaBernoulli.fromState(
+      addR(this.alpha, rat(s, 1n)),
+      addR(this.beta, rat(f, 1n)),
+      this.successes + s,
+      this.failures + f,
+      this.priorAlpha,
+      this.priorBeta,
+    );
+  }
+
+  /** Observe a single 1/0/boolean/string outcome. */
+  update(outcome: 0 | 1 | boolean | 'success' | 'failure'): BetaBernoulli {
+    const success = outcome === 1 || outcome === true || outcome === 'success';
+    const failure = outcome === 0 || outcome === false || outcome === 'failure';
+    if (!success && !failure) throw new Error('outcome must be success/1/true or failure/0/false');
+    return success ? this.observe(1n, 0n) : this.observe(0n, 1n);
+  }
+
+  /**
+   * With no arguments: B(current alpha, beta)/B(prior alpha, beta), the exact
+   * marginal likelihood of the observed counts. With (s,f): B(alpha+s,beta+f)
+   * /B(alpha,beta), the marginal likelihood of future observations.
+   */
+  marginal(successes?: bigint | number, failures?: bigint | number): Rational {
+    const baseAlpha = successes === undefined && failures === undefined ? this.priorAlpha : this.alpha;
+    const baseBeta = successes === undefined && failures === undefined ? this.priorBeta : this.beta;
+    const s = successes === undefined && failures === undefined
+      ? this.successes
+      : BigInt(Math.max(0, Math.floor(Number(successes ?? 0))));
+    const f = successes === undefined && failures === undefined
+      ? this.failures
+      : BigInt(Math.max(0, Math.floor(Number(failures ?? 0))));
+    // Rising factorials: (baseAlpha)_s (baseBeta)_f / (baseAlpha+baseBeta)_{s+f}.
+    let pNum = 1n;
+    let pDen = 1n;
+    const mulUp = (base: Rational, count: bigint): void => {
+      for (let i = 0n; i < count; i += 1n) {
+        pNum *= base.num + i * base.den;
+        pDen *= base.den;
+      }
+    };
+    mulUp(baseAlpha, s);
+    mulUp(baseBeta, f);
+    const sumBase = addR(baseAlpha, baseBeta);
+    let qNum = 1n;
+    let qDen = 1n;
+    for (let i = 0n; i < s + f; i += 1n) {
+      qNum *= sumBase.num + i * sumBase.den;
+      qDen *= sumBase.den;
+    }
+    return rat(pNum * qDen, pDen * qNum);
+  }
+}
+
+/** Functional Beta-Bernoulli helper: posterior + predictive + marginal. */
+export function betaBernoulli(
+  successes: number | bigint = 0,
+  failures: number | bigint = 0,
+  prior: { alpha?: Rational | string | number | bigint; beta?: Rational | string | number | bigint } = {},
+): {
+  alpha: Rational;
+  beta: Rational;
+  successes: bigint;
+  failures: bigint;
+  mean: Rational;
+  predictive: Rational;
+  marginal: Rational;
+  model: BetaBernoulli;
+} {
+  const model = new BetaBernoulli(prior.alpha ?? 1n, prior.beta ?? 1n).observe(successes, failures);
+  return {
+    alpha: model.alpha,
+    beta: model.beta,
+    successes: model.successes,
+    failures: model.failures,
+    mean: model.mean(),
+    predictive: model.predict(),
+    marginal: model.marginal(),
+    model,
+  };
+}
+
+/**
+ * Exact compound credit: each event contributes weight * (1 - q), multiplied
+ * together (independent credits compound multiplicatively), returning the
+ * product in [0,1] plus the linear sum for diagnostics. Inputs may be
+ * rationals (`q` per event) or `{ q, weight }` records.
+ */
+export function compoundCredit(
+  events: ReadonlyArray<Rational | string | number | { q?: Rational | string | number; weight?: Rational | string | number }>,
+): { credit: Rational; linear: Rational; count: number } {
+  let credit = ONE;
+  let linear = ZERO;
+  const list = events || [];
+  for (const raw of list) {
+    let q: Rational;
+    let weight: Rational;
+    if (raw && typeof raw === 'object' && ('q' in raw || 'weight' in raw)) {
+      q = asRational((raw as { q?: Rational | string | number }).q, ZERO);
+      weight = asRational((raw as { weight?: Rational | string | number }).weight, ONE);
+    } else {
+      q = asRational(raw as Rational | string | number, ZERO);
+      weight = ONE;
+    }
+    if (q.num < 0n || cmpR(q, ONE) > 0) throw new Error('compoundCredit q must be in [0,1]');
+    if (weight.num < 0n) throw new Error('compoundCredit weight must be non-negative');
+    const term = mulR(weight, subR(ONE, q));
+    credit = mulR(credit, term);
+    linear = addR(linear, term);
+  }
+  return { credit, linear, count: list.length };
+}
+
+/** Exact radical-inverse van der Corput coordinate in [0,1) for integer n in base b. */
+export function vanDerCorput(n: bigint | number, base: bigint | number = 2): Rational {
+  const rawN = Number(n);
+  if (typeof n === 'number' && !Number.isFinite(rawN)) return ZERO;
+  let value = typeof n === 'bigint' ? n : BigInt(Math.floor(rawN));
+  let b = typeof base === 'bigint' ? base : BigInt(Math.floor(Number(base)));
+  if (value < 0n) value = -value;
+  if (b < 2n) b = 2n;
+  let num = 0n;
+  let place = 1n;
+  let x = value;
+  // Reverse base-b digits: n = sum d_i b^i -> value = sum d_i / b^(i+1).
+  const digits: bigint[] = [];
+  while (x > 0n) { digits.push(x % b); x /= b; }
+  for (const d of digits) {
+    place *= b;
+    num = num * b + d;
+  }
+  if (place === 1n) return ZERO;
+  return rat(num, place);
+}
+
+/**
+ * Exact Beta-Binomial e-value for s successes/f failures against a fixed
+ * alternative p1 under Beta(a,b) null. Sequence/count alternatives share the
+ * same likelihood ratio p1^s(1-p1)^f / [B(a+s,b+f)/B(a,b)], and E0[E] = 1
+ * exactly under the Beta(a,b) sequence null. Fail-closed conditions are
+ * reported in the result.
+ */
+export interface BetaBinomialEValueResult extends Rational {
+  eValue: Rational;
+  successes: bigint;
+  failures: bigint;
+  alpha: Rational;
+  beta: Rational;
+  p1: Rational;
+  ok: boolean;
+  reason?: string;
+  threshold?: Rational;
+  sufficient?: boolean;
+}
+
+export function betaBinomialEValue(
+  successes: bigint | number,
+  failures: bigint | number,
+  opts: {
+    alpha?: Rational | string | number;
+    beta?: Rational | string | number;
+    p1?: Rational | string | number;
+    alphaLevel?: Rational | string | number;
+    threshold?: Rational | string | number;
+  } = {},
+): BetaBinomialEValueResult {
+  const s = BigInt(Math.max(0, Math.floor(Number(successes))));
+  const f = BigInt(Math.max(0, Math.floor(Number(failures))));
+  const a = asRational(opts.alpha, rat(1n, 1n));
+  const b = asRational(opts.beta, rat(1n, 1n));
+  const p1 = asRational(opts.p1, rat(3n, 4n));
+  const bad = (reason: string): BetaBinomialEValueResult => ({
+    num: 0n, den: 1n, eValue: ZERO, successes: s, failures: f,
+    alpha: a, beta: b, p1, ok: false, reason,
+  });
+  if (a.num <= 0n || b.num <= 0n) return bad('Beta prior parameters must be positive');
+  if (p1.num <= 0n || cmpR(p1, ONE) >= 0) return bad('p1 must be strictly between 0 and 1');
+  const nullSeq = new BetaBernoulli(a, b).marginal(s, f);
+  if (nullSeq.num <= 0n) return bad('null marginal likelihood is zero');
+  const oneMinus = subR(ONE, p1);
+  const alt = mulR(
+    rat(p1.num ** s, p1.den ** s),
+    rat(oneMinus.num ** f, oneMinus.den ** f),
+  );
+  const e = divR(alt, nullSeq);
+  const threshold = opts.threshold !== undefined
+    ? asRational(opts.threshold, ONE)
+    : opts.alphaLevel !== undefined ? divR(ONE, asRational(opts.alphaLevel, ONE)) : undefined;
+  const sufficient = threshold ? cmpR(e, threshold) >= 0 : undefined;
+  return {
+    num: e.num, den: e.den, eValue: e, successes: s, failures: f,
+    alpha: a, beta: b, p1, ok: true,
+    ...(threshold ? { threshold, sufficient } : {}),
+  };
+}

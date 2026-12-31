@@ -74,7 +74,8 @@ export const config: Opts = {
   preflightRead: bool(pick('SYMBOLIC_PREFLIGHT_READ', false), false),
   // After tool results, read the touched files back and confirm the patch landed.
   verify: bool(pick('SYMBOLIC_VERIFY', false), false),
-  // After a successful edit, emit the project's test command and report the result.
+  // Before and after a successful edit, run the project's test command;
+  // if a passing baseline turns into a failing post-edit test, revert the edit.
   testAfterEdit: bool(pick('SYMBOLIC_TEST_AFTER_EDIT', false), false),
   // Explicit test command override (empty = detect from the project).
   testCommand: String(pick('SYMBOLIC_TEST_COMMAND', '')),

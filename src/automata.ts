@@ -7,7 +7,7 @@
 
 import { resolve, relative, isAbsolute, sep } from 'node:path';
 
-export type TransitionChar = string | 'any' | 'seg' | 'eps';
+export type TransitionChar = string | 'any' | 'seg';
 
 export interface Nfa {
   states: number;
@@ -21,7 +21,11 @@ function newState(transitions: Nfa['transitions']): number {
   return transitions.length - 1;
 }
 
-/** Turn a glob (`*`, `?`, `**`, literal chars) into a Thompson-style NFA. */
+/**
+ * Turn a glob (`*`, `?`, `**`, literal chars) into a Thompson-style NFA.
+ * Note: a slash after `**` is literal, so `**\/x` requires a directory
+ * separator before `x`; use the root `base/**` policy for containment.
+ */
 export function globToNfa(pattern: string): Nfa {
   const transitions: Nfa['transitions'] = [];
   const start = newState(transitions);
@@ -48,18 +52,21 @@ export function globToNfa(pattern: string): Nfa {
   return { states: transitions.length, start, accepts: new Set([cur]), transitions };
 }
 
-function epsClosure(nfa: Nfa, states: Iterable<number>): Set<number> {
-  const out = new Set<number>();
-  const stack = [...states];
-  while (stack.length) {
-    const s = stack.pop()!;
-    if (out.has(s)) continue;
-    out.add(s);
-    for (const tr of nfa.transitions[s] ?? []) {
-      if (tr.ch === 'eps') stack.push(tr.to);
-    }
+const COMPILED_NFA = new Map<string, Nfa>();
+const COMPILED_NFA_LIMIT = 128;
+
+/** Bounded deterministic cache of compiled glob patterns. */
+export function compiledGlob(pattern: string): Nfa {
+  const key = String(pattern);
+  const hit = COMPILED_NFA.get(key);
+  if (hit) return hit;
+  const nfa = globToNfa(key);
+  if (COMPILED_NFA.size >= COMPILED_NFA_LIMIT) {
+    const oldest = COMPILED_NFA.keys().next().value as string | undefined;
+    if (oldest !== undefined) COMPILED_NFA.delete(oldest);
   }
-  return out;
+  COMPILED_NFA.set(key, nfa);
+  return nfa;
 }
 
 function step(nfa: Nfa, states: Set<number>, ch: string): Set<number> {
@@ -69,7 +76,7 @@ function step(nfa: Nfa, states: Set<number>, ch: string): Set<number> {
       if (tr.ch === 'any' || (tr.ch === 'seg' && ch !== '/') || tr.ch === ch) next.push(tr.to);
     }
   }
-  return epsClosure(nfa, next);
+  return new Set(next);
 }
 
 export const DEFAULT_NFA_BUDGET = 4096;
@@ -84,7 +91,7 @@ export function nfaAccepts(
   budget: number = DEFAULT_NFA_BUDGET,
 ): boolean | 'unknown' {
   const limit = Math.max(1, Math.floor(Number(budget) || DEFAULT_NFA_BUDGET));
-  let states = epsClosure(nfa, [nfa.start]);
+  let states = new Set<number>([nfa.start]);
   let explored = states.size;
   if (explored > limit) return 'unknown';
   for (const ch of input) {
@@ -125,10 +132,15 @@ export function pathContainmentVerdict(path: string, root: string): PathContainm
   if (rel.startsWith('..') || isAbsolute(rel)) {
     return { verdict: 'outside', reason: `resolved path escapes root (${rel.split(sep).slice(0, 2).join('/')})` };
   }
-  // Regular-language acceptance against the policy glob root/** as an
-  // independent check of the lexical containment decision.
-  const policy = globToNfa(`${base.replace(/\\/g, '/')}/**`);
+  const baseNorm = base.replace(/\\/g, '/');
   const normalized = abs.replace(/\\/g, '/');
+  const basePrefix = baseNorm.endsWith('/') ? baseNorm : `${baseNorm}/`;
+  // `base/**` is provably equivalent to the prefix test below.
+  if (normalized === baseNorm || normalized.startsWith(basePrefix)) {
+    return { verdict: 'inside', reason: 'path is under the root prefix (exact base/** equivalence)' };
+  }
+  // Fallback for unusual lexical shapes: cached NFA cross-check.
+  const policy = compiledGlob(`${baseNorm}/**`);
   const accepted = nfaAccepts(policy, normalized);
   if (accepted === 'unknown') {
     return { verdict: 'unknown', reason: 'root path automaton exceeded its state budget' };

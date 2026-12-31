@@ -22,7 +22,10 @@ export type MassMap = ReadonlyMap<Key, Rational>;
 /** A normalized basic mass assignment plus the conflict accumulated to form it. */
 export interface Mass {
   readonly m: MassMap;
+  /** cumulative conflict carried through combinations — diagnostic only */
   readonly conflict: Rational;
+  /** K of the most recent combination — what Dempster's rule normalized by */
+  readonly lastConflict?: Rational;
 }
 
 export const ZERO = rat(0n, 1n);
@@ -86,7 +89,7 @@ function normalizeMap(acc: Map<Key, Rational>): Map<Key, Rational> {
  */
 export function combine(a: Mass, b: Mass): { mass: Mass; conflict: Rational } {
   const acc = new Map<Key, Rational>();
-  let conflict = ZERO;
+  let K = ZERO;
   for (const [ka, ma] of a.m) {
     if (ma.num <= 0n) continue;
     for (const [kb, mb] of b.m) {
@@ -94,18 +97,24 @@ export function combine(a: Mass, b: Mass): { mass: Mass; conflict: Rational } {
       const p = mulR(ma, mb);
       if (p.num <= 0n) continue;
       const inter = intersectKeys(ka, kb);
-      if (inter === null) { conflict = addR(conflict, p); continue; }
+      if (inter === null) { K = addR(K, p); continue; }
       acc.set(inter, addR(acc.get(inter) ?? ZERO, p));
     }
   }
-  // Include the conflict already carried by each input as well.
-  const priorConflict = addR(a.conflict, b.conflict);
-  const totalConflict = addR(priorConflict, conflict);
-  const norm = addR(ONE, { num: -totalConflict.num, den: totalConflict.den });
+  const cumulative = addR(addR(a.conflict, b.conflict), K);
+  // Dempster's rule normalizes by 1-K for THIS combination only; cumulative
+  // input conflict is diagnostic and must not trigger a false total-conflict.
+  const norm = addR(ONE, { num: -K.num, den: K.den });
   if (norm.num <= 0n) {
-    return { mass: { m: new Map([[THETA, ONE]]), conflict: ONE }, conflict: totalConflict };
+    return {
+      mass: { m: new Map([[THETA, ONE]]), conflict: cumulative, lastConflict: K },
+      conflict: K,
+    };
   }
-  return { mass: { m: normalizeMap(acc), conflict: totalConflict }, conflict: totalConflict };
+  return {
+    mass: { m: normalizeMap(acc), conflict: cumulative, lastConflict: K },
+    conflict: K,
+  };
 }
 
 /** Belief in singleton `c`: mass assigned exactly to {c}. */
@@ -161,7 +170,7 @@ export interface Decision {
  * evidence. Every refusal remains `unknown` with a concrete reason.
  */
 export function decide(m: Mass, o: DecisionOptions): Decision {
-  const conflict = m.conflict;
+  const conflict = m.lastConflict ?? m.conflict;
   const vac = vacuity(m);
   const ids = candidateIds(m);
   const candidates = ids.map((id) => ({ id, bel: belief(m, id), pl: plausibility(m, id) }))

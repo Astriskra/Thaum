@@ -32,8 +32,12 @@ export const CallIdPrefix = {
   ask: 'sym_ask',
   /** Synthetic id for a text question when no ask tool exists. */
   askText: 'sym_ask_text',
+  /** Baseline test run emitted before the first edit. */
+  testBaseline: 'sym_test_base',
   /** Test-after-edit run emitted after a confirmed mutation. */
   testCheck: 'sym_test',
+  /** Automatic inverse plan emitted when post-edit tests prove a regression. */
+  testRevert: 'sym_test_revert',
 } as const;
 
 export type CallIdKind = keyof typeof CallIdPrefix | 'ordinary';
@@ -48,6 +52,8 @@ const ID_MATCH: ReadonlyArray<readonly [CallIdKind, string]> = [
   ['preflightRead', 'sym_read_'],
   ['undo', 'sym_undo_'],
   ['ask', 'sym_ask_'],
+  ['testRevert', 'sym_test_revert_'],
+  ['testBaseline', 'sym_test_base_'],
   ['testCheck', 'sym_test_'],
 ];
 
@@ -133,7 +139,8 @@ export function requestPhaseOf(format: unknown, mode?: unknown): RequestPhase {
   if (f === 'ask-empty' || f === 'ask-expired' || f === 'repair-failed' || f === 'verify-failed') return 'error';
   if (f === 'ask' || f === 'ask-text' || f === 'ask-clarify' || f === 'ask-answer' || f === 'repair-ask' || f === 'confirm' || f === 'api-sync' || f === 'optimization-suggest') return 'ask';
   if (f === 'verified' || f === 'verify-read' || f === 'verify-repair') return 'verify';
-  if (f === 'test-run' || f === 'test-result' || f === 'test-after-edit') return 'test';
+  if (f === 'test-run' || f === 'test-result' || f === 'test-after-edit'
+    || f === 'test-baseline-run' || f === 'test-revert' || f === 'test-revert-result') return 'test';
   if (f === 'repair' || f === 'repair-read' || f === 'repair-stale') return 'repair';
   if (f === 'terminal') return 'settle';
   if (f === 'nl:undo') return 'undo';

@@ -977,6 +977,138 @@ export function averageTreatmentEffect(
   };
 }
 
+/* ----------------------------- partial ID -------------------------------- */
+
+export interface ManskiObservations {
+  /** P(Y=1 | X=treatment). */
+  p1?: ProbInput;
+  /** P(Y=1 | X=control). */
+  p0?: ProbInput;
+  /** P(X=treatment). */
+  pi?: ProbInput;
+  /** Aliases accepted for review/client convenience. */
+  pX1?: ProbInput;
+  treatmentShare?: ProbInput;
+}
+
+export interface ManskiScmOptions {
+  treatment?: string;
+  control?: string;
+  /** Outcome value treated as Y=1; defaults to the second binary domain value. */
+  outcomeHigh?: string;
+}
+
+export interface ManskiBoundsResult {
+  ok: boolean;
+  reason?: string;
+  lower?: Rational;
+  upper?: Rational;
+  width?: Rational;
+  treated?: Rational;
+  control?: Rational;
+  treatmentShare?: Rational;
+  probability?: number;
+  bounds?: { lower: Rational; upper: Rational; width: Rational };
+  explanation?: string;
+}
+
+function manskiFromRates(p1: Rational, p0: Rational, pi: Rational): ManskiBoundsResult {
+  const one = rat(1n, 1n);
+  const fail = (reason: string): ManskiBoundsResult => ({ ok: false, reason });
+  for (const [name, value] of [['p1', p1], ['p0', p0], ['pi', pi]] as const) {
+    if (value.num < 0n || cmpR(value, one) > 0) return fail(`Manski bound input ${name} must be in [0,1]`);
+  }
+  const q = subR(one, pi);
+  // No-assumption bounds: E[Y(1)] in [pi*p1, pi*p1 + q], E[Y(0)] in [q*p0, q*p0 + pi].
+  const lower = subR(mulR(pi, subR(p1, one)), mulR(q, p0));
+  const upper = subR(addR(mulR(pi, p1), q), mulR(q, p0));
+  const width = subR(upper, lower);
+  const probability = Number(formatRational(mulR(addR(lower, upper), rat(1n, 2n)), 6));
+  return {
+    ok: true,
+    lower,
+    upper,
+    width,
+    treated: p1,
+    control: p0,
+    treatmentShare: pi,
+    probability,
+    bounds: { lower, upper, width },
+    explanation: `no-assumption binary Manski ATE bounds [${lower.num}/${lower.den}, ${upper.num}/${upper.den}] (width ${width.num}/${width.den})`,
+  };
+}
+
+/**
+ * Manski (1990) partial-identification bounds for the average treatment effect
+ * with binary treatment and outcome, without confounding assumptions. With
+ * p1=P(Y=1|X=treatment), p0=P(Y=1|X=control), pi=P(X=treatment):
+ *   ATE in [pi*(p1-1) - (1-pi)*p0, pi*p1 + (1-pi)*(1-p0)]
+ * and the width is exactly 1. Accepts an SCM, observed rates, or (p1,p0,pi).
+ */
+export function manskiBounds(scm: Scm, x: string, y: string, opts?: ManskiScmOptions): ManskiBoundsResult;
+export function manskiBounds(obs: ManskiObservations): ManskiBoundsResult;
+export function manskiBounds(p1: ProbInput, p0: ProbInput, pi: ProbInput): ManskiBoundsResult;
+export function manskiBounds(
+  first: Scm | ManskiObservations | ProbInput,
+  second?: string | ProbInput,
+  third?: string | ProbInput,
+  opts: ManskiScmOptions = {},
+): ManskiBoundsResult {
+  const isScm = Boolean(first && typeof first === 'object' && 'equations' in first);
+  if (isScm) {
+    const scm = first as Scm;
+    if (typeof second !== 'string' || typeof third !== 'string') {
+      return { ok: false, reason: 'manskiBounds(scm, x, y) requires treatment and outcome variable names' };
+    }
+    const xVar = second;
+    const yVar = third;
+    const domainOf = (name: string): readonly string[] | null => {
+      for (const v of scm.variables) if (v.name === name) return v.values;
+      return null;
+    };
+    const xVals = domainOf(xVar);
+    const yVals = domainOf(yVar);
+    if (!xVals || !yVals) return { ok: false, reason: 'treatment or outcome variable is not in the SCM' };
+    const treatment = opts.treatment ?? (xVals.includes('1') ? '1' : xVals[xVals.length - 1]);
+    const control = opts.control ?? (xVals.includes('0') ? '0' : xVals[0]);
+    if (!xVals.includes(treatment) || !xVals.includes(control) || treatment === control) {
+      return { ok: false, reason: `binary treatment values not found for ${xVar}` };
+    }
+    if (xVals.length !== 2) return { ok: false, reason: 'Manski binary-treatment bounds require a binary treatment variable' };
+    if (yVals.length !== 2) return { ok: false, reason: 'Manski binary-outcome bounds require a binary outcome variable' };
+    const outcomeHigh = opts.outcomeHigh ?? yVals[1]!;
+    const px = observe(scm, xVar, {});
+    if (!px.ok || !px.distribution?.[treatment]) {
+      return { ok: false, reason: px.reason || `cannot observe treatment share for ${xVar}` };
+    }
+    const py1 = observe(scm, yVar, { [xVar]: treatment });
+    const py0 = observe(scm, yVar, { [xVar]: control });
+    if (!py1.ok || !py0.ok || !py1.distribution?.[outcomeHigh] || !py0.distribution?.[outcomeHigh]) {
+      return { ok: false, reason: py1.reason || py0.reason || `cannot observe outcome probabilities for ${yVar}` };
+    }
+    return manskiFromRates(
+      py1.distribution[outcomeHigh]!.p,
+      py0.distribution[outcomeHigh]!.p,
+      px.distribution[treatment]!.p,
+    );
+  }
+  if (first && typeof first === 'object' && !('num' in first) && !('den' in first)) {
+    const obs = first as ManskiObservations;
+    const p1 = parseProb(obs.p1 ?? '');
+    const p0 = parseProb(obs.p0 ?? '');
+    const pi = parseProb(obs.pi ?? obs.pX1 ?? obs.treatmentShare ?? '');
+    if (!p1 || !p0 || !pi) {
+      return { ok: false, reason: 'Manski bounds require valid rational p1, p0 and pi/treatmentShare' };
+    }
+    return manskiFromRates(p1, p0, pi);
+  }
+  const p1 = parseProb(first as ProbInput);
+  const p0 = parseProb(second as ProbInput);
+  const pi = parseProb(third as ProbInput);
+  if (!p1 || !p0 || !pi) return { ok: false, reason: 'Manski bounds require valid rational p1, p0 and pi' };
+  return manskiFromRates(p1, p0, pi);
+}
+
 /* --------------------------------- journal -------------------------------- */
 
 function probText(v: ProbInput): string {

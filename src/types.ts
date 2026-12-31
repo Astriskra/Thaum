@@ -464,6 +464,7 @@ export interface Opts extends Record<string, any> {
   prefer?: string;
   force?: boolean | string | null;
   verify?: boolean;
+  /** Run tests before and after edits; revert confirmed regressions (off by default). */
   testAfterEdit?: boolean;
   testCommand?: string;
   preflightRead?: boolean;

@@ -449,7 +449,8 @@ export function preImages(root: string, opts: Opts = {}): Map<string, string> {
   const cached = preImagesCache.get(cacheKey);
   if (cached && cached.sig === sig && cached.limit >= limit) {
     if (cached.entries.every((e) => fileStamp(e.backupFile) === e.backupStamp)) {
-      // Return a fresh Map so callers cannot mutate the cached snapshot.
+      // Entries are collected newest-first by the reverse scan; slice takes the
+      // newest N in that recency order (not journal order), as a fresh Map.
       return new Map(cached.entries.slice(0, limit).map((e) => [e.path, e.text]));
     }
   }
@@ -949,6 +950,9 @@ export function recoverLast(root: string, opts: Opts = {}): {
             continue;
           }
           const targetHash = targetState.status === 'present' ? targetState.hash : null;
+          // Intentionally accept the post-image or the pre-image backup: a
+          // target still equal to the pre-image was never written (or a crash
+          // left it unchanged), so restoring the link/pre-image is safe.
           const acceptable = [e.after, e.backup].filter((v) => v != null).map(String);
           const targetMoved = acceptable.length > 0 && (targetHash == null || !acceptable.includes(targetHash));
           if (targetMoved && !force) {
@@ -1049,11 +1053,6 @@ export function recoverLast(root: string, opts: Opts = {}): {
     const preMatches = e.op === 'create' || (e.op === 'symlink' && e.backup == null)
       ? actual == null
       : e.backup != null && actual === String(e.backup);
-    if (!preMatches && !uncommitted && !force) {
-      drift.push({ path: String(e.path), expected: post, actual });
-      errors.push(`${e.path} changed since that transaction (expected ${post}, found ${actual ?? '(absent)'}); refusing to roll forward — re-run with force to overwrite newer work`);
-      continue;
-    }
     if (!preMatches && !force) {
       drift.push({ path: String(e.path), expected: post, actual });
       errors.push(`${e.path} changed since that transaction (expected ${post}, found ${actual ?? '(absent)'}); refusing to roll forward — re-run with force to overwrite newer work`);
@@ -1457,8 +1456,12 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   // a second `thaum apply` may have moved the file since, and silently
   // overwriting that is the one failure a journal cannot repair.
   const conflicts: ApplyConflict[] = [];
-  const blocked = (list: ApplyConflict[]): ApplyResult => ({
+  const plannedCount = (): number => results.filter((r) => (
+    r.action !== 'already-applied' && r.action !== 'would-edit' && r.action !== 'excluded' && r.action !== 'unchanged'
+  )).length;
+  const blocked = (list: ApplyConflict[], planned = plannedCount()): ApplyResult => ({
     applied: NO_LANDED,
+    planned,
     dryRun,
     results: [...results],
     errors: list.map((c) => c.reason === 'unreadable'

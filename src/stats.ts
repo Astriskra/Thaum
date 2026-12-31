@@ -15,6 +15,14 @@ import {
 export {
   rat, formatRational, compareRationals, betaPosterior, UNIFORM_PRIOR,
 };
+export {
+  log2Bounds, lnBounds, entropyBounds,
+  type RationalBounds,
+} from './certified-math.js';
+export {
+  BetaBernoulli, betaBernoulli, compoundCredit, vanDerCorput, betaBinomialEValue,
+  type BetaBinomialEValueResult,
+} from './sequential.js';
 export type { Rational, Smooth, BetaCounts };
 
 const roundBits = (value: number): number => Math.round(value * 1e9) / 1e9;

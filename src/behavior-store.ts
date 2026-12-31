@@ -29,6 +29,8 @@ export interface BehaviorState {
   loaded: boolean;
   ok: boolean;
   error?: string;
+  /** True when the latest persisted policy exists but its TTL has elapsed. */
+  expired?: boolean;
 }
 
 export interface BehaviorSummary {
@@ -50,13 +52,14 @@ export interface BehaviorSummary {
   explanation: string;
 }
 
-export function emptyBehaviorState(ok = true, error?: string): BehaviorState {
+export function emptyBehaviorState(ok = true, error?: string, expired = false): BehaviorState {
   return {
     classical: new ClassicalConditioning(),
     operant: new OperantConditioning(),
     loaded: false,
     ok,
     ...(error ? { error } : {}),
+    ...(expired ? { expired: true } : {}),
   };
 }
 
@@ -115,11 +118,18 @@ export function loadBehavior(root: string, opts: Opts = {}, now = Date.now()): B
     const sigBefore = behaviorFileSig(file);
     const cached = behaviorCache.get(file);
     if (cached && cached.sig === sigBefore) {
-      if (behaviorValueExpired(cached, now)) return emptyBehaviorState();
+      if (behaviorValueExpired(cached, now)) {
+        return emptyBehaviorState(false, 'behavior policy has expired; using unlearned behavior', true);
+      }
       return stateFromBehaviorValue(cached.value);
     }
-    const rows = foldLearning(readLearning(root, opts), now)
-      .filter((e) => e.collection === COLLECTION && e.id === POLICY_ID && e.status === 'active');
+    const behaviorRows = foldLearning(readLearning(root, opts), now)
+      .filter((e) => e.collection === COLLECTION && e.id === POLICY_ID);
+    const latestAny = behaviorRows[behaviorRows.length - 1];
+    if (latestAny?.status === 'expired') {
+      return emptyBehaviorState(false, 'behavior policy has expired; using unlearned behavior', true);
+    }
+    const rows = behaviorRows.filter((e) => e.status === 'active');
     const latest = rows[rows.length - 1];
     if (!latest) return emptyBehaviorState();
     const value = latest.value as Record<string, unknown> | null;

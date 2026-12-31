@@ -344,9 +344,12 @@ export class ClassicalConditioning {
   /** Deterministically bound state by dropping weakest associations first. */
   prune(maxAssociations = 2048): number {
     if (this.associations.size <= maxAssociations) return 0;
+    const absOf = (r: Rational): Rational => ({ num: r.num < 0n ? -r.num : r.num, den: r.den });
     const ranked = [...this.associations.entries()].sort((a, b) => {
-      const cmp = cmpR(a[1].strength, b[1].strength);
+      const cmp = cmpR(absOf(a[1].strength), absOf(b[1].strength));
       if (cmp !== 0) return cmp;
+      const trialCmp = (a[1].trials ?? 0) - (b[1].trials ?? 0);
+      if (trialCmp !== 0) return trialCmp;
       const ak = `${a[1].cs}\u0000${a[1].us}`;
       const bk = `${b[1].cs}\u0000${b[1].us}`;
       return ak.localeCompare(bk);
@@ -658,7 +661,6 @@ export class OperantConditioning {
     if (want.num > 0n) {
       const punishMag = divR(spent, want);
       const res = this.consequence(context, response, 'punishment', punishMag, options);
-      rec.tokens = subR(rec.tokens, ZERO);
       return {
         spent,
         tokens: rec.tokens,

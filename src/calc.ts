@@ -263,6 +263,7 @@ export function calcExpression(input: unknown): CalcShape | null {
 export function looksLikeCalc(input: unknown): boolean {
   const s = stripHarnessRef(String(input ?? '')).trim();
   if (!s) return false;
+  if (isDateLike(s)) return false;
   // A diff, a command, or a multi-line prose payload is not arithmetic-like:
   // leave those to their own branches.
   if (/^(?:--- |\+\+\+ |@@ |diff |index |\*\*\* |new file mode|deleted file mode|Index: |=== )/m.test(s)) return false;
@@ -767,21 +768,24 @@ function exactDecimal(num: bigint, den: bigint): string | null {
   let sign = '';
   let n = num;
   if (n < 0n) { sign = '-'; n = -n; }
-  const integer = n / den;
-  let rem = n % den;
-  if (rem === 0n) return `${sign}${integer}`;
-  let frac = '';
-  let guard = 0;
-  while (rem !== 0n && guard < 1000) {
-    rem *= 10n;
-    frac += (rem / den).toString();
-    rem %= den;
-    guard += 1;
-  }
-  if (rem !== 0n) return null; // non-terminating (e.g. 1/3)
-  frac = frac.replace(/0+$/, '');
-  if (!frac) return `${sign}${integer}`;
-  return `${sign}${integer}.${frac}`;
+  if (n === 0n) return '0';
+  const g = gcd(n, den);
+  const nn = n / g;
+  const nd = den / g;
+  let d = nd;
+  let twos = 0n;
+  let fives = 0n;
+  while (d % 2n === 0n) { d /= 2n; twos += 1n; }
+  while (d % 5n === 0n) { d /= 5n; fives += 1n; }
+  if (d !== 1n) return null; // proven non-terminating: a prime other than 2 or 5 remains
+  const digits = twos > fives ? twos : fives;
+  if (digits === 0n) return `${sign}${nn / nd}`;
+  const scaled = (nn * 10n ** digits) / nd;
+  const width = Number(digits);
+  const text = scaled.toString().padStart(width + 1, '0');
+  const intPart = text.slice(0, text.length - width) || '0';
+  const fracPart = text.slice(text.length - width).replace(/0+$/, '');
+  return fracPart ? `${sign}${intPart}.${fracPart}` : `${sign}${intPart}`;
 }
 
 /**

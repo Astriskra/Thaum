@@ -71,6 +71,43 @@ export function divR(a: Rational, b: Rational): Rational {
 
 export const cmpR = compareRationals;
 
+/**
+ * Best rational approximation to `value` with denominator <= maxDen, using
+ * continued-fraction convergents and the last valid semiconvergent. Ties pick
+ * the smaller denominator. Non-negative maxDen is required.
+ */
+export function bestRational(value: Rational, maxDen: bigint): Rational {
+  const limit = maxDen < 0n ? -maxDen : maxDen;
+  if (limit <= 0n) throw new Error('bestRational requires maxDen > 0');
+  if (value.den <= 0n) throw new Error('bestRational requires a positive denominator');
+  if (value.num === 0n) return rat(0n, 1n);
+  const neg = value.num < 0n;
+  const tn = neg ? -value.num : value.num;
+  const td = value.den;
+  let x = tn;
+  let y = td;
+  let p0 = 0n;
+  let p1 = 1n;
+  let q0 = 1n;
+  let q1 = 0n;
+  while (y !== 0n) {
+    const a = x / y;
+    const p2 = a * p1 + p0;
+    const q2 = a * q1 + q0;
+    if (q2 > limit) {
+      if (q1 === 0n) return rat(neg ? -p0 : p0, q0 || 1n);
+      return rat(neg ? -p1 : p1, q1);
+    }
+    p0 = p1; p1 = p2;
+    q0 = q1; q1 = q2;
+    const rem = x % y;
+    x = y;
+    y = rem;
+  }
+  if (q1 === 0n) return rat(neg ? -tn : tn, td);
+  return rat(neg ? -p1 : p1, q1);
+}
+
 /** Exact truncating decimal expansion — deterministic on every platform. */
 export function formatRational(r: Rational, places = 4): string {
   const neg = r.num < 0n;

@@ -165,26 +165,49 @@ test('test-command detection reads project configuration honestly', () => {
 
 /* ----------------------------- test after edit ----------------------------- */
 
-test('test-after-edit runs the detected command and reports pass or fail', () => {
+test('test-after-edit runs the detected command before and after an edit and reports pass or fail', () => {
   const root = tempDir('thaum-testae-');
   mkdirSync(join(root, 'src'), { recursive: true });
   writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
   const cfg = { root, testAfterEdit: true, keepTrailingWs: false, defaultPath: '', prefer: 'auto' };
 
-  const turn1 = decide({ model: 'symbolic-edit', tools: TOOLS, messages: [{ role: 'user', content: DIFF }] }, cfg);
-  const editCall = turn1.toolCalls[0]!;
+  const user = { role: 'user', content: DIFF };
+  const toolCall = (call: { id: string; name: string; args: unknown }) => ({
+    role: 'assistant', content: null,
+    tool_calls: [{ id: call.id, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args) } }],
+  });
+
+  // 1. Baseline test runs BEFORE the edit.
+  const turn1 = decide({ model: 'symbolic-edit', tools: TOOLS, messages: [user] }, cfg);
+  assert.equal(turn1.mode, 'tools');
+  assert.equal(turn1.meta.format, 'test-baseline-run');
+  assert.equal(requestPhaseOf(turn1.meta.format, turn1.mode), 'test');
+  const baselineCall = turn1.toolCalls[0]!;
+  assert.equal(baselineCall.name, 'bash');
+  assert.equal((baselineCall.args as any).command, 'npm test');
+  assert.ok(baselineCall.id.startsWith(CallIdPrefix.testBaseline));
+  assert.equal(callIdKind(baselineCall.id), 'testBaseline');
+
+  const baselinePassed = [
+    user,
+    toolCall(baselineCall),
+    { role: 'tool', tool_call_id: baselineCall.id, content: 'ok 1 - works\n1 passing' },
+  ];
+  const turn2 = decide({ model: 'symbolic-edit', tools: TOOLS, messages: baselinePassed }, cfg);
+  assert.equal(turn2.mode, 'tools');
+  const editCall = turn2.toolCalls[0]!;
   assert.equal(editCall.name, 'edit');
 
   const applied = [
-    { role: 'user', content: DIFF },
-    { role: 'assistant', content: null, tool_calls: [{ id: editCall.id, type: 'function', function: { name: editCall.name, arguments: JSON.stringify(editCall.args) } }] },
+    ...baselinePassed,
+    toolCall(editCall),
     { role: 'tool', tool_call_id: editCall.id, content: 'File edited successfully.' },
   ];
-  const turn2 = decide({ model: 'symbolic-edit', tools: TOOLS, messages: applied }, cfg);
-  assert.equal(turn2.mode, 'tools');
-  assert.equal(turn2.meta.format, 'test-run');
-  assert.equal(requestPhaseOf(turn2.meta.format, turn2.mode), 'test');
-  const testCall = turn2.toolCalls[0]!;
+  const turn3 = decide({ model: 'symbolic-edit', tools: TOOLS, messages: applied }, cfg);
+  assert.equal(turn3.mode, 'tools');
+  assert.equal(turn3.meta.format, 'test-run');
+  assert.equal(requestPhaseOf(turn3.meta.format, turn3.mode), 'test');
+  const testCall = turn3.toolCalls[0]!;
   assert.equal(testCall.name, 'bash');
   assert.equal((testCall.args as any).command, 'npm test');
   assert.ok(testCall.id.startsWith(CallIdPrefix.testCheck));
@@ -192,7 +215,7 @@ test('test-after-edit runs the detected command and reports pass or fail', () =>
 
   const withResult = (content: string, extra: Record<string, unknown> = {}) => [
     ...applied,
-    { role: 'assistant', content: null, tool_calls: [{ id: testCall.id, type: 'function', function: { name: testCall.name, arguments: JSON.stringify(testCall.args) } }] },
+    toolCall(testCall),
     { role: 'tool', tool_call_id: testCall.id, content, ...extra },
   ];
 
@@ -201,8 +224,24 @@ test('test-after-edit runs the detected command and reports pass or fail', () =>
   assert.match(passed.text, /Applied 1 change/);
   assert.match(passed.text, /Tests passed \(`npm test`\)/);
 
+  // A post-edit failure after a passing baseline is confirmed as a regression
+  // and produces an inverse edit call instead of a plain terminal report.
   const failed = decide({ model: 'symbolic-edit', tools: TOOLS, messages: withResult('not ok 1 - broken\n1 failing') }, cfg);
-  assert.match(failed.text, /Tests failed/);
+  assert.equal(failed.mode, 'tools');
+  assert.equal(failed.meta.format, 'test-revert');
+  const revertCall = failed.toolCalls[0]!;
+  assert.equal(callIdKind(revertCall.id), 'testRevert');
+  const reverted = decide({
+    model: 'symbolic-edit', tools: TOOLS,
+    messages: [
+      ...withResult('not ok 1 - broken\n1 failing'),
+      toolCall(revertCall),
+      { role: 'tool', tool_call_id: revertCall.id, content: 'File edited successfully.' },
+    ],
+  }, cfg);
+  assert.equal(reverted.mode, 'text');
+  assert.match(reverted.text, /Tests failed/);
+  assert.match(reverted.text, /reverted/);
 
   // Off by default: the same conversation stops at the edit.
   const off = decide({ model: 'symbolic-edit', tools: TOOLS, messages: applied }, { ...cfg, testAfterEdit: false });

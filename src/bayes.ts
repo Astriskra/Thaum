@@ -6,7 +6,7 @@
 // explanation. No floats are used in decisions; decimals are display only.
 
 import { rat, addR, mulR, divR, cmpR, formatRational, type Rational } from './posterior.js';
-import { entropyBits } from './stats.js';
+import { entropyBounds, type RationalBounds } from './certified-math.js';
 
 export interface VariableSpec {
   name: string;
@@ -33,6 +33,27 @@ export interface BayesModel {
   exogenous?: readonly string[];
 }
 
+const DECIMAL_RE = /^(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
+const MAX_EXP_DIGITS = 4096;
+
+/** Exact non-negative decimal literal (scientific notation included) -> rational. */
+export function parseDecimalString(text: string): Rational | null {
+  const m = DECIMAL_RE.exec(String(text ?? '').trim());
+  if (!m) return null;
+  const whole = m[1]!;
+  const frac = m[2] ?? '';
+  const expText = m[3];
+  const exp = expText ? Number(expText) : 0;
+  if (!Number.isSafeInteger(exp) || Math.abs(exp) > MAX_EXP_DIGITS) return null;
+  const fracDigits = BigInt(frac || '0');
+  const scale = 10n ** BigInt(frac.length);
+  let num = BigInt(whole) * scale + fracDigits;
+  let den = scale;
+  if (exp > 0) num *= 10n ** BigInt(exp);
+  else if (exp < 0) den *= 10n ** BigInt(-exp);
+  return rat(num, den);
+}
+
 export function parseProb(value: ProbInput): Rational | null {
   if (value && typeof value === 'object' && typeof (value as Rational).num === 'bigint') {
     const r = value as Rational;
@@ -41,22 +62,19 @@ export function parseProb(value: ProbInput): Rational | null {
   }
   if (typeof value === 'number') {
     if (!Number.isFinite(value) || value < 0) return null;
-    const text = String(value);
-    if (/^\d+$/.test(text)) return rat(BigInt(text), 1n);
-    const [whole, frac = ''] = text.split('.');
-    const den = 10n ** BigInt(frac.length);
-    return rat(BigInt(whole || '0') * den + BigInt(frac || '0'), den);
+    return parseDecimalString(String(value));
   }
   if (typeof value === 'string') {
-    const m = /^(\d+)\s*\/\s*(\d+)$/.exec(value.trim());
+    const text = value.trim();
+    const m = /^(\d+)\s*\/\s*(\d+)$/.exec(text);
     if (m) {
       const num = BigInt(m[1]);
       const den = BigInt(m[2]);
       if (den <= 0n) return null;
       return rat(num, den);
     }
-    const n = Number(value);
-    if (Number.isFinite(n) && n >= 0) return parseProb(n);
+    const dec = parseDecimalString(text);
+    if (dec) return dec;
   }
   return null;
 }
@@ -163,37 +181,52 @@ function restrict(f: InternalFactor, evidence: Readonly<Record<string, string>>,
   return { scope: kept, table };
 }
 
+function partsOf(key: string, n: number): string[] {
+  return n === 0 ? [] : key ? key.split(ASSIGN_SEP) : [];
+}
+
 function multiply(a: InternalFactor, b: InternalFactor): InternalFactor {
   const scope = [...a.scope];
   for (const s of b.scope) if (!scope.includes(s)) scope.push(s);
+  const shared = a.scope.filter((s) => b.scope.includes(s));
   const table = new Map<string, Rational>();
-  const domA = new Map<string, string[]>();
-  const aIndex = new Map<string, number>();
-  a.scope.forEach((s, i) => { aIndex.set(s, i); });
-  const bIndex = new Map<string, number>();
-  b.scope.forEach((s, i) => { bIndex.set(s, i); });
-  // Enumerate keys present in a x b via scopes; build full tuple from a keys and b keys.
-  for (const [ka, va] of a.table) {
-    const aParts = ka ? ka.split(ASSIGN_SEP) : [];
-    for (const [kb, vb] of b.table) {
-      const bParts = kb ? kb.split(ASSIGN_SEP) : [];
-      const merged: string[] = new Array(scope.length);
-      let ok = true;
-      for (let i = 0; i < scope.length; i += 1) {
-        const s = scope[i]!;
-        const ai = aIndex.get(s);
-        const bi = bIndex.get(s);
-        const av = ai !== undefined ? aParts[ai] : undefined;
-        const bv = bi !== undefined ? bParts[bi] : undefined;
-        if (av !== undefined && bv !== undefined && av !== bv) { ok = false; break; }
-        merged[i] = (av ?? bv)!;
+  const at = new Map<string, number>();
+  scope.forEach((s, i) => at.set(s, i));
+  const put = (merged: readonly string[], v: Rational): void => {
+    const k = keyOf(merged);
+    table.set(k, addR(table.get(k) ?? rat(0n, 1n), v));
+  };
+  const merge = (aParts: string[], bParts: string[], va: Rational, vb: Rational): void => {
+    const merged: string[] = new Array(scope.length);
+    a.scope.forEach((s, i) => { merged[at.get(s)!] = aParts[i]!; });
+    b.scope.forEach((s, i) => { merged[at.get(s)!] = bParts[i]!; });
+    put(merged, mulR(va, vb));
+  };
+  if (!shared.length) {
+    for (const [ka, va] of a.table) {
+      const aParts = partsOf(ka, a.scope.length);
+      for (const [kb, vb] of b.table) {
+        merge(aParts, partsOf(kb, b.scope.length), va, vb);
       }
-      if (!ok) continue;
-      const k = keyOf(merged);
-      table.set(k, mulR(va, vb));
     }
+    return { scope, table };
   }
-  void domA;
+  const bPos = shared.map((s) => b.scope.indexOf(s));
+  const aPos = shared.map((s) => a.scope.indexOf(s));
+  const index = new Map<string, Array<{ parts: string[]; v: Rational }>>();
+  for (const [kb, vb] of b.table) {
+    const bParts = partsOf(kb, b.scope.length);
+    const k = keyOf(bPos.map((p) => bParts[p]!));
+    const bucket = index.get(k);
+    if (bucket) bucket.push({ parts: bParts, v: vb });
+    else index.set(k, [{ parts: bParts, v: vb }]);
+  }
+  for (const [ka, va] of a.table) {
+    const aParts = partsOf(ka, a.scope.length);
+    const bucket = index.get(keyOf(aPos.map((p) => aParts[p]!)));
+    if (!bucket) continue;
+    for (const { parts, v } of bucket) merge(aParts, parts, va, v);
+  }
   return { scope, table };
 }
 
@@ -211,32 +244,73 @@ function sumOut(f: InternalFactor, variable: string): InternalFactor {
   return { scope, table };
 }
 
-function minFillOrder(vars: readonly string[], factors: readonly InternalFactor[]): string[] {
-  const remaining = new Set(vars);
-  const order: string[] = [];
-  while (remaining.size) {
-    let best: { name: string; fill: number; degree: number } | null = null;
-    for (const name of remaining) {
-      const incident = factors.filter((f) => f.scope.includes(name));
-      const neigh = new Set<string>();
-      for (const f of incident) for (const s of f.scope) if (s !== name && remaining.has(s)) neigh.add(s);
-      const list = [...neigh].sort();
-      let fill = 0;
-      for (let i = 0; i < list.length; i += 1) {
-        for (let j = i + 1; j < list.length; j += 1) {
-          const has = factors.some((f) => f.scope.includes(list[i]!) && f.scope.includes(list[j]!));
-          if (!has) fill += 1;
-        }
-      }
-      if (!best || fill < best.fill || (fill === best.fill && list.length < best.degree)
-        || (fill === best.fill && list.length === best.degree && name < best.name)) {
-        best = { name, fill, degree: list.length };
+export interface EliminationPlan {
+  order: string[];
+  /** Largest clique formed during elimination (induced width + 1). */
+  width: number;
+  /** Entries in the largest intermediate factor — the exact cost model. */
+  maxBucket: bigint;
+  maxBucketVar: string | null;
+}
+
+/** Per-intermediate-factor entry budget for bounded exact inference. */
+export const ELIMINATION_BUDGET = 1n << 20n;
+
+/** Min-fill over the induced graph with deterministic tie-break. */
+export function eliminationPlan(model: BayesModel, evidence: Record<string, string> = {}): EliminationPlan {
+  const domains = variableMap(model.variables);
+  const active = new Set<string>();
+  for (const f of model.factors) for (const s of f.scope) if (!(s in evidence)) active.add(s);
+  for (const v of model.variables) if (!(v.name in evidence)) active.add(v.name);
+  const adj = new Map<string, Set<string>>();
+  for (const s of active) adj.set(s, new Set());
+  for (const f of model.factors) {
+    const scope = f.scope.filter((s) => active.has(s));
+    for (let i = 0; i < scope.length; i += 1) {
+      for (let j = i + 1; j < scope.length; j += 1) {
+        adj.get(scope[i]!)!.add(scope[j]!);
+        adj.get(scope[j]!)!.add(scope[i]!);
       }
     }
-    order.push(best!.name);
-    remaining.delete(best!.name);
   }
-  return order;
+  const order: string[] = [];
+  let width = 0;
+  let maxBucket = 1n;
+  let maxBucketVar: string | null = null;
+  while (active.size) {
+    let best: { name: string; fill: number; degree: number } | null = null;
+    for (const name of active) {
+      const neigh = [...adj.get(name)!].filter((s) => active.has(s)).sort();
+      let fill = 0;
+      for (let i = 0; i < neigh.length; i += 1) {
+        for (let j = i + 1; j < neigh.length; j += 1) {
+          if (!adj.get(neigh[i]!)!.has(neigh[j]!)) fill += 1;
+        }
+      }
+      if (!best || fill < best.fill
+        || (fill === best.fill && neigh.length < best.degree)
+        || (fill === best.fill && neigh.length === best.degree && name < best.name)) {
+        best = { name, fill, degree: neigh.length };
+      }
+    }
+    const name = best!.name;
+    const neigh = [...adj.get(name)!].filter((s) => active.has(s)).sort();
+    const bucket = neigh.reduce(
+      (p, s) => p * BigInt(domains.get(s)!.length),
+      BigInt(domains.get(name)!.length),
+    );
+    if (bucket > maxBucket) { maxBucket = bucket; maxBucketVar = name; }
+    width = Math.max(width, neigh.length + 1);
+    for (let i = 0; i < neigh.length; i += 1) {
+      for (let j = i + 1; j < neigh.length; j += 1) {
+        adj.get(neigh[i]!)!.add(neigh[j]!);
+        adj.get(neigh[j]!)!.add(neigh[i]!);
+      }
+    }
+    active.delete(name);
+    order.push(name);
+  }
+  return { order, width, maxBucket, maxBucketVar };
 }
 
 export interface InferenceResult {
@@ -247,7 +321,12 @@ export interface InferenceResult {
   /** Normalised exact posterior P(query | evidence) as rationals + decimals. */
   distribution?: Record<string, { p: Rational; probability: number }>;
   partition?: Rational;
+  /** Display-only midpoint of the certified entropy bracket, in bits. */
   entropyBits?: number;
+  /** Certified exact rational bracket for Shannon entropy, in bits. */
+  entropyBounds?: RationalBounds;
+  width?: number;
+  maxBucket?: string;
   order?: string[];
   evidence?: Record<string, string>;
   explanation?: string[];
@@ -264,14 +343,39 @@ export function infer(
   const domains = variableMap(model.variables);
   const qValues = domains.get(query);
   if (!qValues) return { ok: false, reason: `unknown query variable ${query}` };
+  if (Object.prototype.hasOwnProperty.call(evidence, query)) {
+    return {
+      ok: false,
+      reason: `the query ${query} is fixed by the evidence (${query}=${evidence[query]}); `
+        + `P(${query} | ${query}=${evidence[query]}) is a point mass, not a distribution`,
+      order: [], evidence,
+      explanation: [`query ${query} is assigned by the evidence; query a free variable instead`],
+    };
+  }
   for (const [name, value] of Object.entries(evidence)) {
     const dom = domains.get(name);
     if (!dom) return { ok: false, reason: `evidence references unknown variable ${name}` };
     if (!dom.includes(value)) return { ok: false, reason: `evidence value ${value} is not in domain of ${name}` };
   }
+  const plan = eliminationPlan(model, evidence);
+  const planMeta = { width: plan.width, maxBucket: plan.maxBucket.toString() };
+  if (plan.maxBucket > ELIMINATION_BUDGET) {
+    return {
+      ok: false,
+      reason: `bounded exact inference refused: induced width ${plan.width} builds a ${plan.maxBucket}-entry intermediate factor (budget ${ELIMINATION_BUDGET})`,
+      order: plan.order,
+      evidence,
+      ...planMeta,
+      explanation: [
+        `evidence: ${Object.keys(evidence).sort().map((k) => `${k}=${evidence[k]}`).join(', ') || '(none)'}`,
+        `order: ${plan.order.join(', ')}`,
+        `largest bucket: ${plan.maxBucketVar ?? '(none)'} = ${plan.maxBucket} entries`,
+        'refusing rather than truncating or sampling',
+      ],
+    };
+  }
   let factors = model.factors.map(toInternal).map((f) => restrict(f, evidence, domains));
-  const vars = model.variables.map((v) => v.name);
-  const order = minFillOrder(vars, factors);
+  const order = plan.order;
   const steps: string[] = [`evidence: ${Object.keys(evidence).sort().map((k) => `${k}=${evidence[k]}`).join(', ') || '(none)'}`];
   for (const v of order) {
     if (v === query) continue;
@@ -314,28 +418,34 @@ export function infer(
     probs.push(p);
     distribution[qv] = { p, probability: Number(formatRational(p, 6)) };
   }
-  void targetKeyUnused();
+  const ent = entropyBounds(probs);
+  const entMid = mulR(addR(ent.lo, ent.hi), rat(1n, 2n));
   return {
     ok: true,
     query,
     queryValues: qValues,
     distribution,
     partition,
-    entropyBits: entropyBits(probs),
+    entropyBits: Number(formatRational(entMid, 6)),
+    entropyBounds: ent,
+    ...planMeta,
     order,
     evidence,
-    explanation: [...steps, `partition Z=${partition.num}/${partition.den}`],
+    explanation: [...steps, `partition Z=${partition.num}/${partition.den}`, `induced width ${plan.width}, max bucket ${plan.maxBucket}${plan.maxBucketVar ? ` at ${plan.maxBucketVar}` : ''}`],
   };
 }
-
-function targetKeyUnused(): void { /* keep helper stable for future annotations */ }
 /** Joint posterior over several query variables. */
 export interface JointInferenceResult {
   ok: boolean;
   reason?: string;
   queryVars?: string[];
-  assignments?: Array<{ assignment: Record<string, string>; p: Rational; probability: number }>;
+  assignments?: JointAssignment[];
+  /** Marginal weight of the evidence before expanding query variables with no factors. */
   partition?: Rational;
+  /** Total weight after any missing-query-variable uniform expansion. */
+  expandedPartition?: Rational;
+  width?: number;
+  maxBucket?: string;
   order?: string[];
 }
 
@@ -349,14 +459,33 @@ export function inferJoint(
   const domains = variableMap(model.variables);
   const qs = [...new Set(queryVars)];
   for (const q of qs) if (!domains.has(q)) return { ok: false, reason: `unknown query variable ${q}` };
+  for (const q of qs) {
+    if (Object.prototype.hasOwnProperty.call(evidence, q)) {
+      return {
+        ok: false,
+        queryVars: qs,
+        reason: `the query ${q} is fixed by the evidence (${q}=${evidence[q]}); query a free variable instead`,
+      };
+    }
+  }
   for (const [name, value] of Object.entries(evidence)) {
     const dom = domains.get(name);
     if (!dom) return { ok: false, reason: `evidence references unknown variable ${name}` };
     if (!dom.includes(value)) return { ok: false, reason: `evidence value ${value} is not in domain of ${name}` };
   }
+  const plan = eliminationPlan(model, evidence);
+  const planMeta = { width: plan.width, maxBucket: plan.maxBucket.toString() };
+  if (plan.maxBucket > ELIMINATION_BUDGET) {
+    return {
+      ok: false,
+      reason: `bounded exact inference refused: induced width ${plan.width} builds a ${plan.maxBucket}-entry intermediate factor (budget ${ELIMINATION_BUDGET})`,
+      queryVars: qs,
+      order: plan.order,
+      ...planMeta,
+    };
+  }
   let factors = model.factors.map(toInternal).map((f) => restrict(f, evidence, domains));
-  const vars = model.variables.map((v) => v.name);
-  const order = minFillOrder(vars, factors).filter((v) => !qs.includes(v));
+  const order = plan.order.filter((v) => !qs.includes(v));
   for (const v of order) {
     const incident = factors.filter((f) => f.scope.includes(v));
     if (!incident.length) continue;
@@ -393,7 +522,7 @@ export function inferJoint(
   let total = rat(0n, 1n);
   for (const e of expanded) total = addR(total, e.p);
   if (total.num <= 0n) return { ok: false, reason: 'zero partition after expansion', order };
-  const list = expanded.map((e) => {
+  const list: JointAssignment[] = expanded.map((e) => {
     const p = divR(e.p, total);
     return { assignment: e.assignment, p, probability: Number(formatRational(p, 6)) };
   }).sort((a, b) => {
@@ -402,7 +531,16 @@ export function inferJoint(
     return qs.map((q) => a.assignment[q] ?? '').join(ASSIGN_SEP)
       .localeCompare(qs.map((q) => b.assignment[q] ?? '').join(ASSIGN_SEP));
   });
-  return { ok: true, queryVars: qs, assignments: list, partition: total, order };
+  return {
+    ok: true, queryVars: qs, assignments: list,
+    partition, expandedPartition: total, ...planMeta, order,
+  };
+}
+
+export interface JointAssignment {
+  assignment: Record<string, string>;
+  p: Rational;
+  probability: number;
 }
 
 export interface MapResult {
@@ -412,6 +550,9 @@ export interface MapResult {
   p?: Rational;
   probability?: number;
   tie?: boolean;
+  /** All assignments achieving the maximum posterior weight (best first). */
+  ties?: JointAssignment[];
+  tiedAssignments?: JointAssignment[];
   order?: string[];
 }
 
@@ -424,13 +565,15 @@ export function mapQuery(
   const joint = inferJoint(model, queryVars, evidence);
   if (!joint.ok || !joint.assignments?.length) return { ok: false, reason: joint.reason || 'no assignments', order: joint.order };
   const best = joint.assignments[0]!;
-  const tied = joint.assignments.filter((a) => cmpR(a.p, best.p) === 0).length > 1;
+  const ties = joint.assignments.filter((a) => cmpR(a.p, best.p) === 0);
   return {
     ok: true,
     assignment: best.assignment,
     p: best.p,
     probability: best.probability,
-    tie: tied,
+    tie: ties.length > 1,
+    ties,
+    tiedAssignments: ties,
     order: joint.order,
   };
 }
