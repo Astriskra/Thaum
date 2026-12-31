@@ -171,6 +171,7 @@ export type ApplyFailureCode =
   | 'already-exists' | 'not-found' | 'no-hunks' | 'nul-content'
   | 'outside-root' | 'invalid-path' | 'duplicate-target' | 'move-self'
   | 'context-free' | 'eof-append' | 'unreadable' | 'special-file'
+  | 'invalid-op' | 'invalid-mode'
   | 'conflict' | 'stale-plan' | 'lock' | 'journal' | 'legacy-journal'
   | 'backup-mismatch' | 'commit-failed' | 'review' | 'unknown';
 
@@ -191,7 +192,7 @@ function failurePathFromMessage(detail: string): string {
     /^move target (.+?) already exists/,
     /^cannot (?:update|delete) (.+?): file does not exist/,
     /^cannot move (.+?): file does not exist/,
-    /^update (.+?) has no hunks/,
+    /^update (.+?)(?::| has no hunks)/,
     /^(.+?): content contains NUL/,
     /^refusing path outside root: (.+)$/,
     /^refusing move target outside root: (.+)$/,
@@ -200,6 +201,8 @@ function failurePathFromMessage(detail: string): string {
     /context-free insertion to (.+?) without/,
     /end-of-file append to (.+)$/,
     /^cannot read (.+?):/,
+    /^(?:add|write|update|delete|move)\s+([^:]+):/,
+    /for ([^:]+):$/,
     /for (.+?):/,
   ];
   for (const re of patterns) {
@@ -213,6 +216,8 @@ export function classifyApplyFailure(detail: string, pathHint = ''): ApplyFailur
   const d = String(detail ?? '');
   const code: ApplyFailureCode =
     /oldString matches \d+ regions/i.test(d) ? 'ambiguous'
+      : /invalid file mode/i.test(d) ? 'invalid-mode'
+      : /has no content|has no concrete path|has no path|not an operation|is not resolved|operation .* has no path/i.test(d) ? 'invalid-op'
       : /oldString not found|old text is not present/i.test(d) ? 'stale'
         : /\bbinary file\b/i.test(d) ? 'binary'
           : /not valid UTF-8/i.test(d) ? 'invalid-utf8'
@@ -256,6 +261,9 @@ export interface ApplyResult {
   errors: string[];
   /** Machine-readable structured form of `errors`; `errors` remains the rendered text. */
   failures?: ApplyFailure[];
+  /** True when every landed post-image was read back and matched after commit. */
+  verified?: boolean;
+  verification?: { checked: number; mismatches: number };
   blocked?: boolean;
   journal?: string;
   idempotent?: boolean;
@@ -480,7 +488,27 @@ function backupBuffer(root: string, buf: Buffer): string {
   mkdirSync(dir, { recursive: true });
   const h = sha1(buf);
   const file = join(dir, h);
-  if (!existsSync(file)) writeFileSync(file, buf, { mode: 0o600 });
+  if (!existsSync(file)) {
+    const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.${(++tmpSeq).toString(36)}.tmp`;
+    try {
+      const fd = openSync(tmp, 'w', 0o600);
+      try {
+        writeFileSync(fd, buf);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      try { renameSync(tmp, file); } catch (err) {
+        if (!existsSync(file)) throw err;
+      }
+    } finally {
+      try { unlinkSync(tmp); } catch { /* temp already gone */ }
+    }
+    try {
+      const dfd = openSync(dir, 'r');
+      try { fsyncSync(dfd); } finally { closeSync(dfd); }
+    } catch { /* directory fsync is best effort on some platforms */ }
+  }
   return h;
 }
 
@@ -1114,6 +1142,16 @@ export function recoverLast(root: string, opts: Opts = {}): {
         modeActual = statModeOf(resolveWriteTarget(abs));
         modeMoved = modeActual != null && modeExpected != null && modeActual !== modeExpected;
       }
+      if (uncommitted) {
+        const pre = e.backup == null ? null : String(e.backup);
+        const post = e.after == null ? null : String(e.after);
+        const known = actual === post || (pre === null ? actual == null : actual === pre);
+        if (!known && !force) {
+          drift.push({ path: String(e.path), expected: post, actual });
+          errors.push(`${e.path} changed since the interrupted transaction (expected ${pre ?? 'absent'} or ${post ?? 'absent'}, found ${actual ?? 'absent'}); refusing — re-run with force to roll it back anyway`);
+          continue;
+        }
+      }
       const moved = !uncommitted && (contentMoved || modeMoved);
       if (moved && !force) {
         drift.push({ path: String(e.path), expected: recordedAfter, actual, ...(modeMoved ? { modeExpected, modeActual } : {}) });
@@ -1387,53 +1425,54 @@ function parseLockLease(raw: string): LockLease | null {
   }
 }
 
+let lockSeq = 0;
+
 function withLock<T>(root: string, fn: () => T): T {
   const dir = journalDir(root);
   mkdirSync(dir, { recursive: true });
   const lock = join(dir, 'lock');
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    // Create the lock atomically WITH its lease: write a private temp file, then
-    // hard-link it into place. A racing process either sees no lock or sees a
-    // complete one, so a half-written lock can no longer be stolen.
-    const tmp = `${lock}.${process.pid}.${Date.now().toString(36)}.tmp`;
+    const lease: LockLease = {
+      pid: process.pid,
+      bootId: currentBootId(),
+      startTime: processStartTime(process.pid),
+      token: `${process.pid}-${Date.now().toString(36)}-${(++lockSeq).toString(36)}`,
+      at: Date.now(),
+    };
+    const leaseText = JSON.stringify(lease);
+    const tmp = `${lock}.${process.pid}.${Date.now().toString(36)}.${lockSeq}.tmp`;
+    let linked = false;
     try {
-      const lease: LockLease = {
-        pid: process.pid,
-        bootId: currentBootId(),
-        startTime: processStartTime(process.pid),
-        token: `${process.pid}-${Date.now().toString(36)}`,
-        at: Date.now(),
-      };
-      writeFileSync(tmp, JSON.stringify(lease));
+      // Create the lock atomically WITH its lease: write a private temp file, then
+      // hard-link it into place. A racing process either sees no lock or sees a
+      // complete one, so a half-written lock can no longer be stolen.
+      writeFileSync(tmp, leaseText);
       try {
         linkSync(tmp, lock);
+        linked = true;
       } finally {
         try { unlinkSync(tmp); } catch { /* temp already gone */ }
       }
     } catch (err) {
       try { unlinkSync(tmp); } catch { /* temp already gone */ }
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      let beforeStat;
-      try { beforeStat = lstatSync(lock); } catch { continue; }
-      let lease: LockLease | null = null;
-      let readable = false;
-      try {
-        lease = parseLockLease(readFileSync(lock, 'utf8'));
-        readable = lease !== null;
-      } catch { readable = false; }
-      let pid = lease?.pid ?? 0;
+      let rawLease: string;
+      try { rawLease = readFileSync(lock, 'utf8'); } catch { continue; }
+      const leaseRow = parseLockLease(rawLease);
+      const readable = leaseRow !== null;
+      let pid = leaseRow?.pid ?? 0;
       let alive = false;
       if (readable && pid > 0) {
         try { process.kill(pid, 0); alive = true; } catch (e) {
           alive = (e as NodeJS.ErrnoException).code === 'EPERM';
         }
-        if (alive && lease && !lease.legacy) {
+        if (alive && leaseRow && !leaseRow.legacy) {
           const boot = currentBootId();
-          if (lease.bootId && boot && lease.bootId !== boot) {
+          if (leaseRow.bootId && boot && leaseRow.bootId !== boot) {
             alive = false;
-          } else if (lease.startTime) {
+          } else if (leaseRow.startTime) {
             const actualStart = processStartTime(pid);
-            if (actualStart && actualStart !== lease.startTime) {
+            if (actualStart && actualStart !== leaseRow.startTime) {
               alive = false;
             }
           }
@@ -1447,18 +1486,29 @@ function withLock<T>(root: string, fn: () => T): T {
           ? `another apply is running in ${root} (pid ${pid})`
           : `another apply is running or an unreadable lock is present in ${root}: apply lock at ${lock} is unreadable or corrupt; confirm no apply is active, then remove that lock file manually`);
       }
-      let afterStat;
-      try { afterStat = lstatSync(lock); } catch { continue; }
-      if (beforeStat.ino !== afterStat.ino || beforeStat.dev !== afterStat.dev || beforeStat.mtimeMs !== afterStat.mtimeMs) {
+      // Steal by comparing the exact lease bytes again right before removal: a
+      // concurrent applier that replaced the stale lock must not lose its fresh
+      // lock to our unlink.
+      let againRaw: string;
+      try { againRaw = readFileSync(lock, 'utf8'); } catch { continue; }
+      if (againRaw !== rawLease) {
         throw new Error(`apply lock in ${root} changed while checking staleness; refusing to steal it`);
       }
       try { unlinkSync(lock); } catch { /* stale lock already gone */ }
       continue;
     }
+    if (!linked) continue;
     try {
+      const held = readFileSync(lock, 'utf8');
+      if (held !== leaseText) {
+        throw new Error(`apply lock in ${root} was stolen during acquisition; refusing to proceed`);
+      }
       return fn();
     } finally {
-      try { unlinkSync(lock); } catch { /* lock already released */ }
+      try {
+        const current = parseLockLease(readFileSync(lock, 'utf8'));
+        if (current?.token === lease.token) unlinkSync(lock);
+      } catch { /* lock already released or replaced */ }
     }
   }
   throw new Error('could not acquire the apply lock');
@@ -1507,7 +1557,9 @@ function replayOf(root: string, idem: unknown, loaded?: ReadonlyArray<Record<str
       continue;
     }
     if (row.after == null) {
-      if (existsSync(abs)) return null;
+      let occupied = false;
+      try { lstatSync(abs); occupied = true; } catch { occupied = false; }
+      if (occupied) return null;
     } else {
       try {
         if (sha1(readFileSync(abs)) !== row.after) return null;
@@ -1800,11 +1852,25 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   };
 
   for (const op of ops || []) {
+    const shapeProblem = validateOpShape(op);
+    if (shapeProblem) {
+      const rawPath = (op as { path?: unknown; from?: unknown }).path
+        ?? (op as { from?: unknown }).from ?? '';
+      errors.push(`${op?.kind ?? 'operation'} ${String(rawPath)}: ${shapeProblem}`.trim());
+      continue;
+    }
     const primary = op.kind === 'move' ? op.from : op.path;
     if (!primary) { errors.push(`operation ${op.kind} has no path`); continue; }
     if (String(primary).includes('\0')) { errors.push(`invalid path contains NUL byte`); continue; }
     const abs = containedPath(rootAbs, primary);
     if (!abs) { errors.push(`refusing path outside root: ${primary}`); continue; }
+
+    const requestedMode = (op as { modeChange?: { new?: unknown }; mode?: unknown }).modeChange?.new
+      ?? (op as { mode?: unknown }).mode;
+    if (requestedMode != null && modeNumber(requestedMode) == null) {
+      errors.push(`invalid file mode "${String(requestedMode)}" for ${String(primary)}`);
+      continue;
+    }
 
     const relPath = canonicalRelPath(primary);
     if (!claimTarget(abs, relPath)) continue;
@@ -1918,8 +1984,6 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
         errors.push(`update ${op.path} has no hunks`);
         continue;
       }
-      const shapeProblem = validateOpShape(op);
-      if (shapeProblem) { errors.push(shapeProblem); continue; }
       const st = getState(abs);
       if (!st) continue;
       if (st.invalidUtf8) { errors.push(`${op.path} is not valid UTF-8 text; refusing to edit`); continue; }
@@ -1935,7 +1999,15 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
         const mode = modeNumber(op.modeChange.new);
         if (mode != null && mode !== st.mode) { st.mode = mode; modeChanged = true; mark(st); }
       }
-      const sim = simulateUpdate(st.text ?? '', op, { fuzzy, applyOpts: opts });
+      let journalBases: readonly string[] = [];
+      try {
+        const latest = preImages(rootAbs, opts).get(canonicalRelPath(op.path ?? ''));
+        if (latest !== undefined) journalBases = [latest];
+      } catch { /* no pre-images available; stale repair stays unavailable */ }
+      const sim = simulateUpdate(st.text ?? '', op, {
+        fuzzy, applyOpts: opts,
+        ...(journalBases.length ? { bases: journalBases } : {}),
+      });
       for (const step of sim.steps) {
         if (step.outcome.ok && step.resolution.kind === 'already-applied') {
           results.push({ kind: 'update', path: op.path, action: 'already-applied' });
@@ -2054,6 +2126,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   let replayed: ApplyResult | null = null;
   let journalBlocked: string | null = null;
   let lockError: string | null = null;
+  let postCommitVerification: { checked: number; mismatches: number } | null = null;
 
   try {
     withLock(rootAbs, () => {
@@ -2272,6 +2345,29 @@ interface PlanRow {
           try { fsyncSync(fd); } finally { closeSync(fd); }
         } catch { /* directory fsync is best effort on some platforms */ }
       }
+      // Read back every landed target before recording the transaction as
+      // committed. A short/torn rename must not be reported as success.
+      let checked = 0;
+      let mismatches = 0;
+      for (const p of plan) {
+        checked += 1;
+        let ok = true;
+        if (p.symlinkTarget !== undefined) {
+          try { ok = lstatSync(p.abs).isSymbolicLink() && readlinkSync(p.abs) === p.symlinkTarget; } catch { ok = false; }
+        } else if (!p.nextBuf) {
+          let present = false;
+          try { lstatSync(p.target); present = true; } catch { present = false; }
+          ok = !present;
+        } else {
+          try { ok = readFileSync(p.target).equals(p.nextBuf); } catch { ok = false; }
+        }
+        if (!ok) {
+          mismatches += 1;
+          postCommitVerification = { checked, mismatches };
+          throw new Error(`post-commit verification failed for ${p.rel}: on-disk post-image does not match the planned bytes`);
+        }
+      }
+      postCommitVerification = { checked, mismatches: 0 };
       appendTxnState(rootAbs, txn, 'committed');
     } catch (err) {
       const unrestored = restorePreImages(
@@ -2319,12 +2415,16 @@ interface PlanRow {
     return {
       applied: NO_LANDED, dryRun: false, results: [], errors: [commitFailure], blocked: true, journal: journalPath,
       failures: [{ path: '', code: 'commit-failed', detail: commitFailure }],
+      verified: false,
+      ...(postCommitVerification ? { verification: postCommitVerification } : {}),
     };
   }
 
   return {
     applied: landedCount(applied), planned: applied, dryRun, results, errors,
     failures: structuredFailures(errors), journal: journalPath,
+    verified: true,
+    verification: postCommitVerification ?? { checked: 0, mismatches: 0 },
     ...(excluded.length ? { excluded } : {}),
     ...(nearDuplicateHints ? { nearDuplicateHints } : {}),
   };

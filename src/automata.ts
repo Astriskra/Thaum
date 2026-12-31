@@ -59,7 +59,11 @@ const COMPILED_NFA_LIMIT = 128;
 export function compiledGlob(pattern: string): Nfa {
   const key = String(pattern);
   const hit = COMPILED_NFA.get(key);
-  if (hit) return hit;
+  if (hit) {
+    COMPILED_NFA.delete(key);
+    COMPILED_NFA.set(key, hit);
+    return hit;
+  }
   const nfa = globToNfa(key);
   if (COMPILED_NFA.size >= COMPILED_NFA_LIMIT) {
     const oldest = COMPILED_NFA.keys().next().value as string | undefined;

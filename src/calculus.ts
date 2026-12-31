@@ -33,7 +33,7 @@ function exactOccurrences(text: string, needle: string): number {
     const at = text.indexOf(needle, pos);
     if (at < 0) break;
     count += 1;
-    pos = at + needle.length;
+    pos = at + 1;
   }
   return count;
 }
@@ -341,11 +341,26 @@ export function invertOp(op: Op, state?: CalculusState): OpInversion {
       }
     }
     const inverse: Op = { ...op, hunks: reverseHunks(op.hunks) };
+    const sim = simulateUpdate(snap.text, op, {});
+    if (sim.failure) {
+      const claim = unknown<boolean>(`cannot invert update to ${op.path}: the update does not apply (${sim.failure.reason})`, { about: [op.path] });
+      return { index, claim, inverse: null, reason: claim.reason };
+    }
+    const postIdx = indexOf(sim.text);
+    for (const h of op.hunks) {
+      if (h.replaceAll === true || op.replaceAll === true) continue;
+      const next = hunkNew(h);
+      const n = uniqueOccurrenceCount(sim.text, postIdx, next);
+      if (n !== 1) {
+        const claim = unknown<boolean>(`inverse ambiguous: "${next.slice(0, 40)}" occurs ${n} times in the post-image of ${op.path}`, { about: [op.path] });
+        return { index, claim, inverse: null, reason: claim.reason };
+      }
+    }
     const claim = proven(true, [{
       kind: 'structural',
       id: 'reverse-hunks',
       digest: sha256(`${op.path}\u0000${snap.digest ?? ''}`),
-      note: `update on ${op.path} has a unique anchored pre-image`,
+      note: `update on ${op.path} has a unique anchored pre-image and unique post-image inverse anchors`,
     }], { about: [op.path] });
     return { index, claim, inverse };
   }

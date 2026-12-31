@@ -172,8 +172,8 @@ export class ClassicalConditioning {
       for (const cs of unique) {
         const k = this.key(cs, us);
         const existing = this.associations.get(k);
-        const a = existing?.alpha ?? alpha;
-        const b = existing?.beta ?? beta;
+        const a = options.alpha !== undefined ? alpha : (existing?.alpha ?? alpha);
+        const b = options.beta !== undefined ? beta : (existing?.beta ?? beta);
         const delta = mulR(mulR(a, b), error);
         const nextStrength = addR(existing?.strength ?? ZERO, delta);
         this.associations.set(k, {
@@ -219,8 +219,8 @@ export class ClassicalConditioning {
         const k = this.key(cs, us);
         const existing = this.associations.get(k);
         if (!existing) continue;
-        const a = existing.alpha ?? alpha;
-        const b = existing.beta ?? beta;
+        const a = options.alpha !== undefined ? alpha : (existing.alpha ?? alpha);
+        const b = options.beta !== undefined ? beta : (existing.beta ?? beta);
         const delta = mulR(mulR(a, b), error);
         const nextStrength = addR(existing.strength, delta);
         const lost = delta.num < 0n ? addR(existing.extinctLost, rat(-delta.num, delta.den)) : existing.extinctLost;

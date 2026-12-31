@@ -18,6 +18,11 @@ export function hashText(text: unknown): string {
  * for the things JSON silently drops (functions, regexes, undefined), and
  * deterministic handling for Date/Map/Set plus cycle references.
  */
+const CANONICAL_FUNCTION_IDS = new WeakMap<object, number>();
+let nextCanonicalFunctionId = 1;
+const CANONICAL_SYMBOL_IDS = new Map<symbol, number>();
+let nextCanonicalSymbolId = 1;
+
 export function canonicalKey(value: unknown): string {
   return canonicalKeyInner(value, []);
 }
@@ -29,12 +34,19 @@ function canonicalKeyInner(value: unknown, stack: object[]): string {
   if (t === 'function') {
     const fn = value as (...args: unknown[]) => unknown;
     const source = Function.prototype.toString.call(fn);
-    return `fn:${fn.name || 'anonymous'}:${hashText(source).slice(0, 16)}`;
+    let id = CANONICAL_FUNCTION_IDS.get(fn);
+    if (id === undefined) { id = nextCanonicalFunctionId++; CANONICAL_FUNCTION_IDS.set(fn, id); }
+    return `fn:${fn.name || 'anonymous'}:${hashText(source).slice(0, 16)}:${id}`;
   }
   if (t === 'bigint') return `bigint:${String(value)}`;
   if (t === 'number') return `num:${String(value)}`;
   if (t === 'string' || t === 'boolean') return JSON.stringify(value);
-  if (t === 'symbol') return `symbol:${String((value as symbol).description ?? '')}`;
+  if (t === 'symbol') {
+    const sym = value as symbol;
+    let id = CANONICAL_SYMBOL_IDS.get(sym);
+    if (id === undefined) { id = nextCanonicalSymbolId++; CANONICAL_SYMBOL_IDS.set(sym, id); }
+    return `symbol:${String(sym.description ?? '')}:${id}`;
+  }
   if (value instanceof RegExp) return `re:${value.source}/${value.flags}`;
   const objValue = value as object;
   const cycleAt = stack.indexOf(objValue);

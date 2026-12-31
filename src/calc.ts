@@ -177,6 +177,8 @@ export function calcExpression(input: unknown): CalcShape | null {
     s = stripCalcWrapper(s);
   }
   s = normalizePercentWords(s);
+  s = s.replace(/＝/g, '=');
+  if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(s)) return null;
 
   // Collapse all whitespace (including newlines) to single spaces so the whole
   // message is one expression line. Fullwidth digits/operators stay as-is:
@@ -263,6 +265,7 @@ export function calcExpression(input: unknown): CalcShape | null {
 export function looksLikeCalc(input: unknown): boolean {
   const s = stripHarnessRef(String(input ?? '')).trim();
   if (!s) return false;
+  if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(s)) return false;
   if (isDateLike(s)) return false;
   // A diff, a command, or a multi-line prose payload is not arithmetic-like:
   // leave those to their own branches.
@@ -343,9 +346,12 @@ function evaluateArithmeticExprUncached(shape: CalcShape): CalcResult {
     if (equal) {
       return { ok: true, text: `${formatCanonical(echoOf(shape.expr), lhsVal)} ✓ (claimed ${shape.rhs}, matches)` };
     }
+    const diff = subR(lhsVal, rhsVal);
+    const magnitude = diff.num < 0n ? negR(diff) : diff;
+    const show = (v: CalcValue): string => (v.den === 1n ? v.num.toString() : `${v.num}/${v.den}`);
     return {
       ok: false, reason: 'equation',
-      text: `Equation check failed: ${formatCanonical(echoOf(shape.expr), lhsVal)} — the claimed value "${shape.rhs}" does not equal it.`,
+      text: `Equation check failed: ${formatCanonical(echoOf(shape.expr), lhsVal)} — the claimed value "${shape.rhs}" does not equal it (exact difference lhs − rhs = ${show(diff)}; |difference| = ${show(magnitude)}).`,
     };
   }
   if (shape.equation) {

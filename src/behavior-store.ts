@@ -37,6 +37,7 @@ export interface BehaviorSummary {
   ok: boolean;
   loaded: boolean;
   error?: string;
+  expired?: boolean;
   events?: number;
   classical: {
     associations: Array<{ cs: string; us: string; strength: string; probability: number; trials: number; extinctLost: string }>;
@@ -248,19 +249,23 @@ function applyBehaviorInput(state: BehaviorState, rawInput: BehaviorEventInput):
  * context→failure; extinction extinguishes context→success.
  */
 export function recordBehaviorEvent(root: string, input: BehaviorEventInput, opts: Opts = {}): {
-  ok: boolean; error?: string; delivered?: boolean; strength?: Rational; explanation?: string;
+  ok: boolean; error?: string; expired?: boolean; delivered?: boolean; strength?: Rational; explanation?: string;
   classical?: { prediction?: Rational; error?: Rational };
 } {
-  const state = loadBehavior(root, opts);
+  const loaded = loadBehavior(root, opts);
+  const state = loaded.expired
+    ? { ...emptyBehaviorState(), loaded: loaded.loaded, expired: true }
+    : loaded;
   if (!state.ok) return { ok: false, error: state.error || 'behavior store is unreadable' };
   const applied = applyBehaviorInput(state, input);
   const saved = saveBehavior(root, state.classical, state.operant, opts, {
-    reason: applied.reason,
+    reason: loaded.expired ? `learning resumed after TTL expiry (${applied.reason})` : applied.reason,
     evidence: applied.evidence,
   });
   if (!saved.ok) return { ok: false, error: saved.error || 'could not persist behavior update' };
   return {
     ok: true,
+    ...(loaded.expired ? { expired: true } : {}),
     ...(applied.delivered !== undefined ? { delivered: applied.delivered } : {}),
     strength: applied.strength,
     explanation: applied.explanation,
@@ -274,19 +279,24 @@ export function recordBehaviorEvent(root: string, input: BehaviorEventInput, opt
  * rewriting the behavior snapshot once per event.
  */
 export function recordBehaviorEvents(root: string, inputs: readonly BehaviorEventInput[], opts: Opts = {}): {
-  ok: boolean; error?: string; events: number;
+  ok: boolean; error?: string; expired?: boolean; events: number;
   results: Array<{ delivered?: boolean; strength?: Rational; explanation?: string; classical?: { prediction?: Rational; error?: Rational } }>;
 } {
   const list = Array.isArray(inputs) ? inputs : [];
   if (!list.length) return { ok: true, events: 0, results: [] };
-  const state = loadBehavior(root, opts);
+  const loaded = loadBehavior(root, opts);
+  const state = loaded.expired
+    ? { ...emptyBehaviorState(), loaded: loaded.loaded, expired: true }
+    : loaded;
   if (!state.ok) return { ok: false, error: state.error || 'behavior store is unreadable', events: 0, results: [] };
   const applied: AppliedBehaviorEvent[] = [];
   for (const input of list) applied.push(applyBehaviorInput(state, input));
   const evidence = [...new Set(applied.flatMap((a) => a.evidence))];
-  const reason = list.length === 1
-    ? applied[0]!.reason
-    : `batch ${list.length} behavior event(s): ${applied.slice(0, 3).map((a) => a.reason).join('; ')}${list.length > 3 ? '; ...' : ''}`;
+  const reason = loaded.expired
+    ? `learning resumed after TTL expiry; batch ${list.length} behavior event(s)`
+    : list.length === 1
+      ? applied[0]!.reason
+      : `batch ${list.length} behavior event(s): ${applied.slice(0, 3).map((a) => a.reason).join('; ')}${list.length > 3 ? '; ...' : ''}`;
   const saved = saveBehavior(root, state.classical, state.operant, opts, {
     reason,
     evidence,
@@ -295,6 +305,7 @@ export function recordBehaviorEvents(root: string, inputs: readonly BehaviorEven
   if (!saved.ok) return { ok: false, error: saved.error || 'could not persist behavior update', events: list.length, results: [] };
   return {
     ok: true,
+    ...(loaded.expired ? { expired: true } : {}),
     events: list.length,
     results: applied.map((a) => ({
       ...(a.delivered !== undefined ? { delivered: a.delivered } : {}),
@@ -378,6 +389,16 @@ export function rebuildBehaviorFromMetrics(root: string, opts: Opts = {}, now = 
 
 export function behaviorSummary(root: string, opts: Opts = {}, now = Date.now()): BehaviorSummary {
   const state = loadBehavior(root, opts, now);
+  if (!state.ok && state.expired) {
+    return {
+      ok: true,
+      loaded: false,
+      expired: true,
+      classical: { associations: [], habituation: {} },
+      operant: { contexts: {} },
+      explanation: 'behavior policy has expired; using an unlearned baseline until new learning events arrive',
+    };
+  }
   if (!state.ok) {
     return {
       ok: false, loaded: false, error: state.error || 'behavior store is unreadable',

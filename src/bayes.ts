@@ -627,7 +627,8 @@ export function cptFactor(
     const dist = conditional(pa);
     const prefix = parents.map((p) => pa[p]!);
     for (const v of values) {
-      const p = parseProb(dist[v] ?? 0);
+      if (dist[v] === undefined) throw new Error(`cptFactor: missing probability for ${node}=${v}`);
+      const p = parseProb(dist[v]);
       if (!p) throw new Error(`cptFactor: invalid probability for ${node}=${v}`);
       table[keyOf([...prefix, v])] = p;
     }

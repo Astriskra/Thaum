@@ -35,6 +35,9 @@ export interface UpdateSimulationOptions {
   fuzzy?: boolean;
   applyOpts?: Opts;
   profile?: ReturnType<typeof detectProfile>;
+  /** Journal pre-image texts, newest first, for deterministic three-way stale repair. */
+  bases?: readonly string[];
+  preTexts?: readonly string[];
 }
 
 export function simulateUpdate(text: string, op: UpdateOp, options: UpdateSimulationOptions = {}): UpdateSimulation {
@@ -54,6 +57,8 @@ export function simulateUpdate(text: string, op: UpdateOp, options: UpdateSimula
     const policy: ResolvePolicy = {
       ...(profile ? { profile } : {}),
       ...(Number.isFinite(h.startOld) ? { startOld: Number(h.startOld) } : {}),
+      ...(options.bases?.length ? { bases: options.bases } : {}),
+      ...(options.preTexts?.length ? { preTexts: options.preTexts } : {}),
       replaceAll: all,
       ...(options.fuzzy ? { fuzzy: true } : {}),
     };

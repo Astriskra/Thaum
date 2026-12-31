@@ -10,7 +10,7 @@
 // calculation checkable. Conflict is never silently divided away.
 
 import {
-  rat, addR, mulR, divR, formatRational,
+  rat, addR, subR, mulR, divR, formatRational,
   type Rational,
 } from './posterior.js';
 import { proven, unknown, nonEmptyEvidence, type Claim, type EvidenceRef } from './claim.js';
@@ -26,6 +26,10 @@ export interface Mass {
   readonly conflict: Rational;
   /** K of the most recent combination — what Dempster's rule normalized by */
   readonly lastConflict?: Rational;
+  /** Evidence sources that contributed mass; duplicate sources warn on combine. */
+  readonly sources?: readonly string[];
+  /** Non-fatal combination warning, e.g. evidence counted twice. */
+  readonly warning?: string;
 }
 
 export const ZERO = rat(0n, 1n);
@@ -66,15 +70,20 @@ export function vacuous(): Mass {
 }
 
 /** A deterministic seed: all committed mass is placed on one set of ids. */
-export function focused(ids: readonly string[], w: Rational = ONE): Mass {
+export function focused(ids: readonly string[], w: Rational = ONE, source?: string): Mass {
   const clean = [...new Set(ids.map(String).filter(Boolean))].sort();
   if (!clean.length) return vacuous();
-  const weight = w.num < 0n ? ZERO : (w.num > w.den ? ONE : w);
+  const normalized = rat(w.num, w.den);
+  const weight = normalized.num < 0n ? ZERO : (normalized.num > normalized.den ? ONE : normalized);
   if (weight.num <= 0n) return vacuous();
   const rows: Array<[Key, Rational]> = [[keyOf(clean), weight]];
-  const rest = addR(ONE, { num: -weight.num, den: weight.den });
+  const rest = subR(ONE, weight);
   if (rest.num > 0n) rows.push([THETA, rest]);
-  return { m: new Map(rows), conflict: ZERO };
+  return {
+    m: new Map(rows),
+    conflict: ZERO,
+    ...(source ? { sources: [source] } : {}),
+  };
 }
 
 function intersectKeys(a: Key, b: Key): Key | null {
@@ -117,17 +126,30 @@ export function combine(a: Mass, b: Mass): { mass: Mass; conflict: Rational } {
     }
   }
   const cumulative = addR(addR(a.conflict, b.conflict), K);
+  const sourcesA = a.sources ?? [];
+  const sourcesB = b.sources ?? [];
+  const shared = [...new Set(sourcesA.filter((s) => sourcesB.includes(s)))].sort();
+  const sources = [...new Set([...sourcesA, ...sourcesB])].sort();
+  const prevWarning = [a.warning, b.warning].filter(Boolean).join('; ');
+  const warningParts = [
+    ...(prevWarning ? [prevWarning] : []),
+    ...(shared.length ? [`evidence counted twice: ${shared.join(', ')}`] : []),
+  ];
+  const extra = {
+    ...(sources.length ? { sources } : {}),
+    ...(warningParts.length ? { warning: warningParts.join('; ') } : {}),
+  };
   // Dempster's rule normalizes by 1-K for THIS combination only; cumulative
   // input conflict is diagnostic and must not trigger a false total-conflict.
   const norm = addR(ONE, { num: -K.num, den: K.den });
   if (norm.num <= 0n) {
     return {
-      mass: { m: new Map([[THETA, ONE]]), conflict: cumulative, lastConflict: K },
+      mass: { m: new Map([[THETA, ONE]]), conflict: cumulative, lastConflict: K, ...extra },
       conflict: K,
     };
   }
   return {
-    mass: { m: normalizeMap(acc), conflict: cumulative, lastConflict: K },
+    mass: { m: normalizeMap(acc), conflict: cumulative, lastConflict: K, ...extra },
     conflict: K,
   };
 }
@@ -163,6 +185,8 @@ export interface DecisionOptions {
   maxConflict: Rational;
   /** Above this uncommitted mass the result is unknown; default 1 (all vacuous). */
   maxVacuity?: Rational;
+  /** Require top belief to strictly dominate every rival's plausibility; default true. */
+  requireDominance?: boolean;
   /** Optional extra evidence refs attached to a proven decision. */
   evidence?: readonly EvidenceRef[];
   about?: readonly string[];
@@ -174,11 +198,15 @@ export interface Decision {
   /** Leading candidate id for diagnostics even when top is refused. */
   candidate: string | null;
   interval: { bel: Rational; pl: Rational };
+  /** Exact width of the top belief interval (pl − bel). */
+  intervalWidth: Rational;
   /** Cumulative conflict carried by the mass (diagnostic and thresholded). */
   conflict: Rational;
   /** Conflict of the most recent combination (normalization hazard). */
   lastConflict?: Rational;
   vacuity: Rational;
+  sources?: readonly string[];
+  warning?: string;
   /** Candidate intervals used to choose the top, deterministic order. */
   candidates: Array<{ id: string; bel: Rational; pl: Rational }>;
   claim: Claim<string>;
@@ -191,6 +219,14 @@ export interface Decision {
  * evidence. Every refusal remains `unknown` with a concrete reason.
  */
 export function decide(m: Mass, o: DecisionOptions): Decision {
+  const checkOption = (name: string, value: Rational): Rational => {
+    const p = rat(value.num, value.den);
+    if (p.num < 0n || p.num > p.den) throw new RangeError(`${name} must be within [0, 1]`);
+    return p;
+  };
+  const minBelief = checkOption('minBelief', o.minBelief);
+  const maxConflict = checkOption('maxConflict', o.maxConflict);
+  const maxVacuity = checkOption('maxVacuity', o.maxVacuity ?? ONE);
   const cumulative = m.conflict;
   const lastConflict = m.lastConflict ?? cumulative;
   const vac = vacuity(m);
@@ -205,42 +241,61 @@ export function decide(m: Mass, o: DecisionOptions): Decision {
     });
   const top = candidates[0] ?? null;
   const interval = top ? { bel: top.bel, pl: top.pl } : { bel: ZERO, pl: ZERO };
+  const intervalWidth = subR(interval.pl, interval.bel);
   const about = o.about ? [...o.about] : [];
   const claimOpts = { about };
-  const maxVacuity = o.maxVacuity ?? ONE;
-  const conflictExceeded = cumulative.num * o.maxConflict.den >= o.maxConflict.num * cumulative.den
-    || lastConflict.num * o.maxConflict.den >= o.maxConflict.num * lastConflict.den;
+  const common = {
+    interval,
+    intervalWidth,
+    conflict: cumulative,
+    lastConflict,
+    vacuity: vac,
+    candidates,
+    ...(m.sources?.length ? { sources: m.sources } : {}),
+    ...(m.warning ? { warning: m.warning } : {}),
+  };
+  const conflictExceeded = cumulative.num * maxConflict.den > maxConflict.num * cumulative.den
+    || lastConflict.num * maxConflict.den > maxConflict.num * lastConflict.den;
 
-  if (vac.num * maxVacuity.den >= maxVacuity.num * vac.den) {
+  if (vac.num * maxVacuity.den > maxVacuity.num * vac.den) {
     return {
-      top: null, candidate: top?.id ?? null, interval, conflict: cumulative, lastConflict,
-      vacuity: vac, candidates,
+      ...common, top: null, candidate: top?.id ?? null,
       claim: unknown<string>('no evidence: the mass is entirely vacuous', claimOpts),
     };
   }
   if (conflictExceeded) {
     return {
-      top: null, candidate: top?.id ?? null, interval, conflict: cumulative, lastConflict,
-      vacuity: vac, candidates,
+      ...common, top: null, candidate: top?.id ?? null,
       claim: unknown<string>(
-        `conflicting evidence (cumulative ${formatRational(cumulative)}, last combination ${formatRational(lastConflict)}; threshold ${formatRational(o.maxConflict)})`,
+        `conflicting evidence (cumulative ${formatRational(cumulative)}, last combination ${formatRational(lastConflict)}; threshold ${formatRational(maxConflict)})`,
         claimOpts,
       ),
     };
   }
   if (!top) {
     return {
-      top: null, candidate: null, interval, conflict: cumulative, lastConflict,
-      vacuity: vac, candidates,
-      claim: unknown<string>('no candidate placement has any committed mass', claimOpts),
+      ...common, top: null, candidate: null,
+      claim: unknown<string>(vac.num === vac.den ? 'no evidence: the mass is entirely vacuous' : 'no candidate placement has any committed mass', claimOpts),
     };
   }
-  if (top.bel.num * o.minBelief.den < o.minBelief.num * top.bel.den) {
+  if (top.bel.num * minBelief.den < minBelief.num * top.bel.den) {
     return {
-      top: null, candidate: top.id, interval, conflict: cumulative, lastConflict,
-      vacuity: vac, candidates,
+      ...common, top: null, candidate: top.id,
       claim: unknown<string>(
-        `top candidate ${top.id} is plausible (${formatRational(top.pl)}) but only believed at ${formatRational(top.bel)} (< ${formatRational(o.minBelief)})`,
+        `top candidate ${top.id} is plausible (${formatRational(top.pl)}) but only believed at ${formatRational(top.bel)} (< ${formatRational(minBelief)})`,
+        claimOpts,
+      ),
+    };
+  }
+  const requireDominance = o.requireDominance !== false;
+  const rival = candidates.slice(1).reduce((maxPl, c) => (
+    c.pl.num * maxPl.den > maxPl.num * c.pl.den ? c.pl : maxPl
+  ), ZERO);
+  if (requireDominance && rival.num > 0n && top.bel.num * rival.den <= rival.num * top.bel.den) {
+    return {
+      ...common, top: null, candidate: top.id,
+      claim: unknown<string>(
+        `top candidate ${top.id} is not dominant: bel ${formatRational(top.bel)} ≤ rival pl ${formatRational(rival)}`,
         claimOpts,
       ),
     };
@@ -250,12 +305,11 @@ export function decide(m: Mass, o: DecisionOptions): Decision {
     {
       kind: 'belief',
       id: top.id,
-      note: `bel ${formatRational(top.bel)}, pl ${formatRational(top.pl)}, conflict ${formatRational(cumulative)}, lastConflict ${formatRational(lastConflict)}, vacuous ${formatRational(vac)}`,
+      note: `bel ${formatRational(top.bel)}, pl ${formatRational(top.pl)}, width ${formatRational(intervalWidth)}, conflict ${formatRational(cumulative)}, lastConflict ${formatRational(lastConflict)}, vacuous ${formatRational(vac)}${m.warning ? `, warning ${m.warning}` : ''}`,
     },
   ], 'belief decision');
   return {
-    top: top.id, candidate: top.id, interval, conflict: cumulative, lastConflict,
-    vacuity: vac, candidates,
+    ...common, top: top.id, candidate: top.id,
     claim: proven(top.id, evidence, claimOpts),
   };
 }
@@ -266,9 +320,12 @@ export function decisionJson(d: Decision): Record<string, unknown> {
     top: d.top,
     candidate: d.candidate,
     interval: { bel: `${d.interval.bel.num}/${d.interval.bel.den}`, pl: `${d.interval.pl.num}/${d.interval.pl.den}` },
+    intervalWidth: `${d.intervalWidth.num}/${d.intervalWidth.den}`,
     conflict: `${d.conflict.num}/${d.conflict.den}`,
     ...(d.lastConflict ? { lastConflict: `${d.lastConflict.num}/${d.lastConflict.den}` } : {}),
     vacuity: `${d.vacuity.num}/${d.vacuity.den}`,
+    ...(d.sources?.length ? { sources: d.sources } : {}),
+    ...(d.warning ? { warning: d.warning } : {}),
     claim: { status: d.claim.status, reason: d.claim.reason ?? null, evidence: d.claim.evidence },
     candidates: d.candidates.map((c) => ({
       id: c.id,
