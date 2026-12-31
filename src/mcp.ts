@@ -31,7 +31,7 @@ export const VERSION = packageVersion();
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WRITE = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
 
-const TOOLS = [
+export const TOOLS = [
   {
     name: 'apply_diff',
     description: 'Parse a pasted diff (unified/git, *** Begin Patch, SEARCH/REPLACE) and return the harness tool calls that apply it. Set write=true to apply it under root (reviewed first, dryRun supported).',
@@ -46,6 +46,13 @@ const TOOLS = [
         dryRun: { type: 'boolean', description: 'with write=true, validate without touching files' },
         force: { type: 'boolean', description: 'with write=true, allow overwriting existing files' },
         root: { type: 'string', description: 'repository root for write=true' },
+        expectHashes: {
+          type: 'object',
+          additionalProperties: { type: 'string' },
+          description: 'optimistic concurrency for write=true: map of repo-relative path to expected sha1 hex or "absent"',
+        },
+        actor: { type: 'string', description: 'provenance actor recorded in the journal (default "mcp")' },
+        request: { type: 'string', description: 'provenance request label recorded in the journal' },
         pick: {
           type: 'array',
           items: { type: 'string' },

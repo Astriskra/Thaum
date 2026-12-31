@@ -21,6 +21,10 @@ import { join, resolve } from 'node:path';
 import { hunkOld } from './diff-parser.js';
 import { locate } from './anchors.js';
 import { stripHarnessRef } from './normalize.js';
+import { referencesInSymbol } from './symbol-scope.js';
+import { autoBind, rankProbeCandidates, probeMargin, scoreProbeCandidate, type ProbeCandidate } from './probe-score.js';
+
+export { autoBind, rankProbeCandidates, probeMargin, scoreProbeCandidate, type ProbeCandidate };
 import { rankByPosterior, entropyBits, distributionFromCounts, rat, compareRationals, formatRational, type Rational } from './stats.js';
 import { chooseReading, type ReadingScore } from './codelength.js';
 import type {
@@ -693,11 +697,119 @@ export function needsOccurrenceCheck(op: Op): boolean {
     && !!op.path && !op.scope && !op.resolved;
 }
 
-function resolvedOp(op: Op, path: string, hunks: Hunk[], tier: string): Op {
-  const copy = { ...op, path, hunks, resolved: { tier: tier || 'exact', source: 'repo' } };
+function resolvedOp(op: Op, path: string, hunks: Hunk[], tier: string, source = 'repo'): Op {
+  const copy = { ...op, path, hunks, resolved: { tier: tier || 'exact', source } };
   delete copy.unresolved;
   delete copy.scope;
   return copy;
+}
+
+interface SymbolHit {
+  path: string;
+  line: number;
+  start: number;
+  end: number;
+  scope: string;
+  kind: string;
+  startLine: number;
+  endLine: number;
+}
+
+function symbolScopeOf(op: Op): { name: string; kind?: string } | null {
+  if (op.kind !== 'update' || !op.scope || typeof op.scope === 'string') return null;
+  const symbol = op.scope.symbol;
+  return symbol && typeof symbol.name === 'string' && symbol.name ? symbol : null;
+}
+
+function symbolQuestion(opIndex: number, hits: readonly SymbolHit[], symbol: string, kind: string): Question {
+  const options = hits.slice(0, 12).map((h) => ({
+    label: labelSafe(`${h.path}:${h.line}`),
+    description: clip(`line ${h.line} inside ${kind} ${symbol}`, 90),
+    value: { path: h.path, line: h.line, symbol },
+  }));
+  return {
+    kind: 'occurrence',
+    opIndex,
+    path: hits[0]?.path ?? '',
+    header: 'Which match',
+    question: `That text appears ${hits.length} times inside ${kind} ${symbol}. Which occurrence should I replace?`,
+    options,
+    multiple: true,
+  };
+}
+
+function resolveSymbolScoped(
+  op: Op,
+  opIndex: number,
+  opts: Opts,
+  warnings: string[],
+): ResolveOneResult | null {
+  const scope = symbolScopeOf(op);
+  if (!scope || op.kind !== 'update') return null;
+  const hunk = (op.hunks || [])[0];
+  if (!hunk) return { lost: 'the hunk is empty' };
+  const old = hunkOld(hunk);
+  if (!old) return { lost: 'the replacement has no old text' };
+  const root = repoRoot(opts);
+  const hits: SymbolHit[] = [];
+  let providerSupported = false;
+  let symbolFound = false;
+  let kind = scope.kind || 'symbol';
+  let startLine = 1;
+  let endLine = 1;
+  const texts = new Map<string, string>();
+  walkTextFiles(opts, root, (rel, text) => {
+    const found = referencesInSymbol(rel, text, old, scope.name);
+    if (found.reason === 'no symbol provider for this language') return;
+    providerSupported = true;
+    if (!found.kind && found.reason?.startsWith('symbol ')) return;
+    if (found.kind) {
+      symbolFound = true;
+      kind = found.kind;
+      startLine = found.startLine ?? 1;
+      endLine = found.endLine ?? 1;
+    }
+    if (!found.matches.length) return;
+    texts.set(rel, text);
+    for (const m of found.matches) {
+      hits.push({
+        path: rel, line: m.line, start: m.start, end: m.end,
+        scope: scope.name, kind: found.kind || kind,
+        startLine: found.startLine ?? startLine, endLine: found.endLine ?? endLine,
+      });
+    }
+  });
+  if (!providerSupported) {
+    warnings.push(`scope heuristic: no symbol provider proved the scope of ${kind} ${scope.name}; falling back to whole-repository matching`);
+    return null;
+  }
+  if (!hits.length) {
+    if (!symbolFound) return { lost: `symbol ${scope.name} was not found in any analysed file` };
+    return { lost: `no occurrence of "${clip(old, 40)}" inside ${kind} ${scope.name}` };
+  }
+  if (hits.length > 1) {
+    warnings.push(`symbol scope proved ${hits.length} occurrence(s) of "${clip(old, 40)}" inside ${kind} ${scope.name}; asking which one`);
+    return { ask: [symbolQuestion(opIndex, hits, scope.name, kind)], texts };
+  }
+  const hit = hits[0]!;
+  const scopedHunk: Hunk = {
+    ...hunk,
+    receipt: {
+      ...(hunk.receipt || {}),
+      tier: 'symbol-scope',
+      unique: true,
+      symbolScope: {
+        symbol: scope.name, kind: hit.kind,
+        startLine: hit.startLine, endLine: hit.endLine,
+      },
+    },
+  };
+  warnings.push(`symbol scope proved one occurrence of "${clip(old, 40)}" inside ${hit.kind} ${scope.name} at ${hit.path}:${hit.line}`);
+  return {
+    ops: [resolvedOp(op, hit.path, [scopedHunk], 'symbol-scope', 'symbol')],
+    texts,
+    warnings,
+  };
 }
 
 /**
@@ -976,6 +1088,10 @@ function resolveOne(op: Op, opIndex: number, scan: ScanResult, opts: Opts): Reso
     if (picked) hunks = picked.hunks.map((h, hi) => ({ h, hi, needle: hunkOld(h) }));
   }
   if (!hunks.length) return { lost: 'the hunk is empty' };
+  if (symbolScopeOf(op)) {
+    const scoped = resolveSymbolScoped(op, opIndex, opts, warnings);
+    if (scoped) return scoped;
+  }
 
   const unlocatable = hunks.filter(({ needle }) => !needle || !probeStrength(needle).ok);
   if (unlocatable.length) {

@@ -8,8 +8,9 @@
 import { createHash } from 'node:crypto';
 import {
   existsSync, readFileSync, readdirSync, renameSync, writeFileSync, mkdirSync,
+  openSync, fsyncSync, closeSync, unlinkSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { config } from './config.js';
 import { encodeStripe, decodeStripeErasures } from './rs.js';
 
@@ -18,6 +19,28 @@ const M = 2;
 const ECC = 'journal-ecc.json';
 const ACTIVE = 'journal.jsonl';
 const SEGMENTS = 'segments';
+let tmpSeq = 0;
+
+function writeDurableFile(file: string, text: string): void {
+  const tmp = `${file}.${process.pid}.${(++tmpSeq).toString(36)}.tmp`;
+  try {
+    const fd = openSync(tmp, 'w');
+    try {
+      writeFileSync(fd, text);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, file);
+    try {
+      const dirFd = openSync(dirname(file), 'r');
+      try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+    } catch { /* directory fsync is best effort on some platforms */ }
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* temp already gone */ }
+    throw err;
+  }
+}
 
 export interface EccStripe {
   lengths: number[];
@@ -65,7 +88,10 @@ function listJournalFiles(root: string): string[] {
   const seg = join(dir, SEGMENTS);
   if (existsSync(seg)) {
     try {
-      for (const f of readdirSync(seg).filter((x) => /^\d+\.jsonl$/.test(x)).sort()) files.push(`${SEGMENTS}/${f}`);
+      const names = readdirSync(seg)
+        .filter((x) => /^\d+\.jsonl$/.test(x))
+        .sort((a, b) => Number(a.replace(/\.jsonl$/, '')) - Number(b.replace(/\.jsonl$/, '')));
+      for (const f of names) files.push(`${SEGMENTS}/${f}`);
     } catch { /* unreadable segments reported by audit */ }
   }
   if (existsSync(join(dir, ACTIVE))) files.push(ACTIVE);
@@ -107,20 +133,29 @@ function encodeFile(text: string): EccFile {
 export function writeJournalEcc(root: string): void {
   const dir = dirOf(root);
   if (!existsSync(dir)) return;
-  const files: Record<string, EccFile> = {};
-  for (const rel of listJournalFiles(root)) {
+  const existing = readJournalEcc(root);
+  const current = listJournalFiles(root);
+  const currentSet = new Set(current);
+  const merged: Record<string, EccFile> = {};
+  // Keep metadata only for files that still exist. A rotated-away active file
+  // must not make repair report a missing journal.
+  for (const [rel, meta] of Object.entries(existing?.files || {})) {
+    if (currentSet.has(rel)) merged[rel] = meta;
+  }
+  // Sealed segments are immutable: reuse their metadata. Only the active file
+  // (and a segment sealed since the last write) needs re-encoding.
+  for (const rel of current) {
+    if (rel !== ACTIVE && merged[rel]) continue;
     try {
       const text = readFileSync(join(dir, rel), 'utf8');
-      files[rel] = encodeFile(text);
-    } catch { /* unreadable file has no fresh parity; keep old metadata if any */ }
+      merged[rel] = encodeFile(text);
+    } catch {
+      /* keep old metadata if the file is unreadable; audit reports the file */
+    }
   }
-  const existing = readJournalEcc(root);
-  const merged: Record<string, EccFile> = { ...(existing?.files || {}), ...files };
   const out: JournalEcc = { version: 1, k: K, m: M, files: merged };
-  const tmp = `${eccPath(root)}.tmp`;
   mkdirSync(dir, { recursive: true });
-  writeFileSync(tmp, `${JSON.stringify(out)}\n`);
-  renameSync(tmp, eccPath(root));
+  writeDurableFile(eccPath(root), `${JSON.stringify(out)}\n`);
 }
 
 export function readJournalEcc(root: string): JournalEcc | null {
@@ -133,18 +168,21 @@ export function readJournalEcc(root: string): JournalEcc | null {
   }
 }
 
-function verifyChainRows(lines: readonly string[]): boolean {
-  let prev = '';
+function verifyChainRows(
+  lines: readonly string[],
+  startPrev = '',
+): { ok: boolean; prev: string } {
+  let prev = startPrev;
   for (const line of lines) {
-    let row: any;
-    try { row = JSON.parse(line); } catch { return false; }
-    if (!row || typeof row !== 'object') return false;
+    let row: Record<string, unknown>;
+    try { row = JSON.parse(line) as Record<string, unknown>; } catch { return { ok: false, prev }; }
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return { ok: false, prev };
     const { hash, ...body } = row;
     const expect = createHash('sha256').update(prev + JSON.stringify(body)).digest('hex');
-    if (hash !== expect) return false;
-    prev = hash;
+    if (hash !== expect) return { ok: false, prev };
+    prev = String(hash);
   }
-  return true;
+  return { ok: true, prev };
 }
 
 function repairFile(text: string, meta: EccFile): { repaired: boolean; text: string; errors: string[]; recovered: number } {
@@ -167,6 +205,17 @@ function repairFile(text: string, meta: EccFile): { repaired: boolean; text: str
       errors.push(`stripe ${s}: ${bad.length} damaged row(s) > ${M} parity shard(s)`);
       continue;
     }
+    if (stripe.parity.length < bad.length) {
+      errors.push(`stripe ${s}: ${stripe.parity.length} parity shard(s) cannot cover ${bad.length} damaged row(s)`);
+      continue;
+    }
+    const expectedHexLen = stripe.shardLen * 2;
+    const malformed = stripe.parity.some((hex) => typeof hex !== 'string'
+      || hex.length !== expectedHexLen || !/^[0-9a-fA-F]*$/.test(hex));
+    if (malformed) {
+      errors.push(`stripe ${s}: malformed parity encoding`);
+      continue;
+    }
     const shards: Array<Uint8Array | null> = [];
     for (let i = 0; i < count; i += 1) {
       const line = outLines[start + i];
@@ -177,7 +226,13 @@ function repairFile(text: string, meta: EccFile): { repaired: boolean; text: str
       shards.push(padded);
     }
     const parity = stripe.parity.map((hex) => new Uint8Array(Buffer.from(hex, 'hex')));
-    const solved = decodeStripeErasures(shards, parity, bad);
+    let solved: Uint8Array[] | null;
+    try {
+      solved = decodeStripeErasures(shards, parity, bad);
+    } catch (err) {
+      errors.push(`stripe ${s}: RS erasure decode failed (${(err as Error).message})`);
+      continue;
+    }
     if (!solved) { errors.push(`stripe ${s}: RS erasure decode failed`); continue; }
     for (const i of bad) {
       const buf = Buffer.from(solved[i]!.slice(0, stripe.lengths[i] ?? 0));
@@ -248,12 +303,18 @@ export function repairJournalWithEcc(root: string): RepairResult {
 function readJournalAudit(root: string): { ok: boolean; entries: number; errors: number } {
   let entries = 0;
   let errors = 0;
+  let prev = '';
   for (const rel of listJournalFiles(root)) {
     try {
       const { lines } = rawLines(readFileSync(join(dirOf(root), rel), 'utf8'));
       entries += lines.length;
-      if (!verifyChainRows(lines)) errors += 1;
-    } catch { errors += 1; }
+      const result = verifyChainRows(lines, prev);
+      if (!result.ok) errors += 1;
+      prev = result.prev;
+    } catch {
+      errors += 1;
+      break; // the chain cannot be continued past an unreadable file
+    }
   }
   return { ok: errors === 0, entries, errors };
 }
@@ -278,5 +339,5 @@ function reconcileHead(root: string): void {
     try { active = rawLines(readFileSync(activeFile, 'utf8')).lines.length; } catch { active = 0; }
   }
   const hash = rows.length ? String(rows[rows.length - 1]!.hash ?? '') : '';
-  writeFileSync(join(dir, 'head.json'), `${JSON.stringify({ version: 1, active, entries: rows.length, hash })}\n`);
+  writeDurableFile(join(dir, 'head.json'), `${JSON.stringify({ version: 1, active, entries: rows.length, hash })}\n`);
 }

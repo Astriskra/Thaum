@@ -34,10 +34,28 @@ const TAG_KEYS = new Set([
   'turn', 'state', 'session', 'pathHash', 'artifact', 'rule', 'profile', 'case',
   'fact', 'proof', 'replay', 'quorum',
   'size', 'candidates', 'shape', 'transition', 'txn', 'call', 'harness', 'budget',
-  'method',
+  'method', 'ratio', 'margin', 'scope', 'probe', 'drift',
 ]);
 
 const SAFE = /^[a-z0-9_:.+-]{1,40}$/;
+
+/**
+ * Fixed audit counter vocabulary for the evidence path. Names are constants so
+ * callers cannot smuggle paths or prose into the ledger; tags stay in TAG_KEYS.
+ */
+export const FIXED_AUDIT_COUNTERS = [
+  'journal.head_recovered',
+  'journal.torn_tail_dropped',
+  'drift.explained',
+  'drift.ratio',
+  'scope.resolved',
+  'scope.unresolved',
+  'scope.heuristic',
+  'probe.auto_bound',
+  'probe.asked',
+  'learn.min_clamped',
+] as const;
+export type FixedAuditCounter = typeof FIXED_AUDIT_COUNTERS[number];
 
 /** One recorded event, as it sits in the pending buffer and the recent ring. */
 interface MetricRow {

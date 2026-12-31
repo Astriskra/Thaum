@@ -1,17 +1,17 @@
-// Measure -> induce under a proof obligation -> replay counterfactually ->
+// Measure -> induce under a proof obligation -> project deterministically ->
 // sign as data -> behaviour.
 //
 // This module never infers from free text. It folds the local metrics ledger
 // into per-turn experience records, turns recurring failure modes into
-// concrete data artefacts, replays the recorded evidence with and without the
-// candidate, and only lets a human sign a proposal whose proof and replay pass.
-// Signing is a journaled file transaction with parent evidence, so the normal
-// audit/replay/recover machinery covers learning too.
+// concrete data artefacts, projects the recorded evidence with and without the
+// candidate, and only lets a human sign a proposal whose proof and projection
+// pass. Signing is a journaled file transaction with parent evidence, so the
+// normal audit/replay/recover machinery covers learning too.
 
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { relative, resolve, join } from 'node:path';
-import { readMetrics } from './metrics.js';
+import { readMetrics, record } from './metrics.js';
 import { foldExperience } from './experience.js';
 import {
   activeLearning, previewAppendLearningMany, type LearningEntry,
@@ -92,6 +92,8 @@ export interface JournalReplay {
 
 export interface Proposal {
   id: number;
+  /** Stable content-addressed identity (kind + key + value); safe across ledger changes. */
+  pid: string;
   kind: ProposalKind;
   key: string;
   value: unknown;
@@ -109,7 +111,7 @@ export interface Proposal {
   applicable: boolean;
 }
 
-interface Draft extends Omit<Proposal, 'id'> {}
+interface Draft extends Omit<Proposal, 'id' | 'pid'> {}
 
 interface Trigger {
   value: unknown;
@@ -365,7 +367,7 @@ function configReplay(
 /** Dry-run projection over recorded journal transactions (never invents failures). */
 export function evaluateProposalReplay(root: string, proposal: Pick<Proposal, 'kind' | 'key' | 'value' | 'evidence'> = { kind: 'set-config', key: '', value: null, evidence: 0 }, opts: Opts = {}): JournalReplay {
   let entries: Array<Record<string, any>> = [];
-  try { entries = readJournal(root).entries; } catch { return { txns: 0, updates: 0, avoided: 0, detail: 'journal unavailable or corrupt; replay withheld' }; }
+  try { entries = readJournal(root).entries; } catch { return { txns: 0, updates: 0, avoided: 0, detail: 'journal unavailable or corrupt; projection withheld' }; }
   const real = entries.filter((e) => !['learn', 'learn-import'].includes(String(e.actor || '')));
   const txns = new Set(real.map((e) => String(e.txn ?? '')).filter(Boolean));
   const updates = real.reduce((n, e) => n + (Array.isArray(e.ops) ? e.ops.filter((o: any) => o.kind === 'update').length : 0), 0);
@@ -373,7 +375,7 @@ export function evaluateProposalReplay(root: string, proposal: Pick<Proposal, 'k
   void opts;
   return {
     txns: txns.size, updates, avoided: 0,
-    detail: `replayed ${txns.size} journaled txn(s) (${updates} update op(s)); failure avoidance is not inferred from evidence counts`,
+    detail: `projected over ${txns.size} journaled txn(s) (${updates} update op(s)); failure avoidance is not inferred from evidence counts`,
   };
 }
 
@@ -426,7 +428,11 @@ function heldOutStrategyCheck(matchingRows: Array<Record<string, any>>, sr: { ac
 export function propose(root: string, opts: Opts = {}): Proposal[] {
   const rows = readMetrics(root, opts);
   const records = foldExperience(rows);
-  const min = Number.isFinite(opts.minEvidence) ? Number(opts.minEvidence) : 2;
+  const requestedMin = Number.isFinite(opts.minEvidence) ? Number(opts.minEvidence) : 2;
+  const min = Math.max(1, requestedMin);
+  if (requestedMin < 1) {
+    try { record('learn.min_clamped'); } catch { /* metrics are best effort */ }
+  }
   const current = (opts.currentConfig as Record<string, unknown>) || readConfig(root);
   const drafts: Draft[] = [];
 
@@ -1165,8 +1171,20 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
   return drafts.map((p, i) => ({
     ...p,
     id: i + 1,
+    pid: proposalFingerprint(p),
     applicable: p.proof.status === 'proven' && p.quorum.ok,
   }));
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const obj = value as Record<string, unknown>;
+  return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
+}
+
+function proposalFingerprint(p: Pick<Draft, 'kind' | 'key' | 'value'>): string {
+  return createHash('sha256').update(`${p.kind}\u0000${p.key}\u0000${canonicalJson(p.value)}`).digest('hex');
 }
 
 function nextConfigContent(root: string, patch: Record<string, unknown>): { file: string; previous: Buffer | null; next: string } {
@@ -1194,7 +1212,9 @@ export function accept(root: string, id: unknown, opts: Opts = {}): Proposal & {
   applied?: number;
 } {
   const proposals = propose(root, opts);
-  const chosen = proposals.find((p) => p.id === Number(id));
+  const idText = String(id ?? '').trim();
+  const chosen = proposals.find((p) => p.pid === idText)
+    ?? (/^\d+$/.test(idText) ? proposals.find((p) => p.id === Number(idText)) : undefined);
   if (!chosen) throw new Error(`no proposal ${id}; run \`thaum learn\` to list them`);
   if (!chosen.applicable || chosen.proof.status !== 'proven') {
     const why = chosen.proof.checks.filter((c) => !c.ok).map((c) => `${c.name}: ${c.detail}`).join('; ');
@@ -1291,7 +1311,7 @@ export function accept(root: string, id: unknown, opts: Opts = {}): Proposal & {
     ...opts,
     root: rootAbs,
     actor: 'learn',
-    request: `learn accept #${chosen.id} (${chosen.kind} ${chosen.key})`,
+    request: `learn accept #${chosen.id} (${chosen.pid.slice(0, 12)}) (${chosen.kind} ${chosen.key})`,
     parents: chosen.evidenceIds,
     force: true,
     allowPaths: targetPaths,
@@ -1326,7 +1346,7 @@ export function learnText(proposals: readonly Proposal[], totalRows: number): st
   }
   const lines = [`learn: ${proposals.length} proposal(s) from ${totalRows} ledger row(s)`];
   for (const p of proposals) {
-    lines.push(`  ${p.id}. ${p.kind} ${p.key}=${JSON.stringify(p.value)}  evidence: ${p.evidence}`);
+    lines.push(`  ${p.id}. (pid ${p.pid}) ${p.kind} ${p.key}=${JSON.stringify(p.value)}  evidence: ${p.evidence}`);
     lines.push(`     ${p.reason}`);
     const q = p.quorum;
     lines.push(`     proof: ${p.proof.status} · quorum ${q.turns} turn(s)/${q.sessions} session(s)/${q.paths} path(s) (need ${q.required})`

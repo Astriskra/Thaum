@@ -161,6 +161,11 @@ export function reviewOps(ops: readonly Op[], opts: Opts = {}): ReviewReport {
                   `added lines change ${open}${close} balance by ${delta > 0 ? '+' : ''}${delta}; the paste may be truncated`);
               }
             }
+            if (after.mismatched?.length) {
+              const mm = after.mismatched[0]!;
+              add('warn', 'mismatched-brackets', path,
+                `added lines close ${mm.close} against ${mm.open ?? 'nothing open'} on added line ${mm.line}; brackets are not properly nested (the paste may be truncated)`);
+            }
             if (after.unterminated.length) {
               const u = after.unterminated[0];
               add('warn', 'unbalanced-quotes', path,

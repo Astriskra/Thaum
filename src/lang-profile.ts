@@ -425,11 +425,13 @@ export function scanSyntax(text: unknown, profile?: LangProfile | null): SyntaxS
   const opens: Record<string, number> = {};
   const closes: Record<string, number> = {};
   const unterminated: Unterminated[] = [];
-  if (!profile) return { counts, opens, closes, unterminated, ok: true };
+  const mismatched: Array<{ open: string | null; close: string; line: number }> = [];
+  if (!profile) return { counts, opens, closes, unterminated, mismatched, ok: true };
 
   for (const [open] of profile.brackets) { counts[open] = 0; opens[open] = 0; closes[open] = 0; }
   const s = String(text ?? '');
   const rules = rulesOf(profile);
+  const stack: Array<{ open: string; line: number }> = [];
   let i = 0;
 
   const finish = () => ({
@@ -437,7 +439,11 @@ export function scanSyntax(text: unknown, profile?: LangProfile | null): SyntaxS
     opens,
     closes,
     unterminated,
-    ok: Object.values(counts).every((v) => v === 0) && unterminated.length === 0,
+    mismatched,
+    ok: Object.values(counts).every((v) => v === 0)
+      && unterminated.length === 0
+      && mismatched.length === 0
+      && stack.length === 0,
   });
 
   while (i < s.length) {
@@ -475,8 +481,21 @@ export function scanSyntax(text: unknown, profile?: LangProfile | null): SyntaxS
     }
 
     for (const [open, close] of profile.brackets) {
-      if (s[i] === open) { opens[open] += 1; counts[open] += 1; break; }
-      if (s[i] === close) { closes[open] += 1; counts[open] -= 1; break; }
+      if (s[i] === open) {
+        opens[open] += 1;
+        counts[open] += 1;
+        stack.push({ open, line: lineOf(s, i) });
+        break;
+      }
+      if (s[i] === close) {
+        closes[open] += 1;
+        counts[open] -= 1;
+        const top = stack.pop();
+        if (!top || top.open !== open) {
+          mismatched.push({ open: top?.open ?? null, close, line: lineOf(s, i) });
+        }
+        break;
+      }
     }
     i += 1;
   }

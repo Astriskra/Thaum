@@ -46,6 +46,12 @@ export interface Receipt {
   snapshotSha?: string;
   /** All candidate placements produced identical bytes; witnesses name the count. */
   quotient?: { kind: 'quotient'; witnesses: number; digest: string };
+  /** Token-level drift explanation for a stale/repaired anchor. */
+  driftReport?: { ratio: number; summary: string };
+  /** Scored pathless probe behind this binding. */
+  probeScore?: { score: number; tier: string; margin: number };
+  /** Symbol scope that proved this occurrence set. */
+  symbolScope?: { symbol: string; kind: string; startLine: number; endLine: number };
 }
 
 export interface Hunk {
@@ -61,11 +67,12 @@ export interface Hunk {
   replaceAll?: boolean;
 }
 
-/** A `replace` scope: a glob, a directory, or one path. */
+/** A `replace` scope: a glob, a directory, one path, or a symbol declaration. */
 export interface ScopeObject {
   glob?: string;
   dir?: string;
   path?: string;
+  symbol?: { kind?: string; name: string };
 }
 
 /**
@@ -350,6 +357,7 @@ export interface SyntaxScan {
   opens: Record<string, number>;
   closes: Record<string, number>;
   unterminated: Unterminated[];
+  mismatched?: Array<{ open: string | null; close: string; line: number }>;
   ok: boolean;
 }
 
@@ -521,7 +529,7 @@ export interface Opts extends Record<string, any> {
   version?: boolean;
   help?: boolean;
   pick?: string[];
-  accept?: number;
+  accept?: string;
 }
 
 /** Where a needle was found: the tier that matched and the placements. */

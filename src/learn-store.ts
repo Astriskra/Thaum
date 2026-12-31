@@ -278,10 +278,11 @@ export function foldLearning(rows: readonly LearningRow[], now = Date.now()): Le
   for (const list of groups.values()) {
     list.sort((a, b) => a.seq - b.seq);
     const latest = list[list.length - 1]!;
-    const expired = typeof latest.ttlMs === 'number'
-      && Number.isFinite(latest.ttlMs)
-      && latest.ttlMs >= 0
-      && now - Date.parse(latest.at) > latest.ttlMs;
+    let expired = false;
+    if (typeof latest.ttlMs === 'number' && Number.isFinite(latest.ttlMs) && latest.ttlMs >= 0) {
+      const at = Date.parse(latest.at);
+      expired = !Number.isFinite(at) || now - at > latest.ttlMs;
+    }
     for (const row of list.slice(0, -1)) out.push({ ...row, status: 'superseded' });
     out.push({ ...latest, status: expired ? 'expired' : 'active' });
   }

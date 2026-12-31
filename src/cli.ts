@@ -84,7 +84,7 @@ usage:
   thaum posterior [--min-trials N] [--json]
                                           show exact repair posteriors from recorded tool verdicts
   thaum state [--session <id>] [--json]   show in-memory state machines (pending, memory, history)
-  thaum learn [--dry-run|--accept N] [--mine-history|--no-mine-history] [--commits N] [--min-sources N]
+  thaum learn [--dry-run|--accept <pid|N>] [--mine-history|--no-mine-history] [--commits N] [--min-sources N]
                                           propose signed learning changes from ledger + history-mined rewrite rules
   thaum feedback ok|bad                   tag this install's last verdict
   thaum behavior [summary|train|recommend <context> <action...>] [--root .] [--json]
@@ -154,7 +154,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--print-diff') opts.printDiff = true;
     else if (a === '--apply') opts.apply = true;
-    else if (a === '--accept') opts.accept = Number(value());
+    else if (a === '--accept') opts.accept = value();
     else if (a === '--min-evidence') opts.minEvidence = Number(value());
     else if (a === '--mine-history') opts.mineHistory = true;
     else if (a === '--no-mine-history') opts.mineHistory = false;

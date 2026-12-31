@@ -60,6 +60,12 @@ export interface HunkCertificate {
   replaceAll?: boolean;
   /** True when the hunk is an end-of-file append. */
   atEof?: boolean;
+  /** Token-level drift explanation, when anchored against a stale/repaired region. */
+  drift?: { ratio: number; summary: string };
+  /** Scored pathless probe evidence, when auto-bound by a proven margin. */
+  probe?: { score: number; tier: string; margin: number };
+  /** Symbol scope evidence, when occurrence resolution was scoped by a provider. */
+  scope?: { symbol: string; kind: string; startLine: number; endLine: number };
 }
 
 /** The certificate for one planned operation. */
@@ -164,6 +170,9 @@ function hunkCertificate(hunk: Hunk, index: number): HunkCertificate {
       : {}),
     ...(hunk.replaceAll === true ? { replaceAll: true } : {}),
     ...(hunk.atEof === true ? { atEof: true } : {}),
+    ...(receipt?.driftReport ? { drift: { ratio: receipt.driftReport.ratio, summary: receipt.driftReport.summary } } : {}),
+    ...(receipt?.probeScore ? { probe: { ...receipt.probeScore } } : {}),
+    ...(receipt?.symbolScope ? { scope: { ...receipt.symbolScope } } : {}),
   };
 }
 
@@ -209,6 +218,9 @@ function canonicalBody(cert: Omit<PatchCertificate, 'sha256'> | PatchCertificate
       } : {}),
       ...(h.replaceAll === true ? { ra: true } : {}),
       ...(h.atEof === true ? { eof: true } : {}),
+      ...(h.drift ? { drift: [h.drift.ratio, h.drift.summary] } : {}),
+      ...(h.probe ? { probe: [h.probe.score, h.probe.tier, h.probe.margin] } : {}),
+      ...(h.scope ? { scope: [h.scope.symbol, h.scope.kind, h.scope.startLine, h.scope.endLine] } : {}),
     })),
   });
 }

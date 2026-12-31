@@ -29,6 +29,7 @@ import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { config } from './config.js';
 import { writeJournalEcc } from './journal-ecc.js';
+import { record } from './metrics.js';
 
 /** The directory holding the journal, backups and index for one repo root. */
 export function journalDir(root: string): string {
@@ -101,7 +102,7 @@ function segmentFiles(root: string): string[] {
   try {
     return readdirSync(dir)
       .filter((f) => /^\d+\.jsonl$/.test(f))
-      .sort()
+      .sort((a, b) => Number(a.replace(/\.jsonl$/, '')) - Number(b.replace(/\.jsonl$/, '')))
       .map((f) => join(dir, f));
   } catch {
     return [];
@@ -144,13 +145,22 @@ function readLines(
     errors.push({ file, line: 0, reason: `cannot read (${(err as NodeJS.ErrnoException).code || 'error'})` });
     return false;
   }
+  if (raw === '') return false;
   const lines = raw.split('\n');
   // A trailing newline produces one empty last element; that is not a row.
   const last = lines.length - 1;
   let truncated = false;
   for (let i = 0; i < lines.length; i += 1) {
     const text = lines[i];
-    if (!text) continue;
+    if (!text) {
+      if (raw.endsWith('\n') && i === last) continue;
+      if (i === last && !raw.endsWith('\n') && opts.tailMayBeTruncated) {
+        truncated = true;
+        continue;
+      }
+      errors.push({ file, line: i + 1, reason: 'blank line' });
+      continue;
+    }
     try {
       const parsed = JSON.parse(text);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -299,6 +309,94 @@ function rotate(root: string): void {
   renameSync(join(journalDir(root), ACTIVE), join(dir, `${String(existing + 1).padStart(4, '0')}.jsonl`));
 }
 
+let journalTmpSeq = 0;
+
+/** Drop a crash-torn final line; it was never acknowledged. */
+function dropTornTail(file: string): boolean {
+  let raw: string;
+  try {
+    raw = readFileSync(file, 'utf8');
+  } catch {
+    return false;
+  }
+  if (!raw || raw.endsWith('\n')) return false;
+  const idx = raw.lastIndexOf('\n');
+  const last = idx >= 0 ? raw.slice(idx + 1) : raw;
+  try {
+    JSON.parse(last);
+    return false; // complete row, only the newline is missing
+  } catch {
+    /* torn */
+  }
+  const kept = idx >= 0 ? raw.slice(0, idx + 1) : '';
+  const tmp = `${file}.${process.pid}.${(++journalTmpSeq).toString(36)}.tmp`;
+  writeDurable(tmp, kept);
+  renameSync(tmp, file);
+  try { record('journal.torn_tail_dropped'); } catch { /* metrics must not block recovery */ }
+  return true;
+}
+
+/** A complete final row without its newline must not be concatenated onto. */
+function ensureTrailingNewline(file: string): void {
+  let raw: string;
+  try {
+    raw = readFileSync(file, 'utf8');
+  } catch {
+    return;
+  }
+  if (raw && !raw.endsWith('\n')) appendDurable(file, '\n');
+}
+
+/** Rebuild the chain head from the files themselves. Null if any row is unverifiable. */
+function recoverHeadFromFiles(root: string): JournalHead | null {
+  const dir = journalDir(root);
+  const activeFile = join(dir, ACTIVE);
+  const files = [...segmentFiles(root), activeFile];
+  let prev = '';
+  let entries = 0;
+  let active = 0;
+  for (const file of files) {
+    if (!existsSync(file)) continue;
+    let raw: string;
+    try {
+      raw = readFileSync(file, 'utf8');
+    } catch {
+      return null;
+    }
+    if (raw === '') {
+      if (file === activeFile) active = 0;
+      continue;
+    }
+    const lines = raw.split('\n');
+    const last = lines.length - 1;
+    let rows = 0;
+    for (let i = 0; i < lines.length; i += 1) {
+      const text = lines[i]!;
+      if (!text) {
+        if (i === last && raw.endsWith('\n')) continue;
+        return null;
+      }
+      let row: Record<string, unknown>;
+      try {
+        row = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        // A crash-torn final line was never acknowledged; it is not part of the chain.
+        if (i === last && !raw.endsWith('\n')) break;
+        return null;
+      }
+      if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+      const { hash, ...body } = row;
+      const expect = createHash('sha256').update(prev + JSON.stringify(body)).digest('hex');
+      if (hash !== expect) return null;
+      prev = String(hash);
+      rows += 1;
+    }
+    entries += rows;
+    if (file === activeFile) active = rows;
+  }
+  return { version: 1, active, entries, hash: prev };
+}
+
 /**
  * Append one row to the hash chain.
  *
@@ -308,8 +406,33 @@ function rotate(root: string): void {
 export function appendJournal(root: string, entry: Record<string, unknown>, prevHash = ''): string {
   const dir = journalDir(root);
   mkdirSync(dir, { recursive: true });
-  const head = readHead(root) ?? { version: 1 as const, active: 0, entries: 0, hash: '' };
-  const actualPrev = head.hash || '';
+  const activeFile = join(dir, ACTIVE);
+  // A crash can leave a torn final line. It was never acknowledged, so drop it;
+  // a complete final row without its newline gets the newline instead of being
+  // concatenated onto by the next append.
+  dropTornTail(activeFile);
+  ensureTrailingNewline(activeFile);
+  let head: JournalHead = readHead(root) ?? { version: 1, active: 0, entries: 0, hash: '' };
+  let actualPrev = head.hash || '';
+  // Never start a fresh chain on top of rows that already exist.
+  if (!actualPrev && journalExists(root)) {
+    const recovered = recoverHeadFromFiles(root);
+    if (!recovered) {
+      throw new Error('journal append invariant failed: head is missing and the journal cannot be verified');
+    }
+    head = recovered;
+    actualPrev = recovered.hash;
+    try { record('journal.head_recovered'); } catch { /* metrics must not block recovery */ }
+  }
+  if (!actualPrev && head.entries > 0) {
+    throw new Error('journal append invariant failed: head has entries but no chain hash');
+  }
+  if (actualPrev && head.entries === 0) {
+    throw new Error('journal append invariant failed: head has a chain hash but no entries');
+  }
+  if (head.entries > 0 && !journalExists(root)) {
+    throw new Error('journal append invariant failed: head records rows but no journal files exist');
+  }
   if (prevHash && actualPrev && prevHash !== actualPrev) {
     throw new Error(`journal append invariant failed: prevHash ${prevHash.slice(0, 12)} does not match recorded head ${actualPrev.slice(0, 12)}`);
   }
@@ -317,7 +440,6 @@ export function appendJournal(root: string, entry: Record<string, unknown>, prev
     throw new Error('journal append invariant failed: head has entries but no chain hash');
   }
   const effectivePrev = prevHash || actualPrev;
-  const activeFile = join(dir, ACTIVE);
   if (head.hash) {
     if (existsSync(activeFile)) {
       let tailHash = '';

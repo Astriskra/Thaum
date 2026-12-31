@@ -76,7 +76,7 @@ test('scoped failures yield a signed conditional rule that evaluates only in its
     // A journal replay evaluation is always a deterministic object, even on an empty journal.
     const replay = evaluateProposalReplay(root, { kind: 'set-config', key: 'preflightRead', value: true, evidence: 2 });
     assert.equal(typeof replay.txns, 'number');
-    assert.match(replay.detail, /replayed/);
+    assert.match(replay.detail, /projected/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -103,7 +103,7 @@ test('repo search budget warnings produce an evidence-driven per-repo budget pro
     const budget = proposals.find((p) => p.kind === 'set-config' && p.key === 'repoSearchMaxFiles');
     assert.ok(budget, 'expected repoSearchMaxFiles proposal');
     assert.equal(budget!.value, 4000);
-    assert.ok((budget!.journalReplay?.detail || '').includes('replayed'));
+    assert.ok((budget!.journalReplay?.detail || '').includes('projected'));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

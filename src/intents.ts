@@ -697,15 +697,27 @@ const REPO_SCOPE = /\s+(?:everywhere|globally|repo-wide|across\s+(?:the\s+)?(?:r
 // " in src/a.js", " in the file src/a.js", " in src/", " in **/*.ts"
 const TARGET = /\s+in\s+(?:the\s+)?(?:(?:file|files|dir(?:ectory)?|folder|path)\s+)?([`"']?[^\s`"']+[`"']?)\s*$/i;
 
+// " in function parseIntent", " in class Foo"
+const SYMBOL_SCOPE = /\s+in\s+(?:the\s+)?(function|class|method|interface|type|enum|namespace|const|let|var)\s+([A-Za-z_$][\w$]*)\s*$/i;
+
 /**
- * Split the trailing " in <target>" / " everywhere" marker off the replacement
- * text. The marker is the *last* one, so a replacement that itself contains
- * " in " keeps it.
+ * Split the trailing " in <target>" / " in function <name>" / " everywhere"
+ * marker off the replacement text. The marker is the *last* one, so a
+ * replacement that itself contains " in " keeps it.
  */
-function splitScope(s: unknown): { text: string; target: string; repo: boolean } {
+function splitScope(s: unknown): {
+  text: string; target: string; repo: boolean; symbol?: { kind: string; name: string };
+} {
   const text = String(s);
   const repo = REPO_SCOPE.exec(text);
   if (repo) return { text: text.slice(0, repo.index), target: '', repo: true };
+  const sym = SYMBOL_SCOPE.exec(text);
+  if (sym) {
+    return {
+      text: text.slice(0, sym.index), target: '', repo: false,
+      symbol: { kind: sym[1]!.toLowerCase(), name: sym[2]! },
+    };
+  }
   const m = TARGET.exec(text);
   if (m) return { text: text.slice(0, m.index), target: unquote(m[1]), repo: false };
   return { text, target: '', repo: false };
@@ -936,6 +948,8 @@ export function parseReplace(text: unknown, base: string = process.cwd()): Inten
     if (/[*?[]/.test(target)) scope = { glob: target.replace(/\\/g, '/').replace(/^\.\//, '') };
     else if (looksLikeDir(target, base)) scope = { dir: target.replace(/\\/g, '/').replace(/\/+$/, '').replace(/^\.\//, '') };
     else path = target;
+  } else if (tail.symbol) {
+    scope = { symbol: { ...tail.symbol } };
   } else {
     // No target, or an explicit "everywhere" / "across the repo": the whole repo.
     scope = 'repo';

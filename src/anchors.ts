@@ -31,6 +31,7 @@ import {
   resolveHunk, applyResolution, reanchorIn, appendRewrite, endsWithLines,
 } from './hunk-resolution.js';
 import { detectProfile } from './lang-profile.js';
+import { explainDrift } from './drift.js';
 import { alignmentPosterior, alignmentCostsFrom, type AlignmentOptions } from './alignment.js';
 import type {
   FileTexts, Hunk, LocateResult, Op, Opts, ReceiptInfo, Rewrite,
@@ -470,14 +471,27 @@ function projectResolution(
         ? `already applied on ${path}: the old text is gone from the file and the new text is there, against the pre-image this journal recorded — nothing to do`
         : `already applied on ${path}: nothing to do — the new text is already there and the old text is not, so this already landed and the harness re-sent it`);
       return;
-    case 'stale':
+    case 'stale': {
       if (res.conflict != null) {
         const lines = (res.conflictWitnesses || []).flatMap((w) => w.lines);
         warnings.push(`stale hunk on ${path}: the three-way merge against the pre-image conflicted in ${res.conflict} region(s)${lines.length ? ` (base line(s) ${lines.join(', ')})` : ''} — the paste and the file changed the same lines. Re-read ${path} and re-paste that region`);
       }
-      warnings.push(`stale hunk on ${path}: oldString isn't in the file I read — the paste is older than the file. Re-paste with more context, or ask me to read ${path} first`);
-      hunks.push({ ...h, receipt: { tier: 'stale', unique: false, ...probability } });
+      const drift = old ? explainDrift(old, text, path) : null;
+      const usefulDrift = drift && drift.edits.length > 0 && drift.summary !== 'no token drift'
+        && drift.summary !== 'drift too large to explain token-by-token' ? drift : null;
+      const driftNote = usefulDrift
+        ? ` The current bytes differ: ${usefulDrift.summary} (token similarity ${Math.round(usefulDrift.ratio * 100)}%).`
+        : '';
+      warnings.push(`stale hunk on ${path}: oldString isn't in the file I read — the paste is older than the file.${driftNote} Re-paste with more context, or ask me to read ${path} first`);
+      hunks.push({
+        ...h,
+        receipt: {
+          tier: 'stale', unique: false, ...probability,
+          ...(usefulDrift ? { driftReport: { ratio: usefulDrift.ratio, summary: usefulDrift.summary } } : {}),
+        },
+      });
       return;
+    }
     case 'ambiguous': {
       const tier = res.tier || 'exact';
       if (tier === 'fuzzy') warnings.push(`fuzzy re-anchor failed on ${path}: the paste and the file differ by more than whitespace; re-read ${path} or add surrounding context`);
