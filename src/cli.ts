@@ -425,7 +425,8 @@ function cmdApply(opts: ParsedArgs) {
     if (result.applied === 0 && excludedRows.length && result.results.every((r) => r.action === 'excluded')) {
       process.stdout.write(`No changes were applied — I left these excluded targets untouched: ${excludedRows.map((r) => `${r.path || ''} (${r.role || 'excluded'})`).join(', ')}. Pass --allow-generated if you meant to edit one.\n`);
     } else {
-      const summary = `${opts.dryRun ? 'Dry run: would apply' : 'Done: applied'} ${result.applied} change${result.applied === 1 ? '' : 's'} under ${root}`;
+      const said = opts.dryRun ? (result.planned ?? 0) : result.applied;
+      const summary = `${opts.dryRun ? 'Dry run: would apply' : 'Done: applied'} ${said} change${said === 1 ? '' : 's'} under ${root}`;
       process.stdout.write(`${statusLine(result.applied ? 'ok' : 'info', `${summary}${unchanged ? `, ${unchanged} already up to date` : ''}`, process.stdout)}\n`);
     }
   }

@@ -208,15 +208,7 @@ export function alignmentPosterior(
   const text = String(fileText ?? '');
   const oldLines = old ? old.split('\n') : [];
   const fileLines = text.split('\n');
-  const base = { ...DEFAULT_ALIGNMENT_COSTS, ...(opts.costs || {}) };
-  const costs: AlignmentCosts = {
-    indent: costInt((base as any).indent, DEFAULT_ALIGNMENT_COSTS.indent),
-    whitespace: costInt((base as any).whitespace, DEFAULT_ALIGNMENT_COSTS.whitespace),
-    token: costInt((base as any).token, DEFAULT_ALIGNMENT_COSTS.token),
-    comment: costInt((base as any).comment, DEFAULT_ALIGNMENT_COSTS.comment),
-    gap: costInt((base as any).gap, DEFAULT_ALIGNMENT_COSTS.gap),
-    substitute: costInt((base as any).substitute, DEFAULT_ALIGNMENT_COSTS.substitute),
-  };
+  const costs = alignmentCostsFrom({ ...DEFAULT_ALIGNMENT_COSTS, ...(opts.costs || {}) });
   const concentration = opts.concentration ?? rat(4n, 5n);
   const maxStarts = Math.max(1, Math.min(2048, Math.floor(Number(opts.maxStarts) || 512)));
   const topKCount = Math.max(1, Math.min(32, Math.floor(Number(opts.topK) || 5)));

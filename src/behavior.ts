@@ -43,14 +43,31 @@ function parseFraction(v: unknown, fallback: Rational): Rational {
   if (typeof v === 'number' && Number.isFinite(v)) {
     const text = String(v);
     if (/^-?\d+$/.test(text)) return rat(BigInt(text), 1n);
-    const neg = text.startsWith('-');
-    const body = neg ? text.slice(1) : text;
-    const [whole, frac = ''] = body.split('.');
-    const den = 10n ** BigInt(frac.length);
-    const num = BigInt(whole || '0') * den + BigInt(frac || '0');
+    const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text);
+    if (!m) return fallback;
+    const neg = m[1] === '-';
+    const frac = m[3] ?? '';
+    const exponent = Number(m[4] ?? '0');
+    if (!Number.isFinite(exponent)) return fallback;
+    const digits = BigInt(`${m[2] ?? '0'}${frac}`);
+    const scale = exponent - frac.length;
+    let num = digits;
+    let den = 1n;
+    if (scale >= 0) num *= 10n ** BigInt(scale);
+    else den = 10n ** BigInt(-scale);
     return rat(neg ? -num : num, den);
   }
   return fallback;
+}
+
+/** Learning/salience parameters must stay in [0,1]: out-of-range values make
+ * Rescorla-Wagner updates unstable and used to be hidden by a silent clamp. */
+function unitRate(v: unknown, fallback: Rational, name: string): Rational {
+  const parsed = parseFraction(v, fallback);
+  if (parsed.num < 0n || cmpR(parsed, ONE) > 0) {
+    throw new Error(`${name} must be between 0 and 1, got ${parsed.num}/${parsed.den}`);
+  }
+  return parsed;
 }
 
 /* ----------------------------- classical conditioning -------------------- */
@@ -122,8 +139,8 @@ export class ClassicalConditioning {
     options: ConditioningOptions = {},
     trials = 1,
   ): ConditionResult {
-    const alpha = parseFraction(options.alpha, rat(1n, 2n));
-    const beta = parseFraction(options.beta, rat(1n, 2n));
+    const alpha = unitRate(options.alpha, rat(1n, 2n), 'alpha');
+    const beta = unitRate(options.beta, rat(1n, 2n), 'beta');
     const lambda = parseFraction(options.lambda, ONE);
     const n = Math.max(1, Math.floor(Number(trials) || 1));
     let last: ConditionResult = {
@@ -164,8 +181,8 @@ export class ClassicalConditioning {
 
   /** Extinction: R-W update with λ=0, recording lost strength for recovery. */
   extinguish(compound: readonly string[], us: string, options: ConditioningOptions = {}, trials = 1): ConditionResult {
-    const alpha = parseFraction(options.alpha, rat(1n, 2n));
-    const beta = parseFraction(options.beta, rat(1n, 2n));
+    const alpha = unitRate(options.alpha, rat(1n, 2n), 'alpha');
+    const beta = unitRate(options.beta, rat(1n, 2n), 'beta');
     const n = Math.max(1, Math.floor(Number(trials) || 1));
     let last: ConditionResult = { prediction: ZERO, error: ZERO, delta: ZERO, strengths: {}, explanation: '' };
     for (let t = 0; t < n; t += 1) {
@@ -202,9 +219,9 @@ export class ClassicalConditioning {
   }
 
   /**
-   * Spontaneous recovery after rest periods: restore a fixed fraction of the
-   * strength lost to extinction (default rate 1/4 per period), never above the
-   * level that existed before extinction.
+   * Spontaneous recovery after rest periods: each period restores `rate` of
+   * the remaining extinct strength, i.e. a compounding factor
+   * 1-(1-rate)^periods, never above the strength lost to extinction.
    */
   spontaneousRecovery(
     compound: readonly string[],
@@ -213,7 +230,20 @@ export class ClassicalConditioning {
     rate: Rational = rat(1n, 4n),
   ): { recovered: Rational; strengths: Record<string, Rational>; explanation: string } {
     const periods = Math.max(0, Math.floor(Number(restPeriods) || 0));
-    const factor = clamp01(mulR(rate, rat(BigInt(periods), 1n)));
+    const r = clamp01(rate);
+    let factor = ZERO;
+    if (periods > 0) {
+      let pow = ONE;
+      let base = subR(ONE, r);
+      let e = BigInt(periods);
+      while (e > 0n) {
+        if (e & 1n) pow = mulR(pow, base);
+        base = mulR(base, base);
+        e >>= 1n;
+      }
+      factor = subR(ONE, pow);
+    }
+    factor = clamp01(factor);
     let recovered = ZERO;
     const strengths: Record<string, Rational> = {};
     for (const cs of [...new Set(compound)]) {
@@ -356,8 +386,8 @@ export class ClassicalConditioning {
       model.associations.set(model.key(row.cs, row.us), {
         cs: row.cs, us: row.us,
         strength: parseFraction(row.strength, ZERO),
-        alpha: parseFraction(row.alpha, rat(1n, 2n)),
-        beta: parseFraction(row.beta, rat(1n, 2n)),
+        alpha: unitRate(row.alpha, rat(1n, 2n), 'alpha'),
+        beta: unitRate(row.beta, rat(1n, 2n), 'beta'),
         trials: Math.max(0, Math.floor(Number(row.trials) || 0)),
         extinctLost: parseFraction(row.extinctLost, ZERO),
       });
@@ -382,13 +412,16 @@ export type ConsequenceKind = 'reinforcement' | 'punishment' | 'extinction';
 export type ScheduleType =
   | 'continuous' | 'extinction'
   | 'fixed-ratio' | 'variable-ratio'
+  | 'fixed-responses' | 'variable-responses'
+  // Legacy aliases: this discrete engine has no wall clock, so interval
+  // schedules are counted in responses, not elapsed time.
   | 'fixed-interval' | 'variable-interval';
 
 export interface Schedule {
   type: ScheduleType;
-  /** FR/FI requirement when pattern is absent. */
+  /** FR/fixed-responses or legacy FI requirement when pattern is absent. */
   value?: number;
-  /** VR/VI deterministic requirement cycle. */
+  /** VR/variable-responses or legacy VI deterministic requirement cycle. */
   pattern?: readonly number[];
 }
 
@@ -445,6 +478,9 @@ export class OperantConditioning {
   private defaultRate: Rational;
 
   constructor(learningRate: Rational | string | number = rat(1n, 2n)) {
+    // Historical constructor contract: default rate is clamped to [0,1]
+    // (B1 exact scientific-notation parsing relies on this). Per-call
+    // learningRate options are validated strictly by unitRate above.
     this.defaultRate = clamp01(parseFraction(learningRate, rat(1n, 2n)));
   }
 
@@ -470,7 +506,7 @@ export class OperantConditioning {
   }
 
   private rate(options: OperantOptions): Rational {
-    return clamp01(parseFraction(options.learningRate, this.defaultRate));
+    return unitRate(options.learningRate, this.defaultRate, 'learningRate');
   }
 
   /** Deliver a consequence without schedule gating. */
@@ -551,13 +587,15 @@ export class OperantConditioning {
       case 'extinction':
         delivered = false;
         break;
-      case 'fixed-ratio': {
+      case 'fixed-ratio':
+      case 'fixed-responses': {
         const req = Math.max(1, Math.floor(Number(schedule.value) || 1));
-        delivered = st.sinceLast >= req || st.responses % req === 0;
+        delivered = st.sinceLast >= req;
         if (delivered) st.sinceLast = 0;
         break;
       }
-      case 'variable-ratio': {
+      case 'variable-ratio':
+      case 'variable-responses': {
         const req = patternRequirement(schedule, st);
         delivered = st.sinceLast >= req;
         if (delivered) {
@@ -567,12 +605,14 @@ export class OperantConditioning {
         break;
       }
       case 'fixed-interval': {
+        // Legacy response-counted alias (no wall clock exists in this engine).
         const req = Math.max(1, Math.floor(Number(schedule.value) || 1));
         delivered = st.elapsed >= req;
         if (delivered) st.elapsed = 0;
         break;
       }
       case 'variable-interval': {
+        // Legacy response-counted alias (no wall clock exists in this engine).
         const req = patternRequirement(schedule, st);
         delivered = st.elapsed >= req;
         if (delivered) {

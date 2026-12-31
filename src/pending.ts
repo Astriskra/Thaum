@@ -52,6 +52,8 @@ export interface PendingInput {
   questions: Question[];
   /** Repo-relative path -> file text, captured when the question was asked. */
   texts?: Map<string, string>;
+  /** Fixed-vocabulary API-impact context, when this question is an API-sync ask. */
+  apiImpact?: { kind: string; shape: string; candidates: string };
   payload?: string;
   source?: string;
 }

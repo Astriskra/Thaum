@@ -1,13 +1,13 @@
 // Regular-language shell path-policy containment.
 //
-// A glob/path pattern becomes an NFA; subset checks use deterministic subset
-// construction with a bounded state budget. Anything that cannot be decided
-// within the budget — or any shell expansion metacharacter — is `unknown`, and
-// shell policy fails closed on `unknown`.
+// A glob/path pattern becomes an NFA; acceptance uses subset simulation with a
+// bounded state budget. Anything that cannot be decided within the budget — or
+// any shell expansion metacharacter — is `unknown`, and shell policy fails
+// closed on `unknown`. `*` and `?` do not cross `/`; `**` may cross segments.
 
 import { resolve, relative, isAbsolute, sep } from 'node:path';
 
-export type TransitionChar = string | 'any' | 'eps';
+export type TransitionChar = string | 'any' | 'seg' | 'eps';
 
 export interface Nfa {
   states: number;
@@ -21,22 +21,27 @@ function newState(transitions: Nfa['transitions']): number {
   return transitions.length - 1;
 }
 
-/** Turn a glob (`*`, `?`, literal chars) into a Thompson-style NFA. */
+/** Turn a glob (`*`, `?`, `**`, literal chars) into a Thompson-style NFA. */
 export function globToNfa(pattern: string): Nfa {
   const transitions: Nfa['transitions'] = [];
   const start = newState(transitions);
   let cur = start;
-  for (const ch of String(pattern)) {
+  const chars = [...String(pattern)];
+  for (let i = 0; i < chars.length; i += 1) {
+    const ch = chars[i]!;
     if (ch === '*') {
-      // `*` is any sequence (including empty): self-loop plus epsilon exit.
-      transitions[cur]!.push({ ch: 'eps', to: cur });
-      transitions[cur]!.push({ ch: 'any', to: cur });
-      // Keep the current state as the wildcard region; a following literal
-      // simply adds an outgoing transition from it.
+      if (chars[i + 1] === '*') {
+        // `**` crosses directory separators: any sequence (including empty).
+        transitions[cur]!.push({ ch: 'any', to: cur });
+        i += 1;
+      } else {
+        // `*` stays within one path segment.
+        transitions[cur]!.push({ ch: 'seg', to: cur });
+      }
       continue;
     }
     const next = newState(transitions);
-    if (ch === '?') transitions[cur]!.push({ ch: 'any', to: next });
+    if (ch === '?') transitions[cur]!.push({ ch: 'seg', to: next });
     else transitions[cur]!.push({ ch, to: next });
     cur = next;
   }
@@ -61,15 +66,33 @@ function step(nfa: Nfa, states: Set<number>, ch: string): Set<number> {
   const next: number[] = [];
   for (const s of states) {
     for (const tr of nfa.transitions[s] ?? []) {
-      if (tr.ch === 'any' || tr.ch === ch) next.push(tr.to);
+      if (tr.ch === 'any' || (tr.ch === 'seg' && ch !== '/') || tr.ch === ch) next.push(tr.to);
     }
   }
   return epsClosure(nfa, next);
 }
 
-export function nfaAccepts(nfa: Nfa, input: string): boolean {
+export const DEFAULT_NFA_BUDGET = 4096;
+
+/**
+ * Decide NFA acceptance with a bounded number of explored states. Returns
+ * `unknown` when the budget is exhausted (fail closed at callers).
+ */
+export function nfaAccepts(
+  nfa: Nfa,
+  input: string,
+  budget: number = DEFAULT_NFA_BUDGET,
+): boolean | 'unknown' {
+  const limit = Math.max(1, Math.floor(Number(budget) || DEFAULT_NFA_BUDGET));
   let states = epsClosure(nfa, [nfa.start]);
-  for (const ch of input) states = step(nfa, states, ch);
+  let explored = states.size;
+  if (explored > limit) return 'unknown';
+  for (const ch of input) {
+    states = step(nfa, states, ch);
+    explored += Math.max(1, states.size);
+    if (explored > limit) return 'unknown';
+    if (!states.size) return false;
+  }
   for (const s of states) if (nfa.accepts.has(s)) return true;
   return false;
 }
@@ -106,7 +129,11 @@ export function pathContainmentVerdict(path: string, root: string): PathContainm
   // independent check of the lexical containment decision.
   const policy = globToNfa(`${base.replace(/\\/g, '/')}/**`);
   const normalized = abs.replace(/\\/g, '/');
-  if (!nfaAccepts(policy, normalized)) {
+  const accepted = nfaAccepts(policy, normalized);
+  if (accepted === 'unknown') {
+    return { verdict: 'unknown', reason: 'root path automaton exceeded its state budget' };
+  }
+  if (!accepted) {
     return { verdict: 'unknown', reason: 'lexical containment was not accepted by the root automaton' };
   }
   return { verdict: 'inside', reason: 'accepted by root path automaton' };

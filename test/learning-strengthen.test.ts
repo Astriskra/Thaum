@@ -3,7 +3,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,7 +24,7 @@ import {
 import { rat } from '../src/posterior.js';
 import { recordVerdicts, recordFeedback, reset as resetMetrics, readMetrics } from '../src/metrics.js';
 import { propose, accept } from '../src/learn.js';
-import { rankedRepairStrategies } from '../src/cases.js';
+import { rankedRepairStrategies, resolveNegativeCase } from '../src/cases.js';
 import { reviewOps } from '../src/review.js';
 import { auditJournal } from '../src/apply.js';
 import { readLearning, auditLearning } from '../src/learn-store.js';
@@ -149,6 +149,34 @@ test('exact decision-list learning is deterministic, bounded and fails closed', 
   ]);
   assert.equal(oneSided.ok, false);
   assert.match(oneSided.reason!, /both positive and negative/);
+
+  // Regression: comparator must prefer the high-BF conjunction over a mixed one.
+  const discriminating: LedgerExample[] = [
+    ...['p1', 'p2', 'p3', 'p4'].map((id) => ({ id, features: { lang: 'ts', tier: 'collapsed' }, label: 'failed' })),
+    ...['n1', 'n2', 'n3', 'n4'].map((id) => ({ id, features: { lang: 'js', tier: 'collapsed' }, label: 'ok' })),
+  ];
+  const picked = learnBinaryDecisionList(discriminating, {
+    maxConditions: 1, minSupport: 2, minPrecision: rat(1n, 2n), minBayesFactor: rat(1n, 1n),
+  });
+  assert.equal(picked.rules.length, 1);
+  assert.deepEqual(picked.rules[0]!.when, { lang: 'ts' });
+  assert.equal(frac(picked.rules[0]!.bayesFactor), '16/5');
+
+  // Regression: default label is the majority of *uncovered* examples, not
+  // always the positive class.
+  const uncovered: LedgerExample[] = [
+    { id: 'u1', features: { lang: 'ts', tier: 'collapsed' }, label: 'failed' },
+    { id: 'u2', features: { lang: 'ts', tier: 'collapsed' }, label: 'failed' },
+    { id: 'u3', features: { lang: 'ts', tier: 'exact' }, label: 'failed' },
+    ...['v1', 'v2', 'v3', 'v4'].map((id) => ({ id, features: { lang: 'js', tier: 'collapsed' }, label: 'ok' })),
+    { id: 'v5', features: { lang: 'ts', tier: 'exact' }, label: 'ok' },
+  ];
+  const mixed = learnBinaryDecisionList(uncovered, {
+    maxConditions: 1, minSupport: 2, minPrecision: rat(3n, 4n), minBayesFactor: rat(1n, 1n),
+  });
+  assert.equal(mixed.rules.length, 1);
+  assert.equal(mixed.defaultLabel, 'ok');
+  assert.equal(predictDecisionList(mixed, { lang: 'zz', tier: 'zz' }), 'ok');
 });
 
 test('strategy rules learn from strategy-tagged verdicts and rank repair strategies', () => {
@@ -157,26 +185,32 @@ test('strategy rules learn from strategy-tagged verdicts and rank repair strateg
   mkdirSync(join(root, 'src'), { recursive: true });
   writeFileSync(join(root, 'src', 'a.ts'), 'export const a = 1;\n');
   try {
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 30; i += 1) {
       recordVerdicts([{
         id: `ask_${i}`, verdict: 'ok', kind: 'edit', reason: 'not_found',
         path: `src/a${i}.ts`, lang: 'ts', tier: 'collapsed', strategy: 'ask',
       } as any], root, {}, { turn: `t_ask_${i}`, session: `s_ask_${i}` });
     }
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 30; i += 1) {
+      recordVerdicts([{
+        id: `ask_fail_${i}`, verdict: 'failed', kind: 'edit', reason: 'not_found',
+        path: `src/b${i}.py`, lang: 'py', tier: 'collapsed', strategy: 'ask',
+      } as any], root, {}, { turn: `t_ask_f_${i}`, session: `s_ask_f_${i}` });
+    }
+    for (let i = 0; i < 30; i += 1) {
       recordVerdicts([{
         id: `read_${i}`, verdict: 'failed', kind: 'edit', reason: 'not_found',
-        path: `src/a${i}.ts`, lang: 'ts', tier: 'collapsed', strategy: 'reread',
+        path: `src/c${i}.ts`, lang: 'ts', tier: 'collapsed', strategy: 'reread',
       } as any], root, {}, { turn: `t_read_${i}`, session: `s_read_${i}` });
     }
     const rows = readMetrics(root);
-    const learned = learnStrategyRules(rows, { minSupport: 2, maxConditions: 2, minPrecision: rat(3n, 4n) });
+    const learned = learnStrategyRules(rows, { minSupport: 2, maxConditions: 2, minPrecision: rat(3n, 4n), minBayesFactor: rat(1n, 1n) });
     assert.equal(learned.ok, true);
     const askRule = learned.rules.find((r) => r.action === 'ask');
     assert.ok(askRule, JSON.stringify(learned));
-    assert.ok(Object.keys(askRule!.when).length >= 1);
+    assert.deepEqual(askRule!.when, { lang: 'js' });
     assert.equal(askRule!.precision, '1/1');
-    assert.equal(askRule!.support, 3);
+    assert.equal(askRule!.support, 30);
     assert.equal(askRule!.negatives, 0);
 
     const proposals = propose(root, { minEvidence: 2 });
@@ -184,20 +218,22 @@ test('strategy rules learn from strategy-tagged verdicts and rank repair strateg
     assert.ok(strat, 'expected an add-strategy-rule proposal');
     assert.equal(strat!.proof.status, 'proven');
     assert.deepEqual(strat!.proof.checks.find((c) => c.name === 'strategy-precision')?.ok, true);
-    assert.ok(strat!.proof.checks.some((c) => c.name === 'conformal-failure-pvalue'));
+    assert.ok(strat!.proof.checks.some((c) => c.name === 'held-out-conformal' && c.ok));
     assert.ok(strat!.proof.checks.some((c) => c.name === 'bayes-factor'));
-    assert.ok(strat!.proof.checks.some((c) => c.name === 'mdl'));
+    assert.ok(strat!.proof.checks.some((c) => c.name === 'mdl' && c.ok));
+    assert.equal(strat!.prediction.mode, 'observed');
+    assert.equal(strat!.proof.checks.some((c) => c.name === 'conformal-failure-pvalue'), false);
     const signed = accept(root, strat!.id, { minEvidence: 2 });
     assert.ok(signed.txn);
     assert.equal(auditJournal(root).ok, true);
     assert.equal(auditLearning(root).ok, true);
     assert.ok(readLearning(root).some((r) => r.collection === 'strategy-rule'));
     assert.equal(strategyRules(root).some((r) => r.value.action === 'ask'), true);
-    const evalHit = evaluateStrategyRules(root, { lang: 'ts', tier: 'collapsed', kind: 'edit', reason: 'not_found' });
+    const evalHit = evaluateStrategyRules(root, { lang: 'js', tier: 'collapsed', kind: 'edit', reason: 'not_found' });
     assert.equal(evalHit.preferred?.action, 'ask');
 
     const ranked = rankedRepairStrategies(root, {
-      kind: 'edit', reason: 'not_found', context: { lang: 'ts', tier: 'collapsed' },
+      kind: 'edit', reason: 'not_found', context: { lang: 'js', tier: 'collapsed' },
     });
     assert.equal(ranked[0]?.action, 'ask');
     assert.equal(ranked[0]?.strategyRuleChosen, true);
@@ -227,6 +263,34 @@ test('review issue calibration exposes the exact conformal failure p-value', () 
   }
 });
 
+test('review keeps severity ordering and scans context-bearing hunks for truncation', () => {
+  const root = tempRoot();
+  try {
+    for (let i = 0; i < 4; i += 1) recordFeedback('ok', 0, root, {}, { reason: 'crlf' });
+    recordFeedback('bad', 0, root, {}, { reason: 'crlf' });
+    const report = reviewOps([
+      { kind: 'add', path: 'a.ts', content: 'x\r\n' },
+      { kind: 'update', path: 'b.ts', hunks: [{ header: null, startOld: 1, startNew: 1, changes: [{ type: 'add', text: 'y' }] }] },
+    ] as any, { root } as any);
+    const firstError = report.issues.findIndex((i) => i.level === 'error');
+    const firstWarn = report.issues.findIndex((i) => i.level === 'warn');
+    assert.ok(firstError >= 0 && firstWarn > firstError, 'errors sort before calibrated warnings');
+    const scan = reviewOps([{
+      kind: 'update', path: 'c.js', hunks: [{
+        header: null, startOld: 1, startNew: 1,
+        changes: [
+          { type: 'ctx', text: 'const x = 1;' },
+          { type: 'del', text: 'if (x) {' },
+          { type: 'add', text: 'if (x)' },
+        ],
+      }],
+    }] as any, {});
+    assert.ok(scan.issues.some((i) => i.code === 'unbalanced-brackets'), 'context-bearing hunk is scanned');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('learning additions contain no RNG and stay deterministic across calls', () => {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
   for (const name of ['expert.ts', 'conformal.ts', 'decision-list.ts']) {
@@ -248,7 +312,22 @@ function recordStrategyRuleDirectCheck(): void {
     const two = evaluateStrategyRules(root, { lang: 'ts', tier: 'collapsed' });
     assert.deepEqual(one, two);
     assert.equal(one.preferred?.action, 'ask');
+    // A crash-torn final line without a newline is ignored instead of bricking the store.
+    appendFileSync(join(root, '.thaum', 'learning.jsonl'), '{"torn":');
+    assert.equal(auditLearning(root).ok, true);
+    assert.ok(readLearning(root).length >= 1);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+
+  const corrupt = tempRoot();
+  try {
+    mkdirSync(join(corrupt, '.thaum'), { recursive: true });
+    writeFileSync(join(corrupt, '.thaum', 'learning.jsonl'), '{"not":"a sealed row"}\n');
+    assert.equal(resolveNegativeCase(corrupt, { kind: 'edit', reason: 'not_found' }).status, 'unknown');
+    const ranked = rankedRepairStrategies(corrupt, { kind: 'edit', reason: 'not_found' });
+    assert.ok(ranked.some((row) => typeof row.learningError === 'string' && row.learningError.length > 0));
+  } finally {
+    rmSync(corrupt, { recursive: true, force: true });
   }
 }

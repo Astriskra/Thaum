@@ -43,7 +43,7 @@ export interface CaseValue {
   reasonText?: string;
 }
 
-export type CaseStatus = 'active' | 'stale' | 'missing';
+export type CaseStatus = 'active' | 'stale' | 'missing' | 'unknown';
 
 export interface ResolvedCase {
   status: CaseStatus;
@@ -111,6 +111,21 @@ export interface RepairStrategyEstimate {
   conformalFailurePValue?: string;
   strategyRule?: { id: string; action: string; when: Record<string, string>; precision: string; bayesFactor: string; mdlGainBits: number };
   strategyRuleChosen?: boolean;
+  /** Set when the learning store was unreadable; ranking fell back to ledger only. */
+  learningError?: string;
+}
+
+function contextMatchesRow(tags: Record<string, any>, context?: CaseContext): boolean {
+  if (!context) return true;
+  for (const key of ['lang', 'tier', 'rule', 'shape'] as const) {
+    const raw = context[key];
+    if (raw === undefined || raw === null || raw === '') continue;
+    const want = String(raw).toLowerCase();
+    if (want === 'unknown' || want === 'other') continue;
+    const got = String(tags?.[key] ?? '').toLowerCase();
+    if (got !== want) return false;
+  }
+  return true;
 }
 
 function strategyActions(reason: string): string[] {
@@ -166,11 +181,15 @@ export function rankedRepairStrategies(
     counts.set(action, c);
   };
   let entries: LearningEntry[] = [];
+  let learningError: string | undefined;
   if (root) {
     try {
       entries = foldLearning(readLearning(root, opts), now)
         .filter((e) => e.collection === 'case' && e.status === 'active');
-    } catch { entries = []; }
+    } catch (err) {
+      entries = [];
+      learningError = (err as Error).message;
+    }
   }
   for (const entry of entries) {
     const value = entry.value as CaseValue;
@@ -188,8 +207,10 @@ export function rankedRepairStrategies(
         const tags = row.tags || {};
         if (String(tags.kind ?? '') !== String(failure.kind ?? '')) continue;
         if (String(tags.reason ?? '') !== String(failure.reason ?? '')) continue;
-        const strategy = String(tags.strategy ?? '');
-        const action = actions.includes(strategy) ? strategy : base.action;
+        if (!contextMatchesRow(tags, failure.context)) continue;
+        const strategy = String(tags.strategy ?? '').toLowerCase();
+        if (strategy && !actions.includes(strategy)) continue;
+        const action = strategy || base.action;
         const weight = tierWeight(tags.tier);
         if (tags.verdict === 'ok') bump(action, 'ok', weight);
         else if (tags.verdict === 'failed') bump(action, 'bad', weight);
@@ -227,6 +248,7 @@ export function rankedRepairStrategies(
       conformalFailurePValue: '1/1',
       strategyRuleChosen: false,
       strategyRule: undefined as RepairStrategyEstimate['strategyRule'],
+      ...(learningError ? { learningError } : {}),
     };
   });
   const expert = posteriorMeanWeights(Object.fromEntries(
@@ -396,7 +418,7 @@ export function resolveCase(
     entries = foldLearning(readLearning(root, opts), now)
       .filter((e) => e.collection === 'case' && e.status === 'active');
   } catch (err) {
-    return { status: 'missing', signature, why: `learning store unreadable: ${(err as Error).message}` };
+    return { status: 'unknown', signature, why: `learning store unreadable: ${(err as Error).message}` };
   }
   const matching = entries
     .map((entry) => ({ entry, value: entry.value as CaseValue }))
@@ -485,6 +507,6 @@ export function resolveNegativeCase(
       why: 'the path-bound negative case no longer matches current bytes',
     };
   } catch (err) {
-    return { status: 'missing', signature, why: (err as Error).message };
+    return { status: 'unknown', signature, why: `learning store unreadable: ${(err as Error).message}` };
   }
 }

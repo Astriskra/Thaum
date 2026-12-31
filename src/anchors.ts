@@ -390,8 +390,8 @@ function projectResolution(
     ...(h.startOld != null ? { startOld: h.startOld } : {}),
   };
   const alignment = old ? alignmentPosterior(text, old, alignOpts) : null;
-  const rankerScore = alignment?.ranker?.status === 'complete' && alignment.ranker.scores.length && alignment.ranker.modelSha
-    ? (alignment.ranker.scores.find((s) => s.start === alignment.best?.start) ?? alignment.ranker.scores[0])
+  const rankerScore = alignment?.ranker?.status === 'complete' && alignment.ranker.modelSha && alignment.best
+    ? alignment.ranker.scores.find((s) => s.start === alignment.best!.start) ?? null
     : null;
   const probability = rankerScore
     ? { probability: rankerScore.scoreExact, source: 'ranker', modelSha: alignment!.ranker!.modelSha! }
@@ -442,16 +442,16 @@ function projectResolution(
       }
       hunks.push({
         ...h,
-        ...(res.kind === 'reanchored' ? { changes: rewrite.changes } : {}),
+        ...(res.kind === 'reanchored' && rewrite ? { changes: rewrite.changes } : {}),
         receipt: {
           tier: res.kind === 'reanchored' ? (res.tier || loc.kind) : 'exact',
-          pad: rewrite.pad ?? 0,
-          anchorSha: digest(rewrite.old || old),
+          pad: rewrite?.pad ?? 0,
+          anchorSha: digest(rewrite?.old || old),
           unique: true,
           ...driftField(loc),
           ...probability,
           ...location,
-          ...(rewrite.quotient ? { quotient: rewrite.quotient } : {}),
+          ...(rewrite?.quotient ? { quotient: rewrite.quotient } : {}),
         },
       });
       return;
@@ -460,7 +460,7 @@ function projectResolution(
       warnings.push(`stale hunk on ${path} repaired by a three-way merge against the pre-image: the region the paste edits was untouched underneath, so the edit lands where it was meant to`);
       hunks.push({
         ...h,
-        changes: res.rewrite.changes ?? h.changes,
+        changes: res.rewrite?.changes ?? h.changes,
         receipt: { tier: 'merge3', pad: 0, anchorSha: digest(old), unique: true, ...probability },
       });
       return;
@@ -557,14 +557,25 @@ export function verifyOps(ops: readonly Op[], fileTexts: FileTexts, opts: Opts =
       for (const h of op.hunks || []) {
         const want = hunkNew(h);
         const old = hunkOld(h);
-        if (!want) continue;
+        const removes = (h.changes || []).some((c) => c.type === 'del');
+        if (!want) {
+          if (!removes) continue;
+          // A deletion-only hunk has no new text to find; its only evidence is
+          // that the removed block is actually gone from every read-back.
+          if (!old || indexes.every((idx) => locateIn(idx, old, local).count === 0)) {
+            already += 1;
+          } else {
+            ok = false;
+            problems.push({ path, hunk: h, reason: 'oldString still present' });
+          }
+          continue;
+        }
         const wantPresent = indexes.some((idx) => locateIn(idx, want, local).count >= 1)
           || (h.atEof === true && texts.some((t) => endsWithLines(t, addedOf(h))));
         // Only a hunk that *removes* text has to prove the removal happened. The
         // old shortcut — "the new text contains the old text, so the old text is
         // gone" — was a substring test that confirmed appends which had in fact
         // corrupted every copy of the anchor line.
-        const removes = (h.changes || []).some((c) => c.type === 'del');
         const oldGone = !removes || !old || indexes.every((idx) => locateIn(idx, old, local).count === 0);
         if (wantPresent) already += 1;
         if (!wantPresent || !oldGone) {

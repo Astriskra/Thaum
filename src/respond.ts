@@ -50,7 +50,7 @@ import {
 import { buildSemanticFrame, resolveCoreferenceText, type SemanticFrame } from './semantic.js';
 import { appendDialogueEvent, discourseContext, type DialogueOutcome } from './dialogue.js';
 import {
-  analyzeApiImpact, apiChangesNeedingAttention, buildApiImpactQuestion, describeApiImpact,
+  analyzeApiImpact, apiChangesNeedingAttention, apiImpactSignal, buildApiImpactQuestion, describeApiImpact,
 } from './api-impact.js';
 import { analyzeLivePropagation } from './propagation.js';
 import {
@@ -231,6 +231,11 @@ export function countMessageTokens(messages: unknown): number {
 }
 
 const PARSE_CACHE = createLru(Number(process.env.SYMBOLIC_CACHE_SIZE || 64));
+
+/** Observability for the parse LRU/TinyLFU cache (exposed by /stats). */
+export function parseCacheStats(): { hits: number; misses: number; hitRatio: number; evictions: number; size: number; limit: number } {
+  return PARSE_CACHE.stats ? PARSE_CACHE.stats() : { hits: 0, misses: 0, hitRatio: 0, evictions: 0, size: PARSE_CACHE.size, limit: 0 };
+}
 
 function textOf(m: WireMessage): string {
   const c = m && m.content;
@@ -1092,7 +1097,10 @@ function replayPending(
   messages: readonly WireMessage[],
   hist: History,
   opts: Opts,
-): { ops: Op[]; questions: Question[]; texts: Map<string, string>; payload: string; replayed: true } | null {
+): {
+  ops: Op[]; questions: Question[]; texts: Map<string, string>; payload: string;
+  replayed: true; apiImpact?: { kind: string; shape: string; candidates: string };
+} | null {
   const payloads = [];
   if (hist.lastUserIdx >= 0) payloads.push(textOf(messages[hist.lastUserIdx]));
   const earlier = findEarlierDiff(messages, hist.lastUserIdx);
@@ -1150,10 +1158,16 @@ function handleAskAnswer({
   }
   const answer = stripHarnessRef(String(askTurn.answerText || '')).trim();
   const chosen = selectFromAnswer(answer, record.questions);
+  const noteApiOutcome = (verdict: string): void => {
+    if (record.apiImpact) (meta as Record<string, unknown>).apiImpactOutcome = { ...record.apiImpact, verdict };
+  };
   if (!chosen.size) {
     const dismissed = /dismiss|cancel|reject|unanswered|not answered/i.test(answer);
     const asked = describeQuestions(record.questions);
-    if (dismissed) settlePending(askTurn.id, 'dismissed');
+    if (dismissed) {
+      settlePending(askTurn.id, 'dismissed');
+      noteApiOutcome('dismissed');
+    }
     return {
       result: textResult(
         dismissed
@@ -1168,7 +1182,9 @@ function handleAskAnswer({
   warnings.push(...applied.warnings);
   const picked = applied.ops.filter((op) => !isPendingOp(op)).length;
   if (!picked) {
+    const dismissed = /dismiss|cancel|reject|unanswered|not answered/i.test(answer);
     settlePending(askTurn.id, 'empty');
+    noteApiOutcome(dismissed ? 'dismissed' : 'empty');
     return {
       result: textResult(`Nothing was applied: ${applied.warnings.join('; ') || 'the answer matched no option'}.`, {
         ...meta, format: 'ask-empty', ops: 0,
@@ -1176,6 +1192,7 @@ function handleAskAnswer({
     };
   }
   settlePending(askTurn.id, 'applied');
+  noteApiOutcome('applied');
   warnings.push(`resolved ${picked} operation(s) from your answer`);
   return { ops: applied.ops, texts: record.texts };
 }
@@ -1415,6 +1432,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
         const applied = applySelections(pending.ops, pending.questions, chosen);
         warnings.push(...applied.warnings);
         settlePending(pending.id, 'applied');
+        if (pending.apiImpact) (meta as Record<string, unknown>).apiImpactOutcome = { ...pending.apiImpact, verdict: 'applied' };
         askOps = applied.ops;
         askTexts = pending.texts || null;
         meta.format = 'ask-answer';
@@ -1870,6 +1888,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
         const applied = applySelections(pending.ops, pending.questions, chosen);
         warnings.push(...applied.warnings);
         settlePending(pending.id, 'applied');
+        if (pending.apiImpact) (meta as Record<string, unknown>).apiImpactOutcome = { ...pending.apiImpact, verdict: 'applied' };
         ops = applied.ops;
         anchorTexts = mergeAnchorTexts(anchorTexts, pending.texts);
         meta.format = 'ask-answer';
@@ -2082,6 +2101,10 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
         if (propagation.forcedOps.length) apiQuestions.syncOps = propagation.forcedOps;
       }
       const apiCalls = apiQuestions ? buildAskCalls([apiQuestions], tools, warnings) : [];
+      const apiSignal = apiImpactSignal(impact);
+      const willAsk = !!(apiQuestions && apiCalls.length);
+      const baseSignal = { ...apiSignal, verdict: willAsk ? 'asked' : 'warned' };
+      meta.apiImpactSignal = baseSignal;
       meta.apiImpact = {
         changes: attention.map((c) => ({
           kind: c.kind, symbol: c.symbol, newSymbol: c.newSymbol ?? null, file: c.file,
@@ -2104,7 +2127,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
       };
       if (apiQuestions && apiCalls.length) {
         const apiId = apiCalls[0]!.id;
-        rememberPending({ id: apiId, ops, questions: [apiQuestions], payload: norm.text });
+        rememberPending({ id: apiId, ops, questions: [apiQuestions], payload: norm.text, apiImpact: apiSignal });
         return toolsResult(apiCalls, {
           ...meta,
           ops: 0,
@@ -2131,6 +2154,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
             ops = [...ops, ...anchoredForced.ops];
             warnings.push(...forcedAudit.warnings, ...anchoredForced.warnings);
             warnings.push(`API propagation: applied ${propagation.forcedOps.length} uniquely forced call-site edit${propagation.forcedOps.length === 1 ? '' : 's'}`);
+            meta.apiImpactSignal = { ...baseSignal, verdict: 'propagated' };
             meta.ops = ops.length;
             meta.receipts = receiptsOf(ops);
             attachCertificates(meta, ops);

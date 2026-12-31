@@ -317,6 +317,8 @@ Applied 3 changes across 2 files.
 ```
 
 `Applied …` only appears when that many mutating calls actually succeeded. When
+a run is a dry run or is refused before commit, `ApplyResult.applied` is `0` and
+the in-memory projection is reported separately as `ApplyResult.planned`.
 one failed, the reply names the file, the reason and the next step
 (`Nothing was applied: the edit on src/app.js failed because the removed lines
 (oldString) are not in the file. / Next: re-read the file and re-send that
@@ -1183,6 +1185,31 @@ against unchanged lines as negative examples. A candidate is shown as a normal
 counterexample marks the proposal `contradicted` and it cannot be signed. Use
 `--commits N` to bound mining, `--min-sources N` to require cross-commit
 validation, or `--no-mine-history` to use only ledger/explicit candidates.
+
+### Statistical evidence and advisory scope
+
+Learning proposals now carry a real `statistical-support` check, not a count
+gate: the exact betting e-process in `src/statistical-evidence.ts` runs over
+the actual per-row target/control observations (1 for a cited row, 0 for a
+control row of the same ledger kind; strategy rules use actual success/failure
+verdicts against the smoothed control success rate), and reports the exact
+e-value, its `1/alpha` threshold, and a Wilson interval from the same real
+successes/trials. The check can fail — adding control rows that dilute the
+evidence lowers the e-value and marks the proposal `contradicted`.
+
+The probability, causal, behaviorist, ranker and noisy-channel layers remain
+advisory or estimation-only unless a deterministic proof check fires: a model
+may rank or annotate, never promote a claim or enter the checking path.
+
+Remaining hardening mechanisms are now wired too: behavior-store writes use a
+bounded stat-keyed snapshot cache, durable append-only log writes for healthy
+files (atomic rewrite only for a first row or torn-tail repair) and a batched
+`recordBehaviorEvents` API; API-impact decisions emit fixed-vocabulary
+`api_impact` rows (`kind`, `shape`, `candidates`, `verdict`) and propagated
+auto-edits feed a safe signed `verify=true` proposal; `ApplyResult.applied` is
+branded `Landed` while refusals/dry-runs use `NO_LANDED`; and `npm run
+lint:any` / the test suite enforce an explicit-`as any` baseline so new code
+cannot raise it.
 
 ## Configuration
 

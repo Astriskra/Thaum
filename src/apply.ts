@@ -89,17 +89,15 @@ export function restorePreImages(
   const failed: string[] = [];
   for (const row of rows) {
     try {
-      if (row.beforeSymlink !== undefined) {
+      if (typeof row.beforeSymlink === 'string' && row.beforeSymlink.length > 0) {
         try { lstatSync(row.abs); rmSync(row.abs, { force: true }); } catch { /* absent */ }
-        if (row.beforeSymlink) {
-          mkdirSync(dirname(row.abs) || '.', { recursive: true });
-          symlinkSync(row.beforeSymlink, row.abs);
-          if (row.original) {
-            const targetAbs = isAbsolute(row.beforeSymlink)
-              ? row.beforeSymlink
-              : resolve(dirname(row.abs), row.beforeSymlink);
-            writeAtomic(targetAbs, row.original, row.mode ?? null);
-          }
+        mkdirSync(dirname(row.abs) || '.', { recursive: true });
+        symlinkSync(row.beforeSymlink, row.abs);
+        if (row.original) {
+          const targetAbs = isAbsolute(row.beforeSymlink)
+            ? row.beforeSymlink
+            : resolve(dirname(row.abs), row.beforeSymlink);
+          writeAtomic(targetAbs, row.original, row.mode ?? null);
         }
       } else if (row.original) {
         try {
@@ -128,9 +126,25 @@ export interface ApplyConflict {
   unreadable?: string;
 }
 
+declare const landedBrand: unique symbol;
+/** Number of mutating changes that actually landed; distinct from planned. */
+export type Landed = number & { readonly [landedBrand]: true };
+export const NO_LANDED: Landed = 0 as Landed;
+
+/** Construct a landed count only when a plan actually committed changes. */
+export function landedCount(value: number): Landed {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`landed count must be a non-negative safe integer, got ${value}`);
+  }
+  return value as Landed;
+}
+
 /** What `applyOpsToDisk` reports, whether it wrote or refused. */
 export interface ApplyResult {
-  applied: number;
+  /** Number of mutating changes that actually landed; NO_LANDED on dry-run/refusal. */
+  applied: Landed;
+  /** Number of mutating changes planned in memory (even when refused/dry-run). */
+  planned?: number;
   dryRun: boolean;
   results: Array<Record<string, unknown>>;
   errors: string[];
@@ -1174,7 +1188,9 @@ function withLock<T>(root: string, fn: () => T): T {
       // lease whose boot/start identity matches is held too; a pid that is alive
       // but belongs to another boot/process is a reused pid, not the owner.
       if (!readable || alive) {
-        throw new Error(`another apply is running in ${root}${readable ? ` (pid ${pid})` : ''}`);
+        throw new Error(readable
+          ? `another apply is running in ${root} (pid ${pid})`
+          : `another apply is running or an unreadable lock is present in ${root}: apply lock at ${lock} is unreadable or corrupt; confirm no apply is active, then remove that lock file manually`);
       }
       let afterStat;
       try { afterStat = lstatSync(lock); } catch { continue; }
@@ -1442,7 +1458,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   // overwriting that is the one failure a journal cannot repair.
   const conflicts: ApplyConflict[] = [];
   const blocked = (list: ApplyConflict[]): ApplyResult => ({
-    applied: 0,
+    applied: NO_LANDED,
     dryRun,
     results: [...results],
     errors: list.map((c) => c.reason === 'unreadable'
@@ -1458,6 +1474,19 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       conflicts.push({ path: rel, expected, actual: null, reason: 'unreadable', unreadable: 'path is outside root or root is unavailable' });
       continue;
     }
+    try {
+      const rootReal = realpathSync(rootAbs);
+      const targetReal = realpathSync(abs);
+      const realRel = canonicalRelPath(relative(rootReal, targetReal));
+      if (realRel !== canonicalRelPath(rel)) {
+        let isLink = false;
+        try { isLink = lstatSync(abs).isSymbolicLink(); } catch { /* already realpath-validated */ }
+        if (!isLink) {
+          conflicts.push({ path: rel, expected, actual: null, reason: 'unreadable', unreadable: `on-disk realpath resolves to ${realRel}, not ${canonicalRelPath(rel)}` });
+          continue;
+        }
+      }
+    } catch { /* absent path is checked by fileHashState below */ }
     const state = fileHashState(abs);
     if (state.status === 'unreadable') {
       conflicts.push({ path: rel, expected, actual: null, reason: 'unreadable', unreadable: state.message || state.code });
@@ -1481,7 +1510,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     const report = reviewOps(reviewable, opts);
     if (!report.ok) {
       return {
-        applied: 0,
+        applied: NO_LANDED,
         dryRun,
         results: [...results],
         errors: report.issues.filter((i) => i.level === 'error').map((i) => i.message),
@@ -1699,16 +1728,16 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     const previewRead = readJournal(rootAbs);
     if (previewRead.errors.length) {
       return {
-        applied: 0, dryRun, results: [...results], blocked: true, journal: journalPath,
+        applied: NO_LANDED, planned: applied, dryRun, results: [...results], blocked: true, journal: journalPath,
         errors: [`the journal at ${journalPath} could not be read (${previewRead.errors[0]!.file}:${previewRead.errors[0]!.line}: ${previewRead.errors[0]!.reason}); refusing a dry-run plan over a corrupt journal`],
       };
     }
   }
   if (errors.length || dryRun) {
-    return { applied, dryRun, results, errors, ...(excluded.length ? { excluded } : {}) };
+    return { applied: NO_LANDED, planned: applied, dryRun, results, errors, ...(excluded.length ? { excluded } : {}) };
   }
   if (!ops || !ops.length) {
-    return { applied: 0, dryRun: false, results: [], errors: [] };
+    return { applied: NO_LANDED, planned: 0, dryRun: false, results: [], errors: [] };
   }
 
   // Canonical hash over op semantics (sorted keys, NFC/slash paths, normalized
@@ -1776,7 +1805,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     const replay = replayOf(rootAbs, idem, read.entries);
     if (replay) {
       replayed = {
-        applied: 0, dryRun: false, results: replay, errors: [], idempotent: true, journal: journalPath,
+        applied: NO_LANDED, dryRun: false, results: replay, errors: [], idempotent: true, journal: journalPath,
       };
       return;
     }
@@ -1986,7 +2015,7 @@ interface PlanRow {
     // Existing contract: a held/changed lock is an exception (the caller must
     // retry or inspect the live lock). Failures inside the locked apply are
     // reported through the documented errors result instead.
-    if (/another apply is running|apply lock in .* changed while checking staleness|could not acquire the apply lock/.test(message)) {
+    if (/another apply is running|another apply may be running|apply lock in .* changed while checking staleness|could not acquire the apply lock/.test(message)) {
       throw err;
     }
     lockError = message;
@@ -1994,20 +2023,20 @@ interface PlanRow {
 
   if (replayed) return replayed;
   if (lockError) {
-    return { applied: 0, dryRun: false, results: [...results], errors: [lockError], blocked: true, journal: journalPath };
+    return { applied: NO_LANDED, dryRun: false, results: [...results], errors: [lockError], blocked: true, journal: journalPath };
   }
   if (journalBlocked) {
-    return { applied: 0, dryRun: false, results: [], errors: [journalBlocked], blocked: true, journal: journalPath };
+    return { applied: NO_LANDED, dryRun: false, results: [], errors: [journalBlocked], blocked: true, journal: journalPath };
   }
   if (conflicts.length) return blocked(conflicts);
   if (commitFailure) {
     return {
-      applied: 0, dryRun: false, results: [], errors: [commitFailure], blocked: true, journal: journalPath,
+      applied: NO_LANDED, dryRun: false, results: [], errors: [commitFailure], blocked: true, journal: journalPath,
     };
   }
 
   return {
-    applied, dryRun, results, errors, journal: journalPath,
+    applied: landedCount(applied), planned: applied, dryRun, results, errors, journal: journalPath,
     ...(excluded.length ? { excluded } : {}),
     ...(nearDuplicateHints ? { nearDuplicateHints } : {}),
   };

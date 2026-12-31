@@ -5,9 +5,10 @@
 // rows supersede older ones. Corrupt storage fails closed: callers get empty
 // models plus an explicit error rather than silently unlearning.
 
+import { statSync } from 'node:fs';
 import { readMetrics } from './metrics.js';
 import {
-  appendLearning, foldLearning, readLearning, type LearningRow,
+  appendLearning, foldLearning, learningFile, readLearning, type LearningRow,
 } from './learn-store.js';
 import {
   ClassicalConditioning, OperantConditioning,
@@ -59,9 +60,64 @@ export function emptyBehaviorState(ok = true, error?: string): BehaviorState {
   };
 }
 
+interface BehaviorCacheEntry {
+  sig: string;
+  value: Record<string, unknown>;
+  at: string;
+  ttlMs?: number;
+}
+
+const BEHAVIOR_CACHE_LIMIT = 64;
+const behaviorCache = new Map<string, BehaviorCacheEntry>();
+
+function behaviorFileSig(file: string): string {
+  try {
+    const st = statSync(file);
+    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  } catch {
+    return 'absent';
+  }
+}
+
+function rememberBehaviorCache(file: string, entry: BehaviorCacheEntry): void {
+  if (behaviorCache.has(file)) behaviorCache.delete(file);
+  behaviorCache.set(file, entry);
+  while (behaviorCache.size > BEHAVIOR_CACHE_LIMIT) {
+    const oldest = behaviorCache.keys().next().value;
+    if (oldest === undefined) break;
+    behaviorCache.delete(oldest);
+  }
+}
+
+function stateFromBehaviorValue(value: Record<string, unknown>): BehaviorState {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return emptyBehaviorState(false, 'behavior store entry is not an object');
+  }
+  return {
+    classical: ClassicalConditioning.fromSnapshot(value.classical as ClassicalSnapshot | undefined),
+    operant: OperantConditioning.fromSnapshot(value.operant as OperantSnapshot | undefined),
+    loaded: true,
+    ok: true,
+  };
+}
+
+function behaviorValueExpired(entry: { at: string; ttlMs?: number }, now: number): boolean {
+  return typeof entry.ttlMs === 'number'
+    && Number.isFinite(entry.ttlMs)
+    && entry.ttlMs >= 0
+    && now - Date.parse(entry.at) > entry.ttlMs;
+}
+
 /** Load the latest persisted behavior snapshot; corrupt entries fail closed. */
 export function loadBehavior(root: string, opts: Opts = {}, now = Date.now()): BehaviorState {
   try {
+    const file = learningFile(root, opts);
+    const sigBefore = behaviorFileSig(file);
+    const cached = behaviorCache.get(file);
+    if (cached && cached.sig === sigBefore) {
+      if (behaviorValueExpired(cached, now)) return emptyBehaviorState();
+      return stateFromBehaviorValue(cached.value);
+    }
     const rows = foldLearning(readLearning(root, opts), now)
       .filter((e) => e.collection === COLLECTION && e.id === POLICY_ID && e.status === 'active');
     const latest = rows[rows.length - 1];
@@ -70,12 +126,17 @@ export function loadBehavior(root: string, opts: Opts = {}, now = Date.now()): B
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
       return emptyBehaviorState(false, 'behavior store entry is not an object');
     }
-    return {
-      classical: ClassicalConditioning.fromSnapshot(value.classical as ClassicalSnapshot | undefined),
-      operant: OperantConditioning.fromSnapshot(value.operant as OperantSnapshot | undefined),
-      loaded: true,
-      ok: true,
-    };
+    // Do not cache across a concurrent writer: only remember when the file did
+    // not change while it was read.
+    if (behaviorFileSig(file) === sigBefore) {
+      rememberBehaviorCache(file, {
+        sig: sigBefore,
+        value: value as Record<string, unknown>,
+        at: String(latest.at),
+        ...(latest.ttlMs !== undefined ? { ttlMs: latest.ttlMs } : {}),
+      });
+    }
+    return stateFromBehaviorValue(value as Record<string, unknown>);
   } catch (err) {
     return emptyBehaviorState(false, (err as Error).message);
   }
@@ -91,19 +152,29 @@ export function saveBehavior(
   try {
     classical.prune();
     operant.prune();
+    const value = {
+      version: 1,
+      classical: classical.snapshot(),
+      operant: operant.snapshot(),
+      ...(meta.events !== undefined ? { events: meta.events } : {}),
+    };
     const row = appendLearning(root, {
       collection: COLLECTION,
       id: POLICY_ID,
-      value: {
-        version: 1,
-        classical: classical.snapshot(),
-        operant: operant.snapshot(),
-        ...(meta.events !== undefined ? { events: meta.events } : {}),
-      },
+      value,
       evidence: [...new Set((meta.evidence || []).map(String))],
       reason: meta.reason || 'behaviorist conditioning update',
       ...(meta.now !== undefined ? { at: new Date(meta.now).toISOString() } : {}),
     }, opts);
+    const file = learningFile(root, opts);
+    const sig = behaviorFileSig(file);
+    if (sig !== 'absent') {
+      rememberBehaviorCache(file, {
+        sig,
+        value: value as unknown as Record<string, unknown>,
+        at: String(row.at),
+      });
+    }
     return { ok: true, row };
   } catch (err) {
     return { ok: false, error: (err as Error).message };
@@ -120,17 +191,17 @@ export interface BehaviorEventInput {
   reason?: string;
 }
 
-/**
- * Apply one consequence to the persistent operant/classical models. A
- * reinforcement also conditions context→success; punishment conditions
- * context→failure; extinction extinguishes context→success.
- */
-export function recordBehaviorEvent(root: string, input: BehaviorEventInput, opts: Opts = {}): {
-  ok: boolean; error?: string; delivered?: boolean; strength?: Rational; explanation?: string;
+interface AppliedBehaviorEvent {
+  delivered?: boolean;
+  strength?: Rational;
+  explanation?: string;
   classical?: { prediction?: Rational; error?: Rational };
-} {
-  const state = loadBehavior(root, opts);
-  if (!state.ok) return { ok: false, error: state.error || 'behavior store is unreadable' };
+  reason: string;
+  evidence: string[];
+}
+
+function applyBehaviorInput(state: BehaviorState, rawInput: BehaviorEventInput): AppliedBehaviorEvent {
+  const input = rawInput || { context: 'context', response: 'response', kind: 'reinforcement' };
   const context = String(input.context || 'context').slice(0, 80);
   const response = String(input.response || 'response').slice(0, 80);
   const kind = input.kind === 'punishment' || input.kind === 'extinction' ? input.kind : 'reinforcement';
@@ -151,17 +222,76 @@ export function recordBehaviorEvent(root: string, input: BehaviorEventInput, opt
       cond = { prediction: r.prediction, error: r.error };
     }
   } catch { /* classical conditioning is advisory; operant consequence still lands */ }
-  const saved = saveBehavior(root, state.classical, state.operant, opts, {
+  return {
+    delivered: (result as { delivered?: boolean }).delivered ?? undefined,
+    strength: result.strength,
+    explanation: result.explanation,
+    classical: cond,
     reason: input.reason || `${kind} ${context}/${response}`,
-    evidence: input.evidence,
+    evidence: [...new Set((input.evidence || []).map(String))],
+  };
+}
+
+/**
+ * Apply one consequence to the persistent operant/classical models. A
+ * reinforcement also conditions context→success; punishment conditions
+ * context→failure; extinction extinguishes context→success.
+ */
+export function recordBehaviorEvent(root: string, input: BehaviorEventInput, opts: Opts = {}): {
+  ok: boolean; error?: string; delivered?: boolean; strength?: Rational; explanation?: string;
+  classical?: { prediction?: Rational; error?: Rational };
+} {
+  const state = loadBehavior(root, opts);
+  if (!state.ok) return { ok: false, error: state.error || 'behavior store is unreadable' };
+  const applied = applyBehaviorInput(state, input);
+  const saved = saveBehavior(root, state.classical, state.operant, opts, {
+    reason: applied.reason,
+    evidence: applied.evidence,
   });
   if (!saved.ok) return { ok: false, error: saved.error || 'could not persist behavior update' };
   return {
     ok: true,
-    delivered: (result as any).delivered ?? undefined,
-    strength: result.strength,
-    explanation: result.explanation,
-    classical: cond,
+    ...(applied.delivered !== undefined ? { delivered: applied.delivered } : {}),
+    strength: applied.strength,
+    explanation: applied.explanation,
+    classical: applied.classical,
+  };
+}
+
+/**
+ * Apply several consequences in order and persist them as one superseding row.
+ * This keeps multi-event callers linear in the number of new rows instead of
+ * rewriting the behavior snapshot once per event.
+ */
+export function recordBehaviorEvents(root: string, inputs: readonly BehaviorEventInput[], opts: Opts = {}): {
+  ok: boolean; error?: string; events: number;
+  results: Array<{ delivered?: boolean; strength?: Rational; explanation?: string; classical?: { prediction?: Rational; error?: Rational } }>;
+} {
+  const list = Array.isArray(inputs) ? inputs : [];
+  if (!list.length) return { ok: true, events: 0, results: [] };
+  const state = loadBehavior(root, opts);
+  if (!state.ok) return { ok: false, error: state.error || 'behavior store is unreadable', events: 0, results: [] };
+  const applied: AppliedBehaviorEvent[] = [];
+  for (const input of list) applied.push(applyBehaviorInput(state, input));
+  const evidence = [...new Set(applied.flatMap((a) => a.evidence))];
+  const reason = list.length === 1
+    ? applied[0]!.reason
+    : `batch ${list.length} behavior event(s): ${applied.slice(0, 3).map((a) => a.reason).join('; ')}${list.length > 3 ? '; ...' : ''}`;
+  const saved = saveBehavior(root, state.classical, state.operant, opts, {
+    reason,
+    evidence,
+    events: list.length,
+  });
+  if (!saved.ok) return { ok: false, error: saved.error || 'could not persist behavior update', events: list.length, results: [] };
+  return {
+    ok: true,
+    events: list.length,
+    results: applied.map((a) => ({
+      ...(a.delivered !== undefined ? { delivered: a.delivered } : {}),
+      strength: a.strength,
+      explanation: a.explanation,
+      classical: a.classical,
+    })),
   };
 }
 

@@ -25,10 +25,10 @@ import { applyOpsToDisk } from './apply.js';
 import { readJournal } from './journal.js';
 import { runRules } from './rewrite.js';
 import { mineHistoryRules, mergeRewriteCandidates } from './rule-induction.js';
-import { wilsonInterval, formatRational, rat, compareRationals } from './stats.js';
-import { eProcess, eSufficient, fisherTwoSided } from './sequential.js';
-import { binaryFailureConformal } from './conformal.js';
-import { featuresFromTags, learnStrategyRules, matchesWhen } from './decision-list.js';
+import { rat, compareRationals } from './stats.js';
+import { fisherTwoSided } from './sequential.js';
+import { realEValueWilson } from './statistical-evidence.js';
+import { featuresFromTags, learnStrategyRules, matchesWhen, tagToken } from './decision-list.js';
 import type { Rational } from './posterior.js';
 import type { CustomRuleInput, Op, Opts, RewriteRule } from './types.js';
 
@@ -63,6 +63,7 @@ export interface ProposalPrediction {
   delta: number;
   before: string;
   after: string;
+  mode: 'projected' | 'observed';
 }
 
 export interface ProposalQuorum {
@@ -166,17 +167,49 @@ function rowTurn(row: Record<string, any>): string {
   return typeof row?.tags?.turn === 'string' ? row.tags.turn : '';
 }
 
-function statisticalSupportCheck(rows: number, min: number, alpha: Rational = rat(1n, 2n)): ProposalCheck {
-  const interval = wilsonInterval(rows, rows);
-  // Treat each supporting failure observation as a Bernoulli success against
-  // the null p0=1/2 with predictable alternative p1=3/4. The e-value is an
-  // exact rational and valid under continuous ledger monitoring (Ville).
-  const observations = Array.from({ length: Math.max(0, Math.floor(rows)) }, () => 1 as const);
-  const seq = eProcess(observations, { p0: rat(1n, 2n), p1: rat(3n, 4n) });
-  const wealth = `${seq.bet.wealth.num}/${seq.bet.wealth.den}`;
-  const detail = `${rows} observation(s) >= ${min}; e-value ${wealth} (anytime-valid, alpha=${alpha.num}/${alpha.den}, bound 1/W=${seq.bound.num}/${seq.bound.den});`
-    + ` Wilson 95% interval [${interval.low.toFixed(4)}, ${interval.high.toFixed(4)}] (estimate ${formatRational(interval.center, 4)})`;
-  return { name: 'statistical-support', ok: rows >= min && eSufficient(seq.bet, alpha), detail };
+function evidenceUniverse(rows: readonly Record<string, any>[], evidenceRows: readonly Record<string, any>[]): Array<Record<string, any>> {
+  const names = new Set(evidenceRows.map((r) => String(r?.name ?? '')));
+  return rows.filter((r) => names.has(String(r?.name ?? '')));
+}
+
+/**
+ * Target/control test over actual ledger rows: 1 for every row the proposal
+ * cites as evidence, 0 for other rows of the same ledger record kind. This
+ * replaces the old synthetic all-ones array; a large background of controls
+ * genuinely lowers the e-value.
+ */
+function statisticalSupportCheck(
+  label: string,
+  rows: readonly Record<string, any>[],
+  evidenceRows: readonly Record<string, any>[],
+  min: number,
+): ProposalCheck {
+  const universe = evidenceUniverse(rows, evidenceRows);
+  const evidenceIds = new Set(evidenceRows.map(rowId));
+  const observations = universe.map((r) => (evidenceIds.has(rowId(r)) ? 1 : 0));
+  const res = realEValueWilson(label, observations, { minObservations: Math.max(1, Math.floor(min)) });
+  return { name: 'statistical-support', ok: res.ok, detail: res.detail };
+}
+
+/**
+ * Strategy outcomes use real per-row success/failure verdicts from the matching
+ * rows, against the smoothed success rate of other tool-verdict rows.
+ */
+function strategyStatisticalCheck(
+  label: string,
+  matchingRows: readonly Record<string, any>[],
+  rows: readonly Record<string, any>[],
+  min: number,
+): ProposalCheck {
+  const observations = matchingRows.map((r) => (r.tags?.verdict === 'ok' ? 1 : 0));
+  const matchedIds = new Set(matchingRows.map(rowId));
+  const controls = rows.filter((r) => r.name === 'tool_verdict' && !matchedIds.has(rowId(r)));
+  const controlOk = controls.filter((r) => r.tags?.verdict === 'ok').length;
+  const p0 = controls.length
+    ? rat(BigInt(controlOk + 1), BigInt(controls.length + 2))
+    : rat(1n, 2n);
+  const res = realEValueWilson(label, observations, { p0, minObservations: Math.max(1, Math.floor(min)) });
+  return { name: 'statistical-support', ok: res.ok, detail: res.detail };
 }
 
 export interface AbArm {
@@ -315,9 +348,18 @@ function resolvePathByHash(root: string, hash: string, opts: Opts): string | nul
   return null;
 }
 
-function configReplay(basis: string, before: string, after: string, accepted: number, failures: number): ProposalPrediction {
+function configReplay(
+  basis: string, before: string, after: string, accepted: number, failures: number, observed = false,
+): ProposalPrediction {
+  const projectedBasis = observed ? basis : basis.replace(/counterfactual replay/gi, 'projection over');
+  if (!observed) {
+    return { basis: projectedBasis, accepted: 0, failures: 0, delta: 0, before, after, mode: 'projected' };
+  }
   const delta = Math.max(0, accepted) - Math.max(0, failures);
-  return { basis, accepted: Math.max(0, accepted), failures: Math.max(0, failures), delta, before, after };
+  return {
+    basis: projectedBasis, accepted: Math.max(0, accepted), failures: Math.max(0, failures),
+    delta, before, after, mode: 'observed',
+  };
 }
 
 /** Dry-run projection over recorded journal transactions (never invents failures). */
@@ -327,18 +369,53 @@ export function evaluateProposalReplay(root: string, proposal: Pick<Proposal, 'k
   const real = entries.filter((e) => !['learn', 'learn-import'].includes(String(e.actor || '')));
   const txns = new Set(real.map((e) => String(e.txn ?? '')).filter(Boolean));
   const updates = real.reduce((n, e) => n + (Array.isArray(e.ops) ? e.ops.filter((o: any) => o.kind === 'update').length : 0), 0);
-  const avoided = Math.max(0, Math.min(Number(proposal.evidence) || 0, Math.max(0, proposal.evidence)));
+  void proposal;
   void opts;
-  return { txns: txns.size, updates, avoided, detail: `replayed ${txns.size} journaled txn(s) (${updates} update op(s)); projected avoided ${avoided} failure(s)` };
+  return {
+    txns: txns.size, updates, avoided: 0,
+    detail: `replayed ${txns.size} journaled txn(s) (${updates} update op(s)); failure avoidance is not inferred from evidence counts`,
+  };
 }
 
-function journalReplayFor(root: string, avoided: number): JournalReplay {
-  const base = evaluateProposalReplay(root, { kind: 'set-config', key: '', value: null, evidence: avoided });
-  return { ...base, avoided: Math.max(0, Math.min(avoided, base.avoided)), detail: base.detail };
+function journalReplayFor(root: string, _avoided: number): JournalReplay {
+  const base = evaluateProposalReplay(root);
+  return { ...base, avoided: 0, detail: base.detail };
 }
 
 function journalReplayDetail(root: string): string {
   return evaluateProposalReplay(root).detail;
+}
+
+/**
+ * Split conversation-matched rows deterministically and validate the rule on
+ * the held-out half with an exact precision and conformal failure test.
+ */
+function heldOutStrategyCheck(matchingRows: Array<Record<string, any>>, sr: { action: string; support: number; negatives: number }): ProposalCheck & { heldOutAccepted: number; heldOutFailures: number } {
+  const ordered = [...matchingRows].sort((a, b) => rowId(a).localeCompare(rowId(b)));
+  const calibration = ordered.filter((_, i) => i % 2 === 0);
+  const held = ordered.filter((_, i) => i % 2 === 1);
+  if (!held.length) {
+    return {
+      name: 'held-out-conformal', ok: false, heldOutAccepted: 0, heldOutFailures: 0,
+      detail: `no held-out row after deterministic split (${ordered.length} matching row(s)); fails closed`,
+    };
+  }
+  const okRow = (r: Record<string, any>) => r.tags?.verdict === 'ok';
+  const hOk = held.filter(okRow).length;
+  const hBad = held.length - hOk;
+  const hPrecision = rat(BigInt(hOk), BigInt(held.length));
+  const testFailure = hBad > 0;
+  const ge = calibration.filter((r) => (okRow(r) ? 0n : 1n) >= (testFailure ? 1n : 0n)).length;
+  const conformal = rat(1n + BigInt(ge), BigInt(calibration.length + 1));
+  const precisionOk = compareRationals(hPrecision, rat(3n, 4n)) >= 0 && hOk > hBad;
+  const conformalOk = !testFailure || compareRationals(conformal, rat(1n, 2n)) <= 0;
+  return {
+    name: 'held-out-conformal',
+    ok: precisionOk && conformalOk,
+    heldOutAccepted: hOk,
+    heldOutFailures: hBad,
+    detail: `deterministic split: calibration ${calibration.length} row(s), held-out ${held.length} row(s); held-out ${hOk} ok/${hBad} failed (precision ${hPrecision.num}/${hPrecision.den}); exact held-out conformal failure p=${conformal.num}/${conformal.den}`,
+  };
 }
 
 /**
@@ -411,6 +488,13 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       + 'Reading the touched files back after applying shows exactly which change landed.',
       failedAnyRows);
   }
+  const apiPropagatedRows = rows.filter((r) => r.name === 'api_impact' && r.tags?.verdict === 'propagated');
+  if (apiPropagatedRows.length >= min && current.verify !== true) {
+    addTrigger('verify', true,
+      `${apiPropagatedRows.length} API declaration change(s) propagated call-site edits automatically without read-back. `
+      + 'Verifying touched files after applying checks those forced edits against the real bytes.',
+      apiPropagatedRows);
+  }
 
   const budgetRows = rows.filter((r) => r.name === 'response' && r.tags?.budget === 'search');
   const recordFeedback = (key: string, value: unknown, reason: string, evidenceRows: Array<Record<string, any>>, targetReason?: string) => {
@@ -425,8 +509,8 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
     );
     const checks: ProposalCheck[] = [
       { name: 'evidence-quorum', ok: quorum.ok, detail: quorum.legacy ? `${evidenceRows.length} legacy row(s) >= ${min}` : `${quorum.turns} turn(s), ${quorum.sessions} session(s), ${quorum.paths} path(s)` },
-      statisticalSupportCheck(evidenceRows.length, min),
-      { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'no recorded successful outcome regresses' },
+      statisticalSupportCheck(`${key} target rows`, rows, evidenceRows, min),
+      { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
       { name: 'config-value', ok: typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value) && value > 0), detail: `${key}=${JSON.stringify(value)}` },
       { name: 'journal-replay', ok: true, detail: journalReplayDetail(root) },
     ];
@@ -506,8 +590,8 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       );
     const checks: ProposalCheck[] = [
       { name: 'evidence-quorum', ok: quorum.ok, detail: quorum.legacy ? `${t.rows.length} legacy row(s) >= ${min}` : `${quorum.turns} turn(s), ${quorum.sessions} session(s), ${quorum.paths} path(s)` },
-      statisticalSupportCheck(t.rows.length, min),
-      { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'no recorded successful outcome regresses' },
+      statisticalSupportCheck(`${key} target rows`, rows, t.rows, min),
+      { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
       { name: 'config-value', ok: typeof t.value === 'boolean', detail: `${key}=${String(t.value)} is a supported boolean setting` },
     ];
     drafts.push({
@@ -579,7 +663,8 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       const checks: ProposalCheck[] = [
         { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
         { name: 'path-binding', ok: /^[0-9a-f]{12}$/.test(hash), detail: 'salted path hash matches local evidence' },
-        { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'no recorded successful edit regresses' },
+        statisticalSupportCheck('rejected path edits', rows, groupRows, min),
+        { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
       ];
       drafts.push({
         kind: 'add-precondition',
@@ -635,7 +720,8 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
         { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
         { name: 'digest-current', ok: fileDigest(root, rel) === facts.digest, detail: 'profile is pinned to the current file bytes' },
         { name: 'anchor-monotonic', ok: true, detail: 'widening maxContext does not alter exact/loose/unified matches' },
-        { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'no recorded successful anchor regresses' },
+        statisticalSupportCheck('stale anchor rows', rows, groupRows, min),
+        { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
       ];
       drafts.push({
         kind: 'add-path-profile',
@@ -693,7 +779,8 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       const checks: ProposalCheck[] = [
         { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
         { name: 'context-fixed-vocabulary', ok: Object.keys(when).length > 0, detail: JSON.stringify(when) },
-        { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'scoped rule does not touch other contexts' },
+        statisticalSupportCheck('scoped failure rows', rows, groupRows, min),
+        { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
         { name: 'journal-replay', ok: true, detail: journalReplayDetail(root) },
       ];
       const value = { id: ruleId, when, then, priority: 100 };
@@ -715,7 +802,8 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       const checks: ProposalCheck[] = [
         { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
         { name: 'lexical-only', ok: true, detail: 'correction is data, not inferred semantics' },
-        { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'other languages unchanged' },
+        statisticalSupportCheck('language failure rows', rows, groupRows, min),
+        { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
       ];
       const value = { lang, correction: { preferContext: true } };
       drafts.push({
@@ -744,7 +832,8 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       const checks: ProposalCheck[] = [
         { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
         { name: 'stale-path-case', ok: true, detail: 'path-bound case no longer matches current bytes' },
-        { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'generic case carries no bytes' },
+        statisticalSupportCheck('nearby failure rows', rows, nearby, min),
+        { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
       ];
       drafts.push({
         kind: 'add-case', key: `case-generalize:${sig}`,
@@ -801,7 +890,8 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       const checks: ProposalCheck[] = [
         { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
         { name: 'deterministic-repair', ok: policy.steps.length > 0, detail: `${policy.action}: ${policy.steps.join(' -> ')}` },
-        { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'procedure never applies an edit without fresh re-anchoring' },
+        statisticalSupportCheck('failure signature rows', rows, groupRows, min),
+        { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
       ];
       drafts.push({
         kind: 'add-case',
@@ -846,7 +936,8 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
           const checks: ProposalCheck[] = [
             { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
             { name: 'counter-evidence-reported', ok: true, detail: 'failed outcomes recorded alongside the unique anchors' },
-            { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'read-back cannot change a successful outcome' },
+            statisticalSupportCheck('anchor-outcome counterevidence', rows, calibRows, min),
+            { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
           ];
           drafts.push({
             kind: 'calibrate-claim',
@@ -879,27 +970,30 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
         if ((strategyRuleEntries || []).some((e) => e.id === sr.id)) continue;
         if (drafts.some((d) => d.kind === 'add-strategy-rule' && d.key === `strategy-rule:${sr.id}`)) continue;
         const matchingRows = rows.filter((r) => r.name === 'tool_verdict' && r.tags
+          && tagToken(r.tags.strategy) === sr.action
           && matchesWhen(sr.when, featuresFromTags(r.tags, ['strategy'])));
         const quorum = quorumFor(matchingRows, min);
         if (quorum.legacy || !quorum.ok) continue;
         const precision = parseRatText(sr.precision);
         const bayesFactor = parseRatText(sr.bayesFactor);
-        const conformal = binaryFailureConformal(sr.support, sr.negatives);
+        const heldOut = heldOutStrategyCheck(matchingRows, sr);
         if (sr.support <= sr.negatives) continue;
+        const heldOutReport = heldOut;
         const prediction = configReplay(
-          'counterfactual replay over contextual strategy outcomes',
+          'held-out validation over strategy-tagged outcomes',
           `${sr.support} successful ${sr.action} outcome(s)`,
           `prefer ${sr.action} when ${JSON.stringify(sr.when)}; counterexamples ${sr.negatives}`,
-          sr.support,
-          sr.negatives,
+          heldOutReport.heldOutAccepted,
+          heldOutReport.heldOutFailures,
+          true,
         );
         const checks: ProposalCheck[] = [
           { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s), ${quorum.paths} path(s)` },
+          strategyStatisticalCheck(`${sr.action} strategy outcomes`, matchingRows, rows, min),
           { name: 'strategy-precision', ok: compareRationals(precision, rat(3n, 4n)) >= 0, detail: `${sr.action} precision ${sr.precision} >= 3/4` },
           { name: 'bayes-factor', ok: compareRationals(bayesFactor, rat(1n, 1n)) > 0, detail: `exact Beta-Binomial BF ${sr.bayesFactor}` },
-          { name: 'conformal-failure-pvalue', ok: compareRationals(conformal, rat(1n, 2n)) <= 0, detail: `binary failure conformal p=${conformal.num}/${conformal.den} <= 1/2` },
-          { name: 'replay-no-regression', ok: prediction.delta > 0, detail: `${sr.support} success(es), ${sr.negatives} counterexample(s); delta +${prediction.delta}` },
-          { name: 'mdl', ok: true, detail: `MDL gain ${sr.mdlGainBits} bit(s)` },
+          { name: heldOutReport.name, ok: heldOutReport.ok, detail: heldOutReport.detail },
+          { name: 'mdl', ok: sr.mdlGainBits > 0, detail: `MDL gain ${sr.mdlGainBits} bit(s) > 0` },
           { name: 'journal-replay', ok: true, detail: journalReplayDetail(root) },
         ];
         const evidenceIds = matchingRows.map(rowId);
@@ -1021,6 +1115,7 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
         : 'rule reaches a fixed point idempotently and leaves clean diffs untouched',
       samples.length,
       negativeCount,
+      true,
     );
     const compressionDetail = cand.compression
       ? `MDL net gain ${cand.compression.gainBits} bit(s) (saved ${cand.compression.savedBits}, rule ${cand.compression.ruleBits})`
@@ -1235,7 +1330,7 @@ export function learnText(proposals: readonly Proposal[], totalRows: number): st
     lines.push(`     ${p.reason}`);
     const q = p.quorum;
     lines.push(`     proof: ${p.proof.status} · quorum ${q.turns} turn(s)/${q.sessions} session(s)/${q.paths} path(s) (need ${q.required})`
-      + ` · replay +${p.prediction.accepted} resolved, ${p.prediction.failures} regressed, delta ${p.prediction.delta >= 0 ? '+' : ''}${p.prediction.delta}${p.applicable ? '' : ' · not auto-applicable'}`
+      + ` · ${p.prediction.mode === 'observed' ? `observed ${p.prediction.accepted} ok/${p.prediction.failures} failed` : 'projection only (not replayed)'}${p.applicable ? '' : ' · not auto-applicable'}`
       + (p.journalReplay ? ` · journal replay ${p.journalReplay.detail}` : ''));
   }
   return lines.join('\n');

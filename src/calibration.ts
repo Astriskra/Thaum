@@ -40,6 +40,8 @@ export interface CalibrationReport {
   ok: boolean;
   reason?: string;
   n: number;
+  /** Invalid forecasts skipped instead of discarding the whole report. */
+  skipped?: number;
   brier: Rational;
   brierDecimal: number;
   baseRate: Rational;
@@ -72,20 +74,22 @@ export function calibrationReport(forecasts: readonly Forecast[], binCount = 10)
     };
   }
   const clean: Array<{ p: Rational; y: 0 | 1 }> = [];
+  let skipped = 0;
   for (let i = 0; i < n; i += 1) {
     const p = parseProb(forecasts[i]!.p);
     const y = parseOutcome(forecasts[i]!.outcome);
-    if (!p || p.num > p.den || y === null) {
-      return {
-        ok: false, reason: `invalid forecast at index ${i}`, n: 0,
-        brier: rat(0n, 1n), brierDecimal: 0, baseRate: rat(0n, 1n),
-        logLossBits: null, ece: rat(0n, 1n), eceDecimal: 0, bins: [],
-        explanation: `calibration unavailable: invalid forecast at index ${i}`,
-      };
-    }
+    if (!p || p.num > p.den || y === null) { skipped += 1; continue; }
     clean.push({ p, y });
   }
-  const N = BigInt(n);
+  if (!clean.length) {
+    return {
+      ok: false, reason: `all ${n} forecast(s) invalid`, n: 0, skipped,
+      brier: rat(0n, 1n), brierDecimal: 0, baseRate: rat(0n, 1n),
+      logLossBits: null, ece: rat(0n, 1n), eceDecimal: 0, bins: [],
+      explanation: `calibration unavailable: all ${n} forecast(s) invalid (skipped ${skipped})`,
+    };
+  }
+  const N = BigInt(clean.length);
   let brierSum = rat(0n, 1n);
   let outcomeSum = rat(0n, 1n);
   let logLo = rat(0n, 1n);
@@ -140,11 +144,12 @@ export function calibrationReport(forecasts: readonly Forecast[], binCount = 10)
     bins.push({ index: i, lo, hi, count: bucket.length, expected, observed, absGap });
   }
   return {
-    ok: true, n, brier, brierDecimal: Number(formatRational(brier, 6)),
+    ok: true, n: clean.length, ...(skipped ? { skipped } : {}), brier, brierDecimal: Number(formatRational(brier, 6)),
     baseRate, ...(skillScore ? { skillScore } : {}),
     logLossBits, ...(logInfinite ? { logLossInfinite: true } : {}),
     ece, eceDecimal: Number(formatRational(ece, 6)), bins,
-    explanation: `Brier=${formatRational(brier, 4)}, ECE=${formatRational(ece, 4)}, n=${n}`
+    explanation: `Brier=${formatRational(brier, 4)}, ECE=${formatRational(ece, 4)}, n=${clean.length}`
+      + (skipped ? `, skipped=${skipped}` : '')
       + (logLossBits ? `, logLoss(bits) in [${formatRational(logLossBits.lo, 4)}, ${formatRational(logLossBits.hi, 4)}]` : ', logLoss=∞'),
   };
 }
@@ -223,16 +228,19 @@ export function activeQuestions(
   for (const q of questions || []) {
     const id = String(q?.id ?? '');
     const answers = new Set<string>();
+    let missingReason: string | undefined;
     for (const h of hypotheses) {
       const row = q?.likelihood?.[h];
       if (!row || typeof row !== 'object') {
-        out.push({ id, gain: { lo: rat(0n, 1n), hi: rat(0n, 1n) }, midpoint: rat(0n, 1n), midpointDecimal: 0, answers: [], valid: false, reason: `missing likelihood row for hypothesis ${h}` });
-        continue;
+        missingReason = `missing likelihood row for hypothesis ${h}`;
+        break;
       }
       for (const a of Object.keys(row)) answers.add(a);
     }
-    const current = out[out.length - 1];
-    if (current && current.id === id && current.valid === false) continue;
+    if (missingReason) {
+      out.push({ id, gain: { lo: rat(0n, 1n), hi: rat(0n, 1n) }, midpoint: rat(0n, 1n), midpointDecimal: 0, answers: [], valid: false, reason: missingReason });
+      continue;
+    }
     const answerList = [...answers].sort();
     let invalidReason: string | undefined;
     const joint = new Map<string, Map<string, Rational>>();

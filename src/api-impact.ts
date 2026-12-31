@@ -88,6 +88,19 @@ interface EditedFile {
   /** Pre-edit line ranges plus their post-edit line delta. */
   oldRanges: Array<{ start: number; end: number; delta: number }>;
   wholeFile: boolean;
+  /** For whole-file writes with unchanged line count: 1-based old lines actually changed. */
+  changedOldLines?: Set<number>;
+}
+
+function changedOldLinesForWrite(oldText: string, newText: string): Set<number> | undefined {
+  const oldLines = oldText.split('\n');
+  const newLines = newText.split('\n');
+  if (oldLines.length !== newLines.length) return undefined;
+  const changed = new Set<number>();
+  for (let i = 0; i < oldLines.length; i += 1) {
+    if (oldLines[i] !== newLines[i]) changed.add(i + 1);
+  }
+  return changed;
 }
 
 function normalizePath(path: string): string {
@@ -115,7 +128,7 @@ function oldLineCount(hunk: { changes: Array<{ type: string }> }): number {
   return hunk.changes.filter((c) => c.type !== 'add').length;
 }
 
-function editedFileFor(op: Op, root: string, opts: Opts, baseText?: string): EditedFile | null {
+function editedFileFor(op: Op, root: string, opts: Opts, baseText?: string, warnings?: string[]): EditedFile | null {
   if (op.kind === 'move') return null;
   const relPath = normalizePath(String(op.path ?? ''));
   if (!relPath) return null;
@@ -136,11 +149,18 @@ function editedFileFor(op: Op, root: string, opts: Opts, baseText?: string): Edi
     return { path: relPath, oldText, newText: '', oldRanges: [], wholeFile: true };
   }
   if (op.kind === 'write') {
-    return { path: relPath, oldText, newText: op.content, oldRanges: [], wholeFile: true };
+    const newText = String(op.content ?? '');
+    return {
+      path: relPath, oldText, newText, oldRanges: [], wholeFile: true,
+      ...(oldText !== newText ? { changedOldLines: changedOldLinesForWrite(oldText, newText) } : {}),
+    };
   }
   // update
   const applied = applyOpsToText(oldText, [op], opts);
-  if (!applied.ok) return null;
+  if (!applied.ok) {
+    warnings?.push(`API impact skipped ${relPath}: the hunk does not apply to the current text (${applied.reason})`);
+    return null;
+  }
   const ranges: Array<{ start: number; end: number; delta: number }> = [];
   for (const h of op.hunks || []) {
     const oldCount = oldLineCount(h);
@@ -366,7 +386,7 @@ function compareSignatures(oldSym: SymbolDef, newSym: SymbolDef): SignatureDelta
 function isCallSiteEdited(file: string, line: number, edited: Map<string, EditedFile>): boolean {
   const ed = edited.get(normalizePath(file));
   if (!ed) return false;
-  if (ed.wholeFile) return true;
+  if (ed.wholeFile) return ed.changedOldLines ? ed.changedOldLines.has(line) : true;
   // Only a text interval overlap means the call site itself was rewritten. A
   // pure insertion has end < start and only shifts later lines.
   return ed.oldRanges.some((r) => r.end >= r.start && line >= r.start && line <= r.end);
@@ -518,6 +538,7 @@ export function analyzeApiImpact(ops: readonly Op[], opts: Opts = {}): ApiImpact
       else if (op.kind === 'update') {
         const applied = applyOpsToText(current.get(key) ?? '', [op], opts);
         if (applied.ok) current.set(key, applied.text);
+        else warnings.push(`API impact skipped ${key}: the hunk does not apply to the composed current text (${applied.reason})`);
       }
       continue;
     }
@@ -527,11 +548,14 @@ export function analyzeApiImpact(ops: readonly Op[], opts: Opts = {}): ApiImpact
       created.add(key);
       continue;
     }
-    const ed = editedFileFor(op, root, opts, key ? current.get(key) : undefined);
+    const ed = editedFileFor(op, root, opts, key ? current.get(key) : undefined, warnings);
     if (!ed || ed.oldText === ed.newText) {
       if (key && op.kind === 'update' && current.has(key)) {
         const applied = applyOpsToText(current.get(key) ?? '', [op], opts);
         if (applied.ok) current.set(key, applied.text);
+        else if (!warnings.some((w) => w.includes(key))) {
+          warnings.push(`API impact skipped ${key}: the hunk does not apply to the composed current text (${applied.reason})`);
+        }
       }
       continue;
     }
@@ -543,6 +567,7 @@ export function analyzeApiImpact(ops: readonly Op[], opts: Opts = {}): ApiImpact
         oldText: prior.oldText,
         oldRanges: [...prior.oldRanges, ...ed.oldRanges],
         wholeFile: prior.wholeFile || ed.wholeFile,
+        ...(ed.changedOldLines ? { changedOldLines: ed.changedOldLines } : prior.changedOldLines ? { changedOldLines: prior.changedOldLines } : {}),
       }
       : ed);
   }
@@ -694,6 +719,24 @@ export function analyzeApiImpact(ops: readonly Op[], opts: Opts = {}): ApiImpact
 
 export function apiChangesNeedingAttention(report: ApiImpactReport): ApiChange[] {
   return report.changes.filter((c) => c.syncRecommended && c.callSites.length > 0);
+}
+
+export interface ApiImpactSignal {
+  kind: string;
+  shape: 'breaking' | 'compatible';
+  candidates: string;
+}
+
+/** Quantized, path/symbol-free observation for metrics and learning. */
+export function apiImpactSignal(report: ApiImpactReport): ApiImpactSignal {
+  const attention = apiChangesNeedingAttention(report);
+  const kinds = [...new Set(attention.map((c) => String(c.kind || '').toLowerCase()).filter(Boolean))];
+  const kindRaw = kinds.length === 0 ? 'none' : kinds.length === 1 ? kinds[0]! : 'mixed';
+  const kind = kindRaw.replace(/[^a-z0-9_-]+/g, '_').slice(0, 32) || 'other';
+  const shape = attention.some((c) => c.breaking) ? 'breaking' : 'compatible';
+  const n = Math.max(0, Math.floor(Number(report.callSiteCount) || 0));
+  const candidates = n === 0 ? '0' : n === 1 ? '1' : n <= 3 ? '2_3' : n <= 10 ? '4_10' : '11plus';
+  return { kind, shape, candidates };
 }
 
 function siteLabel(s: ApiCallSite): string {

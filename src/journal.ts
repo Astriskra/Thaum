@@ -23,7 +23,7 @@
 
 import {
   readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync,
-  openSync, fsyncSync, closeSync, statSync,
+  openSync, fsyncSync, closeSync, statSync, readSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -295,10 +295,47 @@ function rotate(root: string): void {
 export function appendJournal(root: string, entry: Record<string, unknown>, prevHash = ''): string {
   const dir = journalDir(root);
   mkdirSync(dir, { recursive: true });
-  const body = { ...entry, prev: prevHash };
-  const hash = createHash('sha256').update(prevHash + JSON.stringify(body)).digest('hex');
-  appendDurable(join(dir, ACTIVE), `${JSON.stringify({ ...body, hash })}\n`);
   const head = readHead(root) ?? { version: 1 as const, active: 0, entries: 0, hash: '' };
+  const actualPrev = head.hash || '';
+  if (prevHash && actualPrev && prevHash !== actualPrev) {
+    throw new Error(`journal append invariant failed: prevHash ${prevHash.slice(0, 12)} does not match recorded head ${actualPrev.slice(0, 12)}`);
+  }
+  if (prevHash && !actualPrev && head.entries > 0) {
+    throw new Error('journal append invariant failed: head has entries but no chain hash');
+  }
+  const effectivePrev = prevHash || actualPrev;
+  const activeFile = join(dir, ACTIVE);
+  if (head.hash) {
+    if (existsSync(activeFile)) {
+      let tailHash = '';
+      try {
+        const st = statSync(activeFile);
+        if (st.size > 0) {
+          const fd = openSync(activeFile, 'r');
+          try {
+            const len = Math.min(512, st.size);
+            const buf = Buffer.alloc(len);
+            readSync(fd, buf, 0, len, st.size - len);
+            const text = buf.toString('utf8');
+            const m = /"hash":"([0-9a-f]{64})"\}\s*$/.exec(text);
+            tailHash = m?.[1] ?? '';
+          } finally {
+            closeSync(fd);
+          }
+        }
+      } catch (err) {
+        throw new Error(`journal append invariant failed: cannot verify active tail (${(err as Error).message})`);
+      }
+      if (tailHash !== head.hash) {
+        throw new Error(`journal append invariant failed: active tail hash ${tailHash.slice(0, 12) || '(missing)'} does not match recorded head ${head.hash.slice(0, 12)}`);
+      }
+    } else if (head.active > 0) {
+      throw new Error(`journal append invariant failed: active segment missing for head active=${head.active}`);
+    }
+  }
+  const body = { ...entry, prev: effectivePrev };
+  const hash = createHash('sha256').update(effectivePrev + JSON.stringify(body)).digest('hex');
+  appendDurable(activeFile, `${JSON.stringify({ ...body, hash })}\n`);
   const next: JournalHead = {
     version: 1,
     active: head.active + 1,

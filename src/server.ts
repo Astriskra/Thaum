@@ -8,7 +8,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { isAbsolute, relative, resolve } from 'node:path';
-import { decide, countTokens, countMessageTokens } from './respond.js';
+import { decide, countTokens, countMessageTokens, parseCacheStats } from './respond.js';
 import { pickFreePort } from './ports.js';
 import { normalizeText } from './normalize.js';
 import { parseAny } from './diff-parser.js';
@@ -723,6 +723,7 @@ async function handle(
       return sendJson(res, 200, {
         ...stats,
         cache: codeIndexCacheStats(),
+        parseCache: parseCacheStats(),
         answerCache: codeAnswerCacheStats(),
         metrics: metricsSummary(rootOf(cfg), cfg),
         live: metricsSnapshot(),

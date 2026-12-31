@@ -43,7 +43,12 @@ export function exactBinomial(n: number | bigint, k: number | bigint): bigint {
   return out;
 }
 
-/** Exact Beta(1,1)-Binomial marginal likelihood of s successes and f failures. */
+/**
+ * Exact Beta(1,1)-Binomial *sequence* marginal likelihood of an ordered
+ * sequence with s successes and f failures: s! f! / (n+1)!. This is the
+ * likelihood used to compare experts on the same observation sequence (the
+ * count marginal likelihood is 1/(n+1)).
+ */
 export function betaBinomialMarginal(successes: number | bigint, failures: number | bigint): Rational {
   const s = cleanCount(successes);
   const f = cleanCount(failures);

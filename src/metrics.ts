@@ -121,6 +121,35 @@ function candidateBucket(value: unknown): string | undefined {
   return v === 0 ? '0' : v === 1 ? '1' : v <= 3 ? '2_3' : v <= 10 ? '4_10' : '11plus';
 }
 
+function apiImpactTags(meta: any, joinTags: Record<string, string>): Record<string, string> | null {
+  const outcome = meta?.apiImpactOutcome && typeof meta.apiImpactOutcome === 'object'
+    ? meta.apiImpactOutcome as Record<string, any> : null;
+  const signal = meta?.apiImpactSignal && typeof meta.apiImpactSignal === 'object'
+    ? meta.apiImpactSignal as Record<string, any> : null;
+  const impact = meta?.apiImpact && typeof meta.apiImpact === 'object'
+    ? meta.apiImpact as Record<string, any> : null;
+  if (!outcome && !signal && !impact) return null;
+  const changes = impact && Array.isArray(impact.changes) ? impact.changes as Array<Record<string, any>> : [];
+  const kinds = [...new Set(changes.map((c) => String(c?.kind ?? '').toLowerCase()).filter(Boolean))];
+  const kindRaw = String(
+    outcome?.kind ?? signal?.kind ?? (kinds.length === 1 ? kinds[0] : kinds.length > 1 ? 'mixed' : 'none'),
+  ).toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 32) || 'other';
+  const shapeRaw = String(
+    outcome?.shape ?? signal?.shape ?? (changes.some((c) => c?.breaking === true) ? 'breaking' : 'compatible'),
+  );
+  const shape = shapeRaw === 'breaking' ? 'breaking' : 'compatible';
+  const candidateRaw = outcome?.candidates ?? signal?.candidates ?? impact?.callSiteCount ?? 0;
+  const candidates = typeof candidateRaw === 'string' && /^(0|1|2_3|4_10|11plus)$/.test(candidateRaw)
+    ? candidateRaw
+    : (candidateBucket(candidateRaw) ?? '0');
+  const verdictRaw = String(
+    outcome?.verdict ?? signal?.verdict ?? (String(meta?.format ?? '') === 'api-sync' ? 'asked' : 'warned'),
+  );
+  const verdict = ['asked', 'applied', 'dismissed', 'warned', 'propagated', 'empty'].includes(verdictRaw)
+    ? verdictRaw : 'warned';
+  return { kind: kindRaw, shape, candidates, verdict, ...joinTags };
+}
+
 function transitionOf(tier: unknown): string {
   switch (String(tier ?? '').toLowerCase()) {
     case 'exact': return 'exact';
@@ -405,6 +434,9 @@ export function recordOutcome(result: Decision, extra: Record<string, any> = {})
     ...joinTags,
   };
   record('response', tags);
+  const apiTags = apiImpactTags(meta, joinTags);
+  const wroteApi = !!apiTags;
+  if (apiTags) record('api_impact', apiTags);
   // The harness's verdicts for the calls this turn made. Each call is counted
   // once, however many later turns quote it.
   const verdicts = (meta.verdicts as Array<{ id?: string; verdict?: string; reason?: string; kind?: string; path?: string | null }> | undefined) || [];
@@ -451,7 +483,7 @@ export function recordOutcome(result: Decision, extra: Record<string, any> = {})
   if (Number.isFinite(extra.ms)) observe('response_ms', extra.ms, { dialect: extra.dialect });
   if (Number.isFinite(meta.inTokens)) observe('in_tokens', meta.inTokens);
   if (Number.isFinite(meta.outTokens)) observe('out_tokens', meta.outTokens);
-  if (root && (wroteOutcome || shouldFlush())) flush(root, extra.cfg || {});
+  if (root && (wroteOutcome || wroteApi || shouldFlush())) flush(root, extra.cfg || {});
 }
 
 /** Derive the consequence state of a decision from its own verdicts/format. */

@@ -10,7 +10,7 @@
 // unlearned behaviour and say so.
 
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, openSync, fsyncSync, closeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Opts } from './types.js';
 
@@ -58,6 +58,62 @@ export function learningFile(root: string, opts: Opts = {}): string {
   return join(root, opts.journalDir || '.thaum', 'learning.jsonl');
 }
 
+interface ParsedLearning {
+  rows: LearningRow[];
+  /** Accepted LF-normalized prefix; a dropped torn tail is excluded. */
+  prefix: string;
+  tornTail: boolean;
+}
+
+function parseLearningRaw(raw: string, _file: string): ParsedLearning {
+  const rows: LearningRow[] = [];
+  let prev = '';
+  const lines = raw.split('\n');
+  const tornTailAllowed = !raw.endsWith('\n');
+  let droppedTail = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const text = lines[i]!;
+    if (!text.trim()) continue;
+    let parsed: any;
+    try {
+      parsed = JSON.parse(text);
+    } catch (err) {
+      if (tornTailAllowed && i === lines.length - 1) { droppedTail = true; break; } // crash-torn final append
+      throw new LearningStoreError(`learning store line ${i + 1} is not JSON: ${(err as Error).message}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      if (tornTailAllowed && i === lines.length - 1) { droppedTail = true; break; }
+      throw new LearningStoreError(`learning store line ${i + 1} is not an object`);
+    }
+    const { hash, ...body } = parsed as Record<string, unknown>;
+    if (typeof hash !== 'string' || !hash) {
+      if (tornTailAllowed && i === lines.length - 1) { droppedTail = true; break; }
+      throw new LearningStoreError(`learning store line ${i + 1} has no hash`);
+    }
+    if (body.prev !== prev) {
+      if (tornTailAllowed && i === lines.length - 1 && rows.length === 0) { droppedTail = true; break; }
+      throw new LearningStoreError(`learning store chain broke at line ${i + 1}: prev mismatch`);
+    }
+    const expect = createHash('sha256').update(prev + JSON.stringify(body)).digest('hex');
+    if (hash !== expect) {
+      if (tornTailAllowed && i === lines.length - 1) { droppedTail = true; break; }
+      throw new LearningStoreError(`learning store chain broke at line ${i + 1}: hash mismatch`);
+    }
+    rows.push({ ...(body as Omit<LearningRow, 'hash'>), hash });
+    prev = hash;
+  }
+  let prefix: string;
+  if (droppedTail) {
+    const lastIndex = lines.length - 1;
+    const kept = lines.slice(0, lastIndex);
+    prefix = kept.length ? `${kept.join('\n')}\n` : '';
+  } else {
+    const normalized = raw.replace(/\r\n?/g, '\n');
+    prefix = normalized && !normalized.endsWith('\n') ? `${normalized}\n` : normalized;
+  }
+  return { rows, prefix, tornTail: droppedTail };
+}
+
 /** Read and verify the learning log. Throws on corruption instead of returning []. */
 export function readLearning(root: string, opts: Opts = {}): LearningRow[] {
   const file = learningFile(root, opts);
@@ -68,36 +124,7 @@ export function readLearning(root: string, opts: Opts = {}): LearningRow[] {
   } catch (err) {
     throw new LearningStoreError(`learning store cannot be read: ${(err as Error).message}`);
   }
-  const rows: LearningRow[] = [];
-  let prev = '';
-  const lines = raw.split('\n');
-  for (let i = 0; i < lines.length; i += 1) {
-    const text = lines[i];
-    if (!text.trim()) continue;
-    let parsed: any;
-    try {
-      parsed = JSON.parse(text);
-    } catch (err) {
-      throw new LearningStoreError(`learning store line ${i + 1} is not JSON: ${(err as Error).message}`);
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new LearningStoreError(`learning store line ${i + 1} is not an object`);
-    }
-    const { hash, ...body } = parsed as Record<string, unknown>;
-    if (typeof hash !== 'string' || !hash) {
-      throw new LearningStoreError(`learning store line ${i + 1} has no hash`);
-    }
-    if (body.prev !== prev) {
-      throw new LearningStoreError(`learning store chain broke at line ${i + 1}: prev mismatch`);
-    }
-    const expect = createHash('sha256').update(prev + JSON.stringify(body)).digest('hex');
-    if (hash !== expect) {
-      throw new LearningStoreError(`learning store chain broke at line ${i + 1}: hash mismatch`);
-    }
-    rows.push({ ...(body as Omit<LearningRow, 'hash'>), hash });
-    prev = hash;
-  }
-  return rows;
+  return parseLearningRaw(raw, file).rows;
 }
 
 /**
@@ -118,7 +145,8 @@ export function previewAppendLearningMany(
   const file = learningFile(root, opts);
   const previous = existsSync(file) ? readFileSync(file) : null;
   const raw = previous ? previous.toString('utf8') : '';
-  const existing = readLearning(root, opts);
+  const parsed = parseLearningRaw(raw, file);
+  const existing = parsed.rows;
   let seq = existing.length ? existing[existing.length - 1]!.seq + 1 : 0;
   let prev = existing.length ? existing[existing.length - 1]!.hash : '';
   const built: LearningRow[] = [];
@@ -137,9 +165,7 @@ export function previewAppendLearningMany(
     built.push(row);
     prev = hash;
   }
-  const normalized = raw.replace(/\r\n?/g, '\n');
-  const prefix = normalized && !normalized.endsWith('\n') ? `${normalized}\n` : normalized;
-  const nextContent = `${prefix}${built.map((r) => `${JSON.stringify(r)}\n`).join('')}`;
+  const nextContent = `${parsed.prefix}${built.map((r) => `${JSON.stringify(r)}\n`).join('')}`;
   return { rows: built, file, previous, nextContent };
 }
 
@@ -163,11 +189,14 @@ export function previewAppendLearning(
   file: string;
   previous: Buffer | null;
   nextContent: string;
+  /** True only when the existing file is healthy and ends with a newline. */
+  canAppend: boolean;
 } {
   const file = learningFile(root, opts);
   const previous = existsSync(file) ? readFileSync(file) : null;
   const raw = previous ? previous.toString('utf8') : '';
-  const rows = readLearning(root, opts);
+  const parsed = parseLearningRaw(raw, file);
+  const rows = parsed.rows;
   const seq = rows.length ? rows[rows.length - 1]!.seq + 1 : 0;
   const prev = rows.length ? rows[rows.length - 1]!.hash : '';
   const body: Omit<LearningRow, 'hash'> = {
@@ -187,10 +216,9 @@ export function previewAppendLearning(
   const row: LearningRow = { ...body, hash };
   // Keep canonical LF bytes here; applyOpsToDisk re-encodes to the existing
   // file's EOL on write, so returning CRLF would double the carriage returns.
-  const normalized = raw.replace(/\r\n?/g, '\n');
-  const prefix = normalized && !normalized.endsWith('\n') ? `${normalized}\n` : normalized;
-  const nextContent = `${prefix}${JSON.stringify(row)}${'\n'}`;
-  return { row, file, previous, nextContent };
+  const nextContent = `${parsed.prefix}${JSON.stringify(row)}${'\n'}`;
+  const healthyExisting = previous != null && !parsed.tornTail && raw.endsWith('\n');
+  return { row, file, previous, nextContent, canAppend: healthyExisting };
 }
 
 /** Append one immutable learned artefact row. */
@@ -212,7 +240,28 @@ export function appendLearning(
   const preview = previewAppendLearning(root, input, opts);
   const file = preview.file;
   mkdirSync(dirname(file), { recursive: true });
-  appendFileSync(file, `${JSON.stringify(preview.row)}\n`);
+  if (preview.canAppend) {
+    // Healthy existing log: append one JSON line durably. A crash can leave a
+    // torn final line, which readLearning tolerates; the next append then takes
+    // the atomic full-rewrite path to drop the torn tail cleanly.
+    const fd = openSync(file, 'a', 0o600);
+    try {
+      writeFileSync(fd, `${JSON.stringify(preview.row)}\n`);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    return preview.row;
+  }
+  // First row or repair of a torn tail: write the complete next hash-chain
+  // image to a sibling temp file, fsync it, then rename atomically.
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, preview.nextContent, { mode: 0o600 });
+  try {
+    const fd = openSync(tmp, 'r+');
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  } catch { /* fsync is best-effort on filesystems that do not support it */ }
+  renameSync(tmp, file);
   return preview.row;
 }
 

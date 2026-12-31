@@ -361,7 +361,7 @@ test('a corrupt learning store fails closed for runtime helpers and audit', () =
   const policy = learnedPathPolicy(root, ['src/a.ts']);
   assert.ok(policy.error);
   const resolved = resolveCase(root, { kind: 'edit', reason: 'not_found', path: 'src/a.ts' });
-  assert.equal(resolved.status, 'missing');
+  assert.equal(resolved.status, 'unknown');
   // Config proposals from the separately verified metrics chain still work,
   // but artefact proposals are withheld because the learning store is corrupt.
   resetMetrics();

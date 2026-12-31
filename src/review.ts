@@ -149,8 +149,7 @@ export function reviewOps(ops: readonly Op[], opts: Opts = {}): ReviewReport {
         // literals, Rust lifetimes and Python docstrings no longer trip it.
         const adds = h.changes.filter((c) => c.type === 'add').map((c) => c.text);
         const dels = h.changes.filter((c) => c.type === 'del').map((c) => c.text);
-        const ctxs = h.changes.filter((c) => c.type === 'ctx');
-        if (!ctxs.length && adds.length && dels.length) {
+        if (adds.length && dels.length) {
           const profile = detectProfile(path, [...dels, ...adds].join('\n'), opts);
           if (profile) {
             const before = scanSyntax(dels.join('\n'), profile);
@@ -208,7 +207,10 @@ export function reviewOps(ops: readonly Op[], opts: Opts = {}): ReviewReport {
     if (calibration) issue.calibration = calibration;
   }
   if (issues.some((i) => i.calibration)) {
+    const levelRank = (lvl: ReviewIssue['level']): number => (lvl === 'error' ? 0 : lvl === 'warn' ? 1 : 2);
     issues.sort((a, b) => {
+      const level = levelRank(a.level) - levelRank(b.level);
+      if (level !== 0) return level;
       const pa = a.calibration?.probability ?? -1;
       const pb = b.calibration?.probability ?? -1;
       return pb - pa;

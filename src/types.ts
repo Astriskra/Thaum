@@ -428,12 +428,24 @@ export interface RewriteResult {
 /* ----------------------------------- cache -------------------------------- */
 
 /** A fixed-size LRU. `T` is whatever the caller memoizes. */
+export interface LruStats {
+  hits: number;
+  misses: number;
+  hitRatio: number;
+  evictions: number;
+  size: number;
+  limit: number;
+}
+
 export interface Lru<T = any> {
   get(key: string): T | undefined;
+  /** Inspect without touching recency or frequency counters. */
+  peek?(key: string): T | undefined;
   set(key: string, value: T): T;
   /** Remove one key without disturbing recency of the others. */
   delete(key: string): void;
   clear(): void;
+  stats?(): LruStats;
   readonly size: number;
 }
 
