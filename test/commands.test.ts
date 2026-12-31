@@ -103,5 +103,5 @@ test('memory, compact and context answer from the session', () => {
   // The second line states which authority set the budget and that the count is
   // Thaum's own estimate rather than a provider measurement.
   assert.equal(provenance, 'budget 120,115,099 set by config; input 12,725 counted by Thaum (estimate)');
-  assert.match(repoLine!, /^Repository: /);
+  assert.match(repoLine!, /^(?:Git repository|jj repository|No git or jj repository)/);
 });

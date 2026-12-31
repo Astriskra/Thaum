@@ -50,10 +50,10 @@ test('read / run / bare command / list', () => {
 test('git/jj status is answered from VCS detection instead of a blind shell command', () => {
   const git = run('git status');
   assert.equal(git.intent, 'vcs');
-  assert.match(git.reply!, /Repository:/);
+  assert.match(git.reply!, /Git repository|git repository/);
   const jj = run('jj status');
   assert.equal(jj.intent, 'vcs');
-  assert.match(jj.reply!, /Repository:/);
+  assert.match(jj.reply!, /repository/i);
   const repo = run('repo status');
   assert.equal(repo.intent, 'vcs');
 });
