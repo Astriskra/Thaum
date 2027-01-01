@@ -1426,20 +1426,26 @@ tokenizers, not a billing guarantee.
   `thaum replay` verifies recorded transactions against their own backups — it
   skips move rows (replayed by the source row), binary files, and transactions
   whose ops or backups were not recorded by an older Thaum.
-- `.gitattributes` / `.editorconfig` indent policy, `interdiff`/compose, `Only in`
-  directory diffs, and binary patches via `git apply` are not implemented.
+- `.gitattributes` / `.editorconfig` parsing, audit and in-memory policy
+  application are available read-only through `/v1/config/policy`; `apply`
+  itself does not yet consult those files. `compose`, `interdiff`, `patch-id`
+  and post-image hash prediction are exposed under `/v1/patch/*`; `Only in`
+  directory diffs and binary patches via `git apply` are not implemented.
 - Shell analysis is Bash-only and does not expand globs or variables; anything it
   cannot resolve is reported as `unknown` and refused rather than guessed.
 - Language profiles are lexical, not parsers: heredocs, Rust raw-string hash
   levels and JSX tags are approximated, and `<` / `>` are never counted as
-  brackets. Style inference, symbol tables and an opt-in syntax check are not
-  implemented.
+  brackets. Style inference, full semantic symbol tables and an opt-in syntax
+  check are not implemented; a token-level lexical symbol/import graph is
+  exposed read-only through `/v1/lexical/symbols` and `/v1/lexical/graph`.
 - Metrics are local-only and quantized: tags are a fixed vocabulary, paths and
   contents are never recorded, and `thaum learn` only proposes configuration
   that a human accepts with `--accept`.
-- Symbol tables and cross-file impact analysis, the refactor algebra
-  (`rename` / `extract` / `inline`), interval-algebra `compose` / `interdiff`,
-  and style inference are not implemented.
+- Full semantic symbol tables and cross-file impact analysis, the refactor
+  algebra (`rename` / `extract` / `inline`), and style inference are not
+  implemented. Interval-algebra `compose` / `interdiff`, `patch-id`,
+  journal changelog/diffstat, exact Fisher/McNemar/binomial tests and bounded
+  glob intersection/containment are available as read-only endpoints.
 - Multi-agent edit coordination (per-agent plans, region ownership, merge
   suggestions), external verifier adapters (LSP, `tsc`/`rustc`/`go`, test
   runners) and structural (AST) diff are not implemented. Review stays

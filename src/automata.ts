@@ -85,6 +85,172 @@ function step(nfa: Nfa, states: Set<number>, ch: string): Set<number> {
 
 export const DEFAULT_NFA_BUDGET = 4096;
 
+/** Glob acceptance with a bounded NFA simulation. */
+export function globMatches(pattern: string, input: string, budget: number = DEFAULT_NFA_BUDGET): boolean | 'unknown' {
+  return nfaAccepts(compiledGlob(pattern), String(input ?? ''), budget);
+}
+
+function transitionMatches(ch: TransitionChar, literal: string): boolean {
+  if (ch === 'any') return true;
+  if (ch === 'seg') return literal !== '/';
+  return ch === literal;
+}
+
+function compatibleTransition(a: TransitionChar, b: TransitionChar): boolean {
+  if (a === 'any' || b === 'any') return true;
+  if (a === 'seg' && b === 'seg') return true;
+  if (a === 'seg') return typeof b === 'string' ? b !== '/' : false;
+  if (b === 'seg') return typeof a === 'string' ? a !== '/' : false;
+  return a === b;
+}
+
+/**
+ * Do two glob languages share at least one string? Bounded product search over
+ * the two NFAs; returns 'unknown' when the pair budget is exhausted.
+ */
+export function globIntersects(
+  a: string,
+  b: string,
+  budget: number = DEFAULT_NFA_BUDGET,
+): boolean | 'unknown' {
+  const na = globToNfa(String(a ?? ''));
+  const nb = globToNfa(String(b ?? ''));
+  const limit = Math.max(1, Math.floor(Number(budget) || DEFAULT_NFA_BUDGET));
+  const seen = new Set<string>();
+  const queue: Array<[number, number]> = [[na.start, nb.start]];
+  const key = (x: number, y: number) => `${x},${y}`;
+  seen.add(key(na.start, nb.start));
+  while (queue.length) {
+    const [x, y] = queue.shift()!;
+    if (na.accepts.has(x) && nb.accepts.has(y)) return true;
+    for (const ta of na.transitions[x] ?? []) {
+      for (const tb of nb.transitions[y] ?? []) {
+        if (!compatibleTransition(ta.ch, tb.ch)) continue;
+        const k = key(ta.to, tb.to);
+        if (seen.has(k)) continue;
+        if (seen.size >= limit) return 'unknown';
+        seen.add(k);
+        queue.push([ta.to, tb.to]);
+      }
+    }
+  }
+  return false;
+}
+
+interface Dfa {
+  start: string;
+  accepts: Set<string>;
+  transitions: Map<string, Map<string, string>>;
+}
+
+function alphabetFor(...nfas: Nfa[]): string[] {
+  const literals = new Set<string>();
+  for (const nfa of nfas) {
+    for (const row of nfa.transitions) {
+      for (const tr of row) if (typeof tr.ch === 'string') literals.add(tr.ch);
+    }
+  }
+  const out = [...literals].sort();
+  if (!literals.has('/')) out.push('/');
+  const candidates = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_';
+  let other = '';
+  for (const ch of candidates) if (!literals.has(ch) && ch !== '/') { other = ch; break; }
+  if (!other) other = '\u0001';
+  out.push(other);
+  return out;
+}
+
+function subsetStep(nfa: Nfa, states: readonly number[], literal: string): number[] {
+  const next = new Set<number>();
+  for (const s of states) {
+    for (const tr of nfa.transitions[s] ?? []) {
+      if (transitionMatches(tr.ch, literal)) next.add(tr.to);
+    }
+  }
+  return [...next].sort((a, b) => a - b);
+}
+
+function determinize(nfa: Nfa, alphabet: readonly string[], budget: number): Dfa | null {
+  const key = (states: readonly number[]) => states.join(',');
+  const startStates = [nfa.start];
+  const startKey = key(startStates);
+  const transitions = new Map<string, Map<string, string>>();
+  const accepts = new Set<string>();
+  const queue: number[][] = [startStates];
+  const seen = new Set<string>([startKey]);
+  while (queue.length) {
+    const states = queue.shift()!;
+    const k = key(states);
+    if (states.some((s) => nfa.accepts.has(s))) accepts.add(k);
+    const row = new Map<string, string>();
+    for (const ch of alphabet) {
+      const next = subsetStep(nfa, states, ch);
+      const nk = key(next);
+      row.set(ch, nk);
+      if (next.length && !seen.has(nk)) {
+        if (seen.size >= budget) return null;
+        seen.add(nk);
+        queue.push(next);
+      }
+    }
+    transitions.set(k, row);
+  }
+  return { start: startKey, accepts, transitions };
+}
+
+/**
+ * Language containment: is every string matched by `inner` also matched by
+ * `outer`? Bounded determinization + product search; returns 'unknown' when the
+ * budget is exhausted rather than guessing.
+ */
+export function globContains(
+  outer: string,
+  inner: string,
+  budget: number = DEFAULT_NFA_BUDGET,
+): boolean | 'unknown' {
+  const nOuter = globToNfa(String(outer ?? ''));
+  const nInner = globToNfa(String(inner ?? ''));
+  const limit = Math.max(1, Math.floor(Number(budget) || DEFAULT_NFA_BUDGET));
+  const alphabet = alphabetFor(nOuter, nInner);
+  const dOuter = determinize(nOuter, alphabet, limit);
+  const dInner = determinize(nInner, alphabet, limit);
+  if (!dOuter || !dInner) return 'unknown';
+  const seen = new Set<string>();
+  const queue: Array<[string, string]> = [[dOuter.start, dInner.start]];
+  const key = (a: string, b: string) => `${a}\u0000${b}`;
+  seen.add(key(dOuter.start, dInner.start));
+  while (queue.length) {
+    const [a, b] = queue.shift()!;
+    if (dInner.accepts.has(b) && !dOuter.accepts.has(a)) return false;
+    const rowA = dOuter.transitions.get(a);
+    const rowB = dInner.transitions.get(b);
+    for (const ch of alphabet) {
+      const na = rowA?.get(ch) ?? '';
+      const nb = rowB?.get(ch) ?? '';
+      if (!na || !nb) continue;
+      const k = key(na, nb);
+      if (seen.has(k)) continue;
+      if (seen.size >= limit) return 'unknown';
+      seen.add(k);
+      queue.push([na, nb]);
+    }
+  }
+  return true;
+}
+
+/** Equivalence of two glob languages, bounded and fail-closed. */
+export function globEquivalent(
+  a: string,
+  b: string,
+  budget: number = DEFAULT_NFA_BUDGET,
+): boolean | 'unknown' {
+  const ab = globContains(a, b, budget);
+  if (ab === 'unknown') return 'unknown';
+  const ba = globContains(b, a, budget);
+  if (ba === 'unknown') return 'unknown';
+  return ab && ba;
+}
+
 /**
  * Decide NFA acceptance with a bounded number of explored states. Returns
  * `unknown` when the budget is exhausted (fail closed at callers).

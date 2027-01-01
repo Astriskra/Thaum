@@ -42,6 +42,12 @@ import {
 } from './metrics.js';
 
 import { packageVersion } from './paths.js';
+import { patchId, composeDiffs, interdiff, predictPostImages } from './patch-algebra.js';
+import { journalChangelog, journalDiffstat, journalPathHistory } from './journal-views.js';
+import { globMatches, globIntersects, globContains, globEquivalent } from './automata.js';
+import { exactBinomialTest, fisherExactTest, mcnemarExactTest } from './exact-stats.js';
+import { auditRepoPolicy, applyRepoPolicy } from './repo-config.js';
+import { lexicalSymbolTable, buildImportGraph } from './lexical-graph.js';
 import { buildStateSnapshot } from './state.js';
 import { dashboardHtml } from './ui.js';
 import { cleanDetail, colorEnabled, logText, paint, writeLog } from './voice.js';
@@ -835,7 +841,18 @@ async function handle(
       res.end(body);
       return;
     }
-    if (path === '/' || path === '/v1') {
+    if (path === '/v1/journal/changelog' || path === '/journal/changelog') {
+      return sendJson(res, 200, journalChangelog(rootOf(cfg)), { 'X-Request-Id': requestId });
+    }
+    if (path === '/v1/journal/diffstat' || path === '/journal/diffstat') {
+      return sendJson(res, 200, journalDiffstat(rootOf(cfg)), { 'X-Request-Id': requestId });
+    }
+    if (path === '/v1/journal/path' || path === '/journal/path') {
+      const wanted = url.searchParams.get('path') || '';
+      if (!wanted) return sendError(res, 400, 'Missing query parameter path', 'invalid_request_error', 'path');
+      return sendJson(res, 200, journalPathHistory(rootOf(cfg), wanted), { 'X-Request-Id': requestId });
+    }
+    if (path === '/' || path === '/v1' || path === '/v1/') {
       return sendJson(res, 200, {
         service: 'Thaum',
         version: VERSION,
@@ -845,8 +862,12 @@ async function handle(
         endpoints: [
           'POST /v1/chat/completions', 'POST /v1/responses', 'POST /v1/messages',
           'POST /parse', 'POST /semantic', 'POST /ask', 'POST /causal', 'POST /reverse', 'POST /review', 'POST /review-changes', 'POST /undo', 'POST /feedback',
+          'POST /v1/patch/id', 'POST /v1/patch/compose', 'POST /v1/patch/interdiff', 'POST /v1/patch/post-images',
+          'POST /v1/automata/glob', 'POST /v1/stats/exact', 'POST /v1/config/policy',
+          'POST /v1/lexical/symbols', 'POST /v1/lexical/graph',
           'GET /v1/models', 'GET /v1/models/{id}', 'GET /health', 'GET /healthz',
           'GET /readyz', 'GET /stats', 'GET /state', 'GET /changes', 'GET /ui', 'GET /metrics',
+          'GET /v1/journal/changelog', 'GET /v1/journal/diffstat', 'GET /v1/journal/path',
         ],
         models: MODELS.map((m) => m.id),
       });
@@ -873,6 +894,99 @@ async function handle(
   };
 
   /* --------------------------- debug / utility --------------------------- */
+  if (path === '/v1/patch/id' || path === '/patch/id') {
+    const body = await readJsonBody(req, cfg.maxBody);
+    if (typeof body.diff !== 'string') return sendError(res, 400, 'Missing string field diff', 'invalid_request_error', 'diff');
+    return sendJson(res, 200, patchId(body.diff, { ignoreWhitespace: body.ignoreWhitespace === true }), { 'X-Request-Id': requestId });
+  }
+  if (path === '/v1/patch/compose' || path === '/patch/compose') {
+    const body = await readJsonBody(req, cfg.maxBody);
+    const base = String(body.base ?? body.baseText ?? '');
+    const first = String(body.first ?? body.firstDiff ?? '');
+    const second = String(body.second ?? body.secondDiff ?? '');
+    return sendJson(res, 200, composeDiffs(base, first, second, {
+      path: typeof body.path === 'string' ? body.path : undefined,
+      ignoreWhitespace: body.ignoreWhitespace === true,
+      ...(body.apply && typeof body.apply === 'object' ? { apply: body.apply } : {}),
+    }), { 'X-Request-Id': requestId });
+  }
+  if (path === '/v1/patch/interdiff' || path === '/patch/interdiff') {
+    const body = await readJsonBody(req, cfg.maxBody);
+    const base = String(body.base ?? body.baseText ?? '');
+    const a = String(body.a ?? body.diffA ?? '');
+    const b = String(body.b ?? body.diffB ?? '');
+    return sendJson(res, 200, interdiff(base, a, b, {
+      path: typeof body.path === 'string' ? body.path : undefined,
+      ignoreWhitespace: body.ignoreWhitespace === true,
+      ...(body.apply && typeof body.apply === 'object' ? { apply: body.apply } : {}),
+    }), { 'X-Request-Id': requestId });
+  }
+  if (path === '/v1/patch/post-images' || path === '/patch/post-images') {
+    const body = await readJsonBody(req, cfg.maxBody);
+    const ops = Array.isArray(body.ops) ? body.ops : [];
+    const files = body.files && typeof body.files === 'object' ? body.files : {};
+    return sendJson(res, 200, predictPostImages(ops, files, {
+      includeText: body.includeText === true,
+      ...(body.apply && typeof body.apply === 'object' ? { apply: body.apply } : {}),
+    }), { 'X-Request-Id': requestId });
+  }
+  if (path === '/v1/automata/glob' || path === '/automata/glob') {
+    const body = await readJsonBody(req, cfg.maxBody);
+    const op = String(body.op ?? 'match');
+    const budget = Number.isFinite(Number(body.budget)) ? Number(body.budget) : undefined;
+    if (op === 'match') {
+      if (typeof body.pattern !== 'string' || typeof body.path !== 'string') {
+        return sendError(res, 400, 'match needs string fields pattern and path', 'invalid_request_error');
+      }
+      return sendJson(res, 200, { ok: true, op, pattern: body.pattern, path: body.path, result: globMatches(body.pattern, body.path, budget) }, { 'X-Request-Id': requestId });
+    }
+    const a = String(body.a ?? body.outer ?? body.pattern ?? '');
+    const b = String(body.b ?? body.inner ?? '');
+    if (!a || !b) return sendError(res, 400, 'glob algebra needs two string patterns (a and b)', 'invalid_request_error');
+    let result: boolean | 'unknown';
+    if (op === 'intersects' || op === 'intersect') result = globIntersects(a, b, budget);
+    else if (op === 'contains' || op === 'containment') result = globContains(a, b, budget);
+    else if (op === 'equivalent' || op === 'equals') result = globEquivalent(a, b, budget);
+    else return sendError(res, 400, 'Unknown glob op; use match, intersects, contains or equivalent', 'invalid_request_error', 'op');
+    return sendJson(res, 200, { ok: result !== 'unknown', op, a, b, result }, { 'X-Request-Id': requestId });
+  }
+  if (path === '/v1/stats/exact' || path === '/stats/exact') {
+    const body = await readJsonBody(req, cfg.maxBody);
+    const test = String(body.test ?? '');
+    let result;
+    if (test === 'binomial') {
+      result = exactBinomialTest(Number(body.successes), Number(body.trials), BigInt(body.pNum ?? 1), BigInt(body.pDen ?? 2));
+    } else if (test === 'fisher') {
+      result = fisherExactTest(Number(body.a), Number(body.b), Number(body.c), Number(body.d));
+    } else if (test === 'mcnemar') {
+      result = mcnemarExactTest(Number(body.b), Number(body.c));
+    } else {
+      return sendError(res, 400, 'Unknown exact test; use binomial, fisher or mcnemar', 'invalid_request_error', 'test');
+    }
+    return sendJson(res, 200, result, { 'X-Request-Id': requestId });
+  }
+  if (path === '/v1/config/policy' || path === '/config/policy') {
+    const body = await readJsonBody(req, cfg.maxBody);
+    if (typeof body.path !== 'string' || !body.path) return sendError(res, 400, 'Missing string field path', 'invalid_request_error', 'path');
+    const opts = {
+      ...(typeof body.editorconfig === 'string' ? { editorconfig: body.editorconfig } : {}),
+      ...(typeof body.gitattributes === 'string' ? { gitattributes: body.gitattributes } : {}),
+    };
+    if (body.apply === true) {
+      return sendJson(res, 200, applyRepoPolicy(body.path, String(body.text ?? ''), opts), { 'X-Request-Id': requestId });
+    }
+    return sendJson(res, 200, auditRepoPolicy(body.path, String(body.text ?? ''), opts), { 'X-Request-Id': requestId });
+  }
+  if (path === '/v1/lexical/symbols' || path === '/lexical/symbols') {
+    const body = await readJsonBody(req, cfg.maxBody);
+    if (typeof body.path !== 'string') return sendError(res, 400, 'Missing string field path', 'invalid_request_error', 'path');
+    return sendJson(res, 200, lexicalSymbolTable(body.path, String(body.text ?? ''), { maxTokens: Number(body.maxTokens) || undefined }), { 'X-Request-Id': requestId });
+  }
+  if (path === '/v1/lexical/graph' || path === '/lexical/graph') {
+    const body = await readJsonBody(req, cfg.maxBody);
+    const files = body.files && typeof body.files === 'object' && !Array.isArray(body.files) ? body.files : {};
+    return sendJson(res, 200, buildImportGraph(files, { maxFiles: Number(body.maxFiles) || undefined }), { 'X-Request-Id': requestId });
+  }
   if (path === '/parse' || path === '/v1/parse') {
     const body = await readJsonBody(req, cfg.maxBody);
     const norm = normalizeText(body.text || '', reqCfg);
