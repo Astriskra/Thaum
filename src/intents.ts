@@ -610,10 +610,10 @@ function parseReuseIntent(text: string): IntentResult | null {
   let target: string | null = null;
   for (const re of REUSE_TARGET_RES) {
     const m = re.exec(trimmed);
-    if (m) { target = unquote(m[2] ?? m[1]); if (target) break; }
+    if (m) { target = unquotePath(m[2] ?? m[1]); if (target) break; }
   }
   if (!target && !REUSE_NO_TARGET_RES.some((re) => re.test(trimmed))) return null;
-  const prev = lastApplied() || lastConfirmed();
+  const prev = lastConfirmed();
   const ops = prev ? undoTargets(prev).ops : [];
   const hunks: Hunk[] = [];
   for (const op of ops) {
@@ -668,6 +668,22 @@ function unquote(s: unknown): string {
   return t;
 }
 
+function isQuoted(s: string): boolean {
+  const t = s.trim();
+  return t.length >= 2 && (t[0] === '"' || t[0] === "'" || t[0] === '`') && t[t.length - 1] === t[0];
+}
+
+function stripTerminalPunct(s: string): string {
+  return s.replace(/[.,;:!?。！？]$/, '');
+}
+
+/** Unquote a path and strip sentence punctuation only when it was unquoted. */
+function unquotePath(s: unknown): string {
+  const t = String(s ?? '').trim();
+  if (isQuoted(t)) return unquote(t);
+  return stripTerminalPunct(unquote(t));
+}
+
 function linesOf(s: unknown): string[] {
   return String(s).split('\n');
 }
@@ -692,13 +708,13 @@ function takeQuoted(s: unknown): { value: string; rest: string } | null {
 }
 
 // "everywhere", "across the repo", "in all files" … the whole repository.
-const REPO_SCOPE = /\s+(?:everywhere|globally|repo-wide|across\s+(?:the\s+)?(?:repo(?:sitory)?|project|codebase)|throughout\s+(?:the\s+)?(?:repo(?:sitory)?|project|codebase)|in\s+(?:the\s+)?(?:whole\s+|entire\s+)?(?:repo(?:sitory)?|project|codebase)|in\s+all\s+files)\s*$/i;
+const REPO_SCOPE = /\s+(?:everywhere|globally|repo-wide|across\s+(?:the\s+)?(?:repo(?:sitory)?|project|codebase)|throughout\s+(?:the\s+)?(?:repo(?:sitory)?|project|codebase)|in\s+(?:the\s+)?(?:whole\s+|entire\s+)?(?:repo(?:sitory)?|project|codebase)|in\s+all\s+files)\s*[.,;:!?。！？]?\s*$/i;
 
 // " in src/a.js", " in the file src/a.js", " in src/", " in **/*.ts"
 const TARGET = /\s+in\s+(?:the\s+)?(?:(?:file|files|dir(?:ectory)?|folder|path)\s+)?([`"']?[^\s`"']+[`"']?)\s*$/i;
 
 // " in function parseIntent", " in class Foo"
-const SYMBOL_SCOPE = /\s+in\s+(?:the\s+)?(function|class|method|interface|type|enum|namespace|const|let|var)\s+([A-Za-z_$][\w$]*)\s*$/i;
+const SYMBOL_SCOPE = /\s+in\s+(?:the\s+)?(function|class|method|interface|type|enum|namespace|const|let|var)\s+([A-Za-z_$][\w$]*)\s*[.,;:!?。！？]?\s*$/i;
 
 /**
  * Split the trailing " in <target>" / " in function <name>" / " everywhere"
@@ -719,7 +735,7 @@ function splitScope(s: unknown): {
     };
   }
   const m = TARGET.exec(text);
-  if (m) return { text: text.slice(0, m.index), target: unquote(m[1]), repo: false };
+  if (m) return { text: text.slice(0, m.index), target: unquotePath(m[1]), repo: false };
   return { text, target: '', repo: false };
 }
 
@@ -749,12 +765,12 @@ function parseAppendIntent(_text: string, first: string, rest: string): IntentRe
 
   const targetFrom = (tail: string): string | null => {
     const m = /^to\s+(?:the\s+)?(?:file\s+)?([`"']?)([^\s`"']+)\1\s*$/i.exec(tail.trim());
-    return m ? (m[2] ?? null) : null;
+    return m ? unquotePath(m[2] ?? null) : null;
   };
   const parsePathHead = (text: string): { path: string; tail: string } | null => {
     const m = /^(?:to\s+|(?:the\s+)?file\s+)?([`"']?)([^\s`"']+)\1(?:\s+([\s\S]*))?$/i.exec(text);
     if (!m) return null;
-    return { path: m[2] ?? '', tail: (m[3] || '').trim() };
+    return { path: unquotePath(m[2] ?? ''), tail: (m[3] || '').trim() };
   };
 
   // Form A: append <quoted text> to <path>
@@ -782,7 +798,7 @@ function parseAppendIntent(_text: string, first: string, rest: string): IntentRe
   if (!path) {
     const m = /^(?:.*?)\s+to\s+(?:the\s+)?(?:file\s+)?([`"']?)([^\s`"']+)\1\s*$/i.exec(body);
     if (m) {
-      path = m[2] ?? null;
+      path = unquotePath(m[2] ?? null);
       content = body.slice(0, m.index).trim();
     }
   }
@@ -852,8 +868,8 @@ function parseSearchIntent(first: string): IntentResult | null {
     if (tail) {
       const inM = /\bin\s+(?:the\s+)?(?:file|files|dir(?:ectory)?|folder|path)?\s*(?:matching\s+)?([`"']?)([^\s`"']+)\1/i.exec(tail);
       const incM = /\binclude\s+(?:files?\s+)?(?:matching\s+)?([`"']?)([^\s`"']+)\1/i.exec(tail);
-      const target = inM ? unquote(inM[2]) : incM ? unquote(incM[2]) : '';
-      const include = incM ? unquote(incM[2]) : '';
+      const target = inM ? unquotePath(inM[2]) : incM ? unquotePath(incM[2]) : '';
+      const include = incM ? unquotePath(incM[2]) : '';
       if (target) {
         if (GLOB_CHARS.test(target)) values.include = target;
         else values.path = target;
@@ -895,7 +911,12 @@ function parseSearchIntent(first: string): IntentResult | null {
  * match.
  */
 export function parseReplace(text: unknown, base: string = process.cwd()): IntentResult | null {
-  const head = /^(?:please\s+)?(?:replace|substitute|swap|change)\s+([\s\S]+)$/i.exec(stripHarnessRef(text).trim());
+  const stripped = stripHarnessRef(text).trim();
+  const firstLine = stripped.split('\n')[0] ?? '';
+  const quoteAfterVerb = /(?:with|to|by|->|=>|→|—>)\s*["'`]/.test(firstLine);
+  const multilineQuoted = quoteAfterVerb && /["'`]/.test(stripped.slice(firstLine.length));
+  const source = multilineQuoted ? stripped : firstLine;
+  const head = /^(?:please\s+)?(?:replace|substitute|swap|change)\s+([\s\S]+)$/i.exec(source);
   if (!head) return null;
   let body = head[1].trim();
 
@@ -1022,6 +1043,14 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   const embedded = /^(?:(?:sorry|apologies|oh|ah|wow|whoa|huh|ok|okay|lol|wait|oh\s+no|yikes|nice|cool|really|seriously|卧槽|啊|哦|嗯|草|等等|好的|明白|抱歉|对不起|不好意思)\s*[,，、]\s*)(?:(?:and\s+)?(?:also|now|but|then|please)\s+)?(.+)$/iu.exec(text);
   if (embedded && embedded[1] && embedded[1].trim() && !parseReaction(embedded[1])) {
     return parseIntent(embedded[1].trim(), opts);
+  }
+
+  // "can you read src/a.ts?" is a command, not a prose question. Strip a
+  // polite prefix only when the remainder begins with a known command verb.
+  const polite = /^(?:please\s+)?(?:can|could|would|will)\s+you\s+(?:please\s+)?(.+)$/i.exec(text.trim());
+  const politeCommandStart = /^(?:read|show|open|cat|display|view|create|add|make|write|delete|remove|rm|unlink|rename|move|replace|substitute|swap|change|apply|reuse|repeat|run|execute|exec|shell|grep|search|find|list|glob|ls|append|todo|plan|undo|revert|fetch|web\s*search|calc)\b/i;
+  if (polite && polite[1] && politeCommandStart.test(polite[1].trim())) {
+    return parseIntent(polite[1].trim(), opts);
   }
 
   let m;
@@ -1424,7 +1453,7 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
     let content = inline || rest;
     if (content && !content.endsWith('\n')) content += '\n';
     return {
-      ops: [{ kind: 'add', path: m[2], content }],
+      ops: [{ kind: 'add', path: unquotePath(m[2]), content }],
       directTool: null,
       reply: null,
       intent: 'create-file',
@@ -1438,13 +1467,13 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   // delete file <path>
   m = /^(?:please\s+)?(?:delete|remove|rm|unlink)\s+(?:the\s+)?(?:file\s+)?([`"']?)([^\s`"']+)\1\b/i.exec(first);
   if (m) {
-    return { ops: [{ kind: 'delete', path: m[2] }], directTool: null, reply: null, intent: 'delete-file' };
+    return { ops: [{ kind: 'delete', path: unquotePath(m[2]) }], directTool: null, reply: null, intent: 'delete-file' };
   }
 
   // rename/move <from> to <to>
   m = /^(?:please\s+)?(?:rename|move)\s+([`"']?)([^\s`"']+)\1\s+(?:to|as|->|into)\s+([`"']?)([^\s`"']+)\3\b/i.exec(first);
   if (m) {
-    return { ops: [{ kind: 'move', from: m[2], to: m[4] }], directTool: null, reply: null, intent: 'move-file' };
+    return { ops: [{ kind: 'move', from: unquotePath(m[2]), to: unquotePath(m[4]) }], directTool: null, reply: null, intent: 'move-file' };
   }
 
   // reuse the previous edit on another file: "apply the same edit to src/b.ts"
@@ -1453,13 +1482,17 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
 
   // replace [all] "old" with "new" [in <path|dir|glob>|everywhere]
   const replaceRoot = projectRootOf(opts);
-  if (!replaceRoot) return noProjectRoot();
-  const replaced = parseReplace(text, replaceRoot);
+  const replaced = replaceRoot ? parseReplace(text, replaceRoot) : null;
   if (replaced) return replaced;
+  // Only a replace command needs the repository root; calc, read, fetch, todo
+  // and the rest of the router work without one.
+  if (!replaceRoot && /^(?:please\s+)?(?:replace|substitute|swap|change)\b/i.test(first.trim())) {
+    return noProjectRoot();
+  }
 
   // fetch URL / web search — emitted as the harness's own webfetch/websearch
   // tool when it provides one.
-  m = /^(?:please\s+)?(?:fetch|open|get|download)\s+(?:the\s+)?(?:url\s+)?(https?:\/\/\S+?)(?:\s+as\s+(markdown|text|html))?[.!?]?$/i.exec(first);
+  m = /^(?:please\s+)?(?:fetch|open|get|download)\s+(?:the\s+)?(?:url\s+)?(https?:\/\/\S+?)(?:\s+as\s+(markdown|text|html))?\s*$/i.exec(first);
   if (m) {
     return {
       ops: [],
@@ -1476,12 +1509,13 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   // todo / plan: a harness todowrite call for multi-step tracking.
   // A bare `todo` (or `todo help`) teaches the syntax instead of failing.
   const todoText = first.trim();
-  const todoBare = /^(?:please\s+)?(?:todo|todos|plan|tasks?)(?:\s+(?:help|guide|usage|how|syntax))?[?.!。！？]*$/i.test(todoText)
-    || /^(?:(?:怎么|如何|怎样)(?:用|使用)?(?:todo|待办|计划)(?:功能)?|(?:todo|待办)(?:用法|说明|指南))[?.!。！？]*$/iu.test(todoText);
+  const todoBare = (!rest.trim()) && (
+    /^(?:please\s+)?(?:todo|todos|plan|tasks?)(?:\s+(?:help|guide|usage|how|syntax))?[?.!。！？]*$/i.test(todoText)
+    || /^(?:(?:怎么|如何|怎样)(?:用|使用)?(?:todo|待办|计划)(?:功能)?|(?:todo|待办)(?:用法|说明|指南))[?.!。！？]*$/iu.test(todoText));
   if (todoBare) {
     return { ops: [], directTool: null, reply: TODO_GUIDE, intent: 'todo-help' };
   }
-  m = /^(?:please\s+)?(?:todo|todos|plan|tasks?)\s*[:\-]?\s*([\s\S]+)$/i.exec(first);
+  m = /^(?:please\s+)?(?:todo|todos|plan|tasks?)\s*[:\-]?\s*([\s\S]+)$/i.exec(text.trim());
   if (m) {
     const list = m[1];
     const splitRe = /^\s*\d+[.)]\s+/.test(list)
@@ -1509,7 +1543,7 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   // read / show / open <path> [lines A-B]
   m = /^(?:please\s+)?(?:read|show|open|cat|display|view)\s+(?:me\s+)?(?:the\s+)?(?:file\s+)?([`"']?)([^\s`"']+)\1(?:\s+(.*))?$/i.exec(first.trim());
   if (m) {
-    const values: Record<string, unknown> = { path: m[2] };
+    const values: Record<string, unknown> = { path: unquotePath(m[2]) };
     const range = parseReadRange(m[3] || '');
     if (range) Object.assign(values, range);
     return { ops: [], directTool: { kind: 'read', values }, reply: null, intent: 'read-file' };
@@ -1518,9 +1552,12 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   // directory listing (ls / list directory) vs glob pattern (list <glob>)
   m = /^(?:please\s+)?(?:ls|list\s+dir(?:ectory)?|list\s+directory)\b(?:\s+([`"']?)([^\s`"']+)\1)?\s*$/i.exec(first);
   if (m) {
+    let listed = m[2] || '.';
+    if (!m[1] && listed.startsWith('-')) listed = '.';
+    else listed = unquotePath(listed);
     return {
       ops: [],
-      directTool: { kind: 'list', values: { path: m[2] || '.' } },
+      directTool: { kind: 'list', values: { path: listed } },
       reply: null,
       intent: 'list',
     };

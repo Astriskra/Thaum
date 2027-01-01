@@ -115,6 +115,18 @@ const HAN_QUESTION_RE = /(?:什么|为什么|怎么|如何|哪(?:里|个|些)?|�
 export function isChineseProse(input: unknown): boolean {
   const prose = proseOnly(input);
   if (!prose) return false;
+  // An English command invocation (read 文档.md, create 文件.txt, etc.) is a
+  // command with a Chinese path argument, not Chinese prose.
+  const leadingWord = /^\s*([A-Za-z]+)\b/.exec(prose)?.[1]?.toLowerCase() ?? '';
+  const ENGLISH_COMMANDS = new Set([
+    'read', 'show', 'open', 'cat', 'display', 'view', 'create', 'add', 'make', 'write',
+    'delete', 'remove', 'rm', 'unlink', 'rename', 'move', 'replace', 'substitute', 'swap',
+    'change', 'apply', 'reuse', 'repeat', 'run', 'execute', 'exec', 'shell', 'grep',
+    'search', 'find', 'list', 'glob', 'ls', 'append', 'todo', 'todos', 'plan', 'tasks',
+    'undo', 'revert', 'fetch', 'web', 'calc', 'help', 'parse', 'review', 'normalize',
+    'recover', 'audit', 'tokei', 'bat',
+  ]);
+  if (leadingWord && ENGLISH_COMMANDS.has(leadingWord)) return false;
   const han = (prose.match(HAN_RE) || []).length;
   if (!han) return false;
   const latin = (prose.match(ASCII_WORD_RE) || []).length;

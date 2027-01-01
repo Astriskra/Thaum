@@ -15,7 +15,8 @@ export interface InputClassValue {
   reason: string;
 }
 
-const PATCH_MARKER_RE = /(?:^|\n)[ \t]*(?:diff --git[ \t]|---[ \t]|\+\+\+[ \t]|@@[ \t@]|\*\*\* (?:Begin Patch|Update File|Add File|Delete File|End Patch))/;
+const PATCH_MARKER_RE = /(?:^|\n)[ \t]*(?:diff --git[ \t]|\+\+\+[ \t]|@@[ \t@]|\*\*\* (?:Begin Patch|Update File|Add File|Delete File|Move to:|End Patch))/;
+const PATCH_HEADER_RE = /(?:^|\n)[ \t]*--- (?:[ab]\/|dev\/null|\S+\.[A-Za-z0-9]+|\S+\/\S+)[ \t]*(?:\n|$)/;
 const QUESTION_START_RE = /^(?:who|what|where|when|why|which|how|is|are|was|were|do|does|did|can|could|should|would|will|has|have|may)\b/i;
 const QUESTION_TAIL_RE = /(?:[?？]\s*$|(?:吗|呢|什么|哪个|哪里|为什么|怎么|是否)[?？]?\s*$)/u;
 
@@ -33,6 +34,9 @@ export function classifyInput(input: unknown): Claim<InputClassValue> {
   const text = stripHarnessRef(raw).trim();
   if (!text) return claimOf('noop', raw, 'empty', 'empty or whitespace-only input', 'nothing remains after stripping harness refs and whitespace');
   if (PATCH_MARKER_RE.test(text)) return claimOf('patch', raw, 'diff-syntax', 'diff or patch syntax', 'line begins with unified/git/patch markers');
+  if (PATCH_HEADER_RE.test(text) && /(?:^|\n)[ \t]*\+\+\+[ \t]/.test(text)) {
+    return claimOf('patch', raw, 'diff-syntax', 'diff or patch syntax', 'unified diff ---/+++ header pair');
+  }
   if (isGreeting(text)) return claimOf('greeting', raw, 'greeting-grammar', 'greeting form', 'whole message matches the greeting grammar');
   const reaction = parseReaction(text);
   if (reaction) {

@@ -45,7 +45,11 @@ const SAFE = /^[a-z0-9_:.+-]{1,40}$/;
  */
 export const FIXED_AUDIT_COUNTERS = [
   'journal.head_recovered',
+  'journal.head_reconciled',
+  'journal.head_reconciled_after_append',
+  'journal.head_reconciled_after_rotate',
   'journal.torn_tail_dropped',
+  'history.load_failed',
   'drift.explained',
   'drift.ratio',
   'scope.resolved',

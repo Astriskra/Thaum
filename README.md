@@ -79,7 +79,7 @@ npm start           # build + serve on http://127.0.0.1:44088/v1
 # [symbolic] Thaum 1.5.0 listening on http://127.0.0.1:44088/v1
 
 curl http://127.0.0.1:44088/health
-npm test            # builds, then 516 node:test tests against dist/
+npm test            # builds, then runs the node:test suite against dist/ (the runner prints the count)
 npm run typecheck:strict   # the typed core, with `strict` on
 npm run demo        # offline parse + token accounting demo
 bash examples/requests.sh
@@ -333,7 +333,7 @@ Every response also carries the numbers a TUI draws in its footer:
 | `X-Symbolic-Context-Source` / `-Accuracy` / `-Advertised` | where the budget came from, how the count was obtained, and the provider's own claim |
 | `X-Symbolic-Max-Output` | the output budget |
 | `X-Symbolic-Variant` | which effort dial produced the answer |
-| `X-Symbolic-In-Tokens` / `-Out-Tokens` | measured tokens (cl100k_base when vendored, else chars/4) |
+| `X-Symbolic-In-Tokens` / `-Out-Tokens` | measured tokens (cl100k_base by default; chars/4 only when `tokenizer: "off"` or the encoder cannot load) |
 | `X-Symbolic-Ops`, `-Format`, `-Phase`, `-Strategy`, `-Cache`, `-Warnings`, `-Warning-Details`, `-Receipts` | what the engine did; `-Phase` is the explicit lifecycle phase (`plan`, `ask`, `verify`, `repair`, `settle`, `intent`, `undo`, …) |
 
 The hidden state machines are visible too: `GET /state` returns one snapshot of
@@ -544,7 +544,7 @@ counts towards `Applied N change(s)`.
 | `context` / `status` | this conversation's token budget plus the detected repository state (Git/jj branch, dirty count) |
 | `explain this code`, `why …?` | honest "I'm not a reasoning model" text |
 | `read /tmp/p.diff and apply the patch from the output` | waits for the tool result, then applies the diff it contains |
-| `apply` / `go ahead` with the diff in an earlier turn | finds it (user message or assistant fenced block) and applies it |
+| `apply` / `go ahead` with the diff in an earlier turn | finds the earlier user diff or assistant fenced block via history recall in `src/respond.ts`, records its provenance, and emits the edit calls |
 
 Anything ambiguous gets a compact clarification — never invented code.
 
@@ -702,7 +702,8 @@ guessing — which is what this service used to do.
 Now it reports all of it:
 
 - `usage.prompt_tokens` / `completion_tokens` are measured per turn
-  (cl100k_base when vendored, chars/4 otherwise), not zero;
+  (cl100k_base by default; chars/4 only when the tokenizer is disabled or the
+  encoder cannot load), not zero;
 - `GET /v1/models` returns `limit: {context, output}` and
   `capabilities.reasoning.effort`, the same shape a catalog entry uses;
 - `POST /v1/context` answers "how full is this conversation" without a model
@@ -842,14 +843,17 @@ caller can check that no edit rests on an ambiguous or stale anchor.
 
 ### Proof-carrying certificates
 
-Borrowing the proof-carrying-code idea (and its 2025 neuro-symbolic form), every
-emitted plan also carries **patch certificates** in `meta.certificates`, with the
-plan digest in `X-Symbolic-Certificate-Digest` and the count in
-`X-Symbolic-Certificates`. One certificate per operation binds:
+Taking conceptual inspiration from proof-carrying code, every emitted plan also
+carries **patch certificates** in `meta.certificates`, with the plan digest in
+`X-Symbolic-Certificate-Digest` and the count in
+`X-Symbolic-Certificates`. This is a local deterministic mechanism (sha256 over
+the patch facts), not the proof system from any cited paper. One certificate per
+operation binds:
 
 - the target path and operation kind;
 - the **edit rule** of each hunk — `insert`, `delete`, `replace`, `mixed` or `noop`
-  (the explicit edit-rule taxonomy from EditLord/ICML 2025 and PATCH/TOSEM 2025);
+  (a deterministic local heuristic taxonomy; the cited EditLord/PATCH work is
+  LLM-centric related work, not the source of this classifier);
 - the `sha256` of the exact `oldString` and `newString` the harness will receive;
 - the **anchor proof**: tier, whether uniqueness was proved against the read bytes,
   context pad, and drift from the `@@` prior — or `null` when no proof exists.
@@ -863,12 +867,12 @@ narration come from one source.
 
 ### Research map
 
-| Mechanism | Research basis | Where it lands |
+| Mechanism | Related work (precise scope) | Where it lands |
 | --- | --- | --- |
-| Proof-carrying patch certificates | Proof-Carrying Neuro-Symbolic Code (arXiv:2504.12031, 2025); proof-carrying code | `src/certificate.ts`, `meta.certificates`, `X-Symbolic-Certificate-*` |
-| Scope-aware anchor context | Holloway & Elenberg, *On the Role of Context Granularity in LLM-Driven Program Repair* (NeurIPS 2024 workshop) | `reanchorHunk` scope phase in `src/anchors.ts` |
-| Explicit edit-rule taxonomy | EditLord (ICML 2025); PATCH (TOSEM 2025) | `classifyEditRule` in `src/certificate.ts`, certificate narration |
-| Harness feedback as symbolic ground truth | Maddila, *Agentic Program Repair from Test Failures at Scale* (arXiv:2507.18755, 2025): static/test feedback raised solve rate 28.5% → 42.3% | `src/feedback.ts` + repair flow in `src/respond.ts` |
+| Proof-carrying patch certificates | Proof-Carrying Neuro-Symbolic Code (arXiv:2504.12031, 2025) is an invited conceptual paper on proof-carrying neuro-symbolic code; this repository implements a deterministic sha256 over patch facts, not that paper's scheme | `src/certificate.ts`, `meta.certificates`, `X-Symbolic-Certificate-*` |
+| Scope-aware anchor context | Holloway & Elenberg, *On the Role of Context Granularity in LLM-Driven Program Repair* (NeurIPS 2024 workshop) studies context granularity for LLM APR; our scope-aware growth is deterministic and not benchmarked on those APR tasks | `reanchorHunk` scope phase in `src/anchors.ts` |
+| Explicit edit-rule taxonomy | EditLord (ICML 2025) is an LM-based rule learner and PATCH (TOSEM 2025) is LLM-centric; `classifyEditRule` is a deterministic local heuristic, not derived from either system | `classifyEditRule` in `src/certificate.ts`, certificate narration |
+| Harness feedback as symbolic ground truth | Maddila, *Agentic Program Repair from Test Failures at Scale* (arXiv:2507.18755, 2025) is an LLM repair agent; we use direct harness verdicts as symbolic evidence and make no claim to reproduce that paper's solve-rate numbers | `src/feedback.ts` + repair flow in `src/respond.ts` |
 
 ## How tool calls are chosen
 
@@ -1326,9 +1330,10 @@ Response headers expose what happened: `X-Request-Id`, `X-Symbolic-Duration-Ms`,
 count) and `Server-Timing: thaum;dur=…`. `GET /stats`
 aggregates them and includes the metrics summary; `GET /metrics` exposes
 Prometheus counters; `POST /feedback` (or `X-Symbolic-Feedback: ok|bad`) tags
-the last response. Token counts are
-**approximations** (`chars / 4`), not tokenizer output — they exist to show the
-input/output ratio, not to bill anything.
+the last response. Token counts use the vendored cl100k_base encoder by default
+(and `chars / 4` only when `tokenizer: "off"` or the encoder cannot load); they
+are measurements of this engine's text and an estimate for non-OpenAI
+tokenizers, not a billing guarantee.
 
 ---
 
@@ -1363,8 +1368,11 @@ input/output ratio, not to bill anything.
 
 - Semantic understanding is a deterministic structured layer (`SemanticFrame`,
   references, constraints, evidence), not a learned parser or AMR graph; it does
-  not generate code or resolve merge conflicts. Hypothesised intents such as
-  `reuse-previous-edit` are labelled as such and do not silently edit files.
+  not generate code or resolve merge conflicts. `reuse-previous-edit` copies the
+  hunks of the most recent **confirmed** patch to a named target and emits a real
+  edit tool call; planned/failed patches are never reused, and the re-anchored
+  target must contain the expected old text (otherwise it reports a stale anchor),
+  so it does not silently edit files without a plan.
 - Dialogue state is in-memory and bounded per session; it is not a durable
   cross-restart conversation store. VCS status uses the `git`/`jj` CLIs when
   runnable and degrades to filesystem facts (marker, branch from HEAD) otherwise.
@@ -1464,7 +1472,7 @@ src/
   server.ts        HTTP + SSE + metrics + persistence
   cli.ts           thaum CLI
   mcp.ts           MCP stdio server
-test/              516 node:test tests (run against dist/)
+test/              node:test regression suite (run against dist/; runner prints the count)
 examples/          opencode configs, sample diffs, curl smoke test
 scripts/demo.ts    offline parse + token demo
 dist/              the build output (what bin/ and npm start run)

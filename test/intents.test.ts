@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseIntent, isGreeting, greetingStreak, canonicalPongReply, GREETING_LADDER, GREETING_CAP, shellVerdict } from '../src/intents.js';
 import { resetPending } from '../src/pending.js';
-import { resetHistory, rememberApplied } from '../src/history.js';
+import { resetHistory, rememberApplied, confirmApplied } from '../src/history.js';
 import { setUndoneGreeting, takeUndoneGreeting, clearUndoneGreeting, clearSessions, resetSessions } from '../src/sessions.js';
 import { config } from '../src/config.js';
 import { normalizeText } from '../src/normalize.js';
@@ -526,6 +526,7 @@ test('reuse the previous edit on another file', () => {
     path: 'src/a.ts',
     hunks: [{ changes: [{ type: 'del', text: 'old' }, { type: 'add', text: 'new' }], header: null, startOld: null, startNew: null }],
   }]);
+  confirmApplied('replace "old" with "new" in src/a.ts');
   const en = run('apply the same edit to src/b.ts');
   assert.equal(en.intent, 'reuse-previous-edit');
   const op = en.ops[0]!;

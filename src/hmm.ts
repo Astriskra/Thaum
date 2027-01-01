@@ -102,6 +102,9 @@ export function hmmForward(model: HmmModel, observations: readonly string[]): Fi
   const valid = validateHmm(model);
   if (!valid.ok) return { ok: false, reason: valid.reason };
   const states = [...model.states];
+  if (observations.length > 10_000) {
+    return { ok: false, reason: `observation sequence is too long (${observations.length} > 10000); refusing unbounded exact inference` };
+  }
   let alpha: Record<string, Rational> = {};
   for (const s of states) alpha[s] = rowProb(model.initial[s])!;
   const steps: HmmStep[] = [];
@@ -139,7 +142,7 @@ export function hmmForward(model: HmmModel, observations: readonly string[]): Fi
     if (!norm) return { ok: false, reason: `observations have zero probability at step ${t + 1} (${obs})` };
     sequenceProbability = mulR(sequenceProbability, norm.total);
     alpha = {};
-    for (const s of states) alpha[s] = next[s] ?? rat(0n, 1n);
+    for (const s of states) alpha[s] = divR(next[s] ?? rat(0n, 1n), norm.total);
     // Store the normalised filtering posterior for this step.
     const stepDist: Record<string, DistributionEntry> = {};
     for (const s of states) stepDist[s] = norm.dist[s]!;
@@ -245,6 +248,9 @@ export function hmmViterbi(model: HmmModel, observations: readonly string[]): Vi
   const valid = validateHmm(model);
   if (!valid.ok) return { ok: false, reason: valid.reason };
   const states = [...model.states];
+  if (observations.length > 10_000) {
+    return { ok: false, reason: `observation sequence is too long (${observations.length} > 10000); refusing unbounded exact inference` };
+  }
   if (!observations.length) {
     let bestP = rat(0n, 1n);
     for (const s of states) {
@@ -255,9 +261,15 @@ export function hmmViterbi(model: HmmModel, observations: readonly string[]): Vi
   }
   let delta: Record<string, Rational> = {};
   let psi: Array<Record<string, string>> = [];
+  let scale = rat(1n, 1n);
   const obs0 = observations[0]!;
   if (!model.observations.includes(obs0)) return { ok: false, reason: `observation "${obs0}" is not in the HMM emission vocabulary` };
   for (const s of states) delta[s] = mulR(rowProb(model.initial[s])!, rowProb(model.emission[s]?.[obs0] ?? 0)!);
+  const firstNorm = normalized(delta, states);
+  if (!firstNorm) return { ok: false, reason: 'no positive-probability Viterbi path exists' };
+  scale = mulR(scale, firstNorm.total);
+  delta = {};
+  for (const s of states) delta[s] = firstNorm.dist[s]!.p;
   for (let t = 1; t < observations.length; t += 1) {
     const obs = observations[t]!;
     if (!model.observations.includes(obs)) return { ok: false, reason: `observation "${obs}" is not in the HMM emission vocabulary` };
@@ -273,16 +285,21 @@ export function hmmViterbi(model: HmmModel, observations: readonly string[]): Vi
       nextDelta[to] = mulR(bestVal ?? rat(0n, 1n), rowProb(model.emission[to]?.[obs] ?? 0)!);
       back[to] = bestPrev ?? states[0]!;
     }
-    delta = nextDelta;
+    const stepNorm = normalized(nextDelta, states);
+    if (!stepNorm) return { ok: false, reason: 'no positive-probability Viterbi path exists' };
+    scale = mulR(scale, stepNorm.total);
+    delta = {};
+    for (const s of states) delta[s] = stepNorm.dist[s]!.p;
     psi.push(back);
   }
   let bestLast: string | null = null;
-  let bestProb: Rational | null = null;
+  let bestProbNorm: Rational | null = null;
   for (const s of states) {
     const p = delta[s] ?? rat(0n, 1n);
-    if (!bestProb || cmpR(p, bestProb) > 0) { bestProb = p; bestLast = s; }
+    if (!bestProbNorm || cmpR(p, bestProbNorm) > 0) { bestProbNorm = p; bestLast = s; }
   }
-  if (!bestProb || bestProb.num <= 0n) return { ok: false, reason: 'no positive-probability Viterbi path exists' };
+  if (!bestProbNorm || bestProbNorm.num <= 0n) return { ok: false, reason: 'no positive-probability Viterbi path exists' };
+  const bestProb = mulR(scale, bestProbNorm);
   const path: string[] = new Array(observations.length);
   path[observations.length - 1] = bestLast!;
   for (let t = observations.length - 2; t >= 0; t -= 1) {
@@ -351,13 +368,24 @@ export function hmmStep(
   if (!valid.ok) return { ok: false, reason: valid.reason };
   if (!model.observations.includes(observation)) return { ok: false, reason: `observation "${observation}" is not in the HMM emission vocabulary` };
   const states = [...model.states];
+  for (const key of Object.keys(prior)) {
+    if (!states.includes(key)) return { ok: false, reason: `unknown state ${key} in prior` };
+  }
+  let priorTotal = rat(0n, 1n);
+  for (const s of states) {
+    const pri = rowProb(prior[s] ?? 0);
+    if (!pri) return { ok: false, reason: `invalid prior probability for ${s}` };
+    priorTotal = addR(priorTotal, pri);
+  }
+  if (cmpR(priorTotal, rat(1n, 1n)) !== 0) {
+    return { ok: false, reason: `prior distribution sums to ${priorTotal.num}/${priorTotal.den} (${formatRational(priorTotal, 6)}), expected 1` };
+  }
   const predicted: Record<string, Rational> = {};
   for (const to of states) {
     let v = rat(0n, 1n);
     for (const from of states) {
       const pri = rowProb(prior[from] ?? 0);
-      if (!pri) return { ok: false, reason: `invalid prior probability for ${from}` };
-      v = addR(v, mulR(pri, rowProb(model.transition[from]?.[to] ?? 0)!));
+      v = addR(v, mulR(pri!, rowProb(model.transition[from]?.[to] ?? 0)!));
     }
     predicted[to] = v;
   }

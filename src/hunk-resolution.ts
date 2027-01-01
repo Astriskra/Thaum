@@ -150,14 +150,32 @@ export function appendRewrite(text: string, hunk: Hunk): Rewrite | null {
   const lines = text.split('\n');
   const trailing = lines.length > 1 && lines[lines.length - 1] === '';
   const body = trailing ? lines.slice(0, -1) : lines;
-  const last = body.length ? body[body.length - 1] : '';
-  if (!last) {
+  // Prefer the last non-empty line as the anchor: an empty oldString is unsafe
+  // unless the consumer honours `append` and the patch-tool path is used.
+  let anchorIndex = -1;
+  for (let i = body.length - 1; i >= 0; i -= 1) {
+    if (body[i] && body[i]!.length > 0) { anchorIndex = i; break; }
+  }
+  if (anchorIndex < 0) {
     return { changes: add.map((t) => ({ type: 'add', text: t } as Change)), old: '', new: add.join('\n'), expanded: false, unique: true, append: true };
   }
+  const last = body[anchorIndex]!;
+  // Context lines between the anchor and EOF preserve blank lines exactly.
+  const tailBlank = body.slice(anchorIndex + 1);
+  const changes: Change[] = [
+    { type: 'ctx', text: last } as Change,
+    ...tailBlank.map((text) => ({ type: 'ctx', text } as Change)),
+    ...add.map((t) => ({ type: 'add', text: t } as Change)),
+  ];
+  // Important: `old`/`new` must describe the bytes the edit replaces. For an
+  // append after a blank line the old text is the last non-empty line plus the
+  // blank lines after it; the new text inserts the added lines after them.
+  const oldLines = [last, ...tailBlank];
+  const newLines = [...oldLines, ...add];
   return {
-    changes: [{ type: 'ctx', text: last } as Change, ...add.map((t) => ({ type: 'add', text: t } as Change))],
-    old: last,
-    new: [last, ...add].join('\n'),
+    changes,
+    old: oldLines.join('\n'),
+    new: newLines.join('\n'),
     expanded: false,
     unique: true,
     append: true,
@@ -506,6 +524,13 @@ export function resolveHunk(index: FileIndex, hunk: Hunk, policy: ResolvePolicy 
     // Observational quotienting: if every placement produces byte-identical
     // output, the ambiguity is unobservable and the edit is safe to prove.
     if (loc.kind === 'exact' && !loc.prior) {
+      const placementCount = Math.max(loc.count || 0, loc.candidates || 0, loc.indices.length);
+      if (placementCount > MAX_CANDIDATE_STARTS) {
+        return {
+          kind: 'ambiguous', tier: loc.kind, count: loc.count,
+          reason: 'too many placements to prove observational equivalence',
+        };
+      }
       const outputs: string[] = [];
       for (const start of loc.indices.slice(0, MAX_CANDIDATE_STARTS)) {
         const at = index.offsetOf(start);
@@ -557,8 +582,12 @@ export function resolveHunk(index: FileIndex, hunk: Hunk, policy: ResolvePolicy 
   for (const base of policy.bases || []) {
     const inBase = locateIn(indexOf(base), old, { ...opts, startOld: null }).count > 0;
     if (!inBase) continue;
-    const wantHere = locateIn(index, want, opts);
-    if (wantHere.count >= 1) return { kind: 'already-applied', evidence: 'pre-image', at: wantHere.indices[0] };
+    const wantHere = want ? locateIn(index, want, opts) : null;
+    if (wantHere && wantHere.count === 1) return { kind: 'already-applied', evidence: 'pre-image', at: wantHere.indices[0] };
+    if (!want && locateIn(index, old, opts).count === 0) {
+      return { kind: 'already-applied', evidence: 'pre-image', at: 0 };
+    }
+    if (wantHere && wantHere.count > 1) break;
     break;
   }
   // (2) Inference from the post-image alone. Only a *unique* placement (or one

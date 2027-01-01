@@ -196,20 +196,21 @@ interface JournalReadCacheEntry {
 const journalReadCache = new Map<string, JournalReadCacheEntry>();
 const JOURNAL_READ_CACHE_LIMIT = 16;
 
+const cloneRow = (row: JournalRow): JournalRow => JSON.parse(JSON.stringify(row)) as JournalRow;
+const cloneRead = (read: JournalRead): JournalRead => ({
+  entries: read.entries.map(cloneRow),
+  errors: read.errors.map((e) => ({ ...e })),
+  truncatedTail: read.truncatedTail,
+  files: [...read.files],
+});
+
 export function readJournal(root: string): JournalRead {
   const dir = journalDir(root);
   const candidates = [...segmentFiles(root), join(dir, ACTIVE)];
   const sig = candidates.map((file) => `${file}:${fileStamp(file)}`).join('|');
   const cacheKey = `${resolve(root)}|${dir}`;
   const cached = journalReadCache.get(cacheKey);
-  if (cached && cached.sig === sig) {
-    return {
-      entries: [...cached.read.entries],
-      errors: [...cached.read.errors],
-      truncatedTail: cached.read.truncatedTail,
-      files: [...cached.read.files],
-    };
-  }
+  if (cached && cached.sig === sig) return cloneRead(cached.read);
   const entries: JournalRow[] = [];
   const errors: JournalRead['errors'] = [];
   const files: string[] = [];
@@ -222,8 +223,8 @@ export function readJournal(root: string): JournalRead {
     if (tail) truncatedTail = true;
   }
   const read: JournalRead = {
-    entries: [...entries],
-    errors: [...errors],
+    entries: entries.map(cloneRow),
+    errors: errors.map((e) => ({ ...e })),
     truncatedTail,
     files: [...files],
   };
@@ -232,7 +233,7 @@ export function readJournal(root: string): JournalRead {
     if (oldest != null) journalReadCache.delete(oldest);
   }
   journalReadCache.set(cacheKey, { sig, read });
-  return { entries, errors, truncatedTail, files };
+  return { entries: entries.map(cloneRow), errors: errors.map((e) => ({ ...e })), truncatedTail, files: [...files] };
 }
 
 /** Backwards-compatible accessor: the rows, as before. */
@@ -311,8 +312,28 @@ function rotate(root: string): void {
 
 let journalTmpSeq = 0;
 
+function lastByte(file: string): number | null {
+  try {
+    const st = statSync(file);
+    if (st.size <= 0) return null;
+    const fd = openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(1);
+      const n = readSync(fd, buf, 0, 1, st.size - 1);
+      return n === 1 ? buf[0]! : null;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
 /** Drop a crash-torn final line; it was never acknowledged. */
 function dropTornTail(file: string): boolean {
+  const end = lastByte(file);
+  if (end === null || end === 0x0a) return false;
+  // Only fall back to a full read when the active file lacks its trailing newline.
   let raw: string;
   try {
     raw = readFileSync(file, 'utf8');
@@ -338,13 +359,8 @@ function dropTornTail(file: string): boolean {
 
 /** A complete final row without its newline must not be concatenated onto. */
 function ensureTrailingNewline(file: string): void {
-  let raw: string;
-  try {
-    raw = readFileSync(file, 'utf8');
-  } catch {
-    return;
-  }
-  if (raw && !raw.endsWith('\n')) appendDurable(file, '\n');
+  const end = lastByte(file);
+  if (end !== null && end !== 0x0a) appendDurable(file, '\n');
 }
 
 /** Rebuild the chain head from the files themselves. Null if any row is unverifiable. */
@@ -397,6 +413,13 @@ function recoverHeadFromFiles(root: string): JournalHead | null {
   return { version: 1, active, entries, hash: prev };
 }
 
+function reconcileHead(root: string, expected?: string): JournalHead | null {
+  const recovered = recoverHeadFromFiles(root);
+  if (!recovered) return null;
+  if (expected && recovered.hash !== expected) return null;
+  return recovered;
+}
+
 /**
  * Append one row to the hash chain.
  *
@@ -434,12 +457,17 @@ export function appendJournal(root: string, entry: Record<string, unknown>, prev
     throw new Error('journal append invariant failed: head records rows but no journal files exist');
   }
   if (prevHash && actualPrev && prevHash !== actualPrev) {
-    throw new Error(`journal append invariant failed: prevHash ${prevHash.slice(0, 12)} does not match recorded head ${actualPrev.slice(0, 12)}`);
+    const recovered = reconcileHead(root, prevHash);
+    if (!recovered) {
+      throw new Error(`journal append invariant failed: prevHash ${prevHash.slice(0, 12)} does not match recorded head ${actualPrev.slice(0, 12)}`);
+    }
+    head = recovered;
+    actualPrev = recovered.hash;
+    try { record('journal.head_reconciled'); } catch { /* metrics must not block recovery */ }
   }
   if (prevHash && !actualPrev && head.entries > 0) {
     throw new Error('journal append invariant failed: head has entries but no chain hash');
   }
-  const effectivePrev = prevHash || actualPrev;
   if (head.hash) {
     if (existsSync(activeFile)) {
       let tailHash = '';
@@ -462,12 +490,30 @@ export function appendJournal(root: string, entry: Record<string, unknown>, prev
         throw new Error(`journal append invariant failed: cannot verify active tail (${(err as Error).message})`);
       }
       if (tailHash !== head.hash) {
-        throw new Error(`journal append invariant failed: active tail hash ${tailHash.slice(0, 12) || '(missing)'} does not match recorded head ${head.hash.slice(0, 12)}`);
+        const recovered = reconcileHead(root, tailHash);
+        if (!recovered) {
+          throw new Error(`journal append invariant failed: active tail hash ${tailHash.slice(0, 12) || '(missing)'} does not match recorded head ${head.hash.slice(0, 12)}`);
+        }
+        const callerWasStale = !prevHash || prevHash === head.hash;
+        if (!callerWasStale && prevHash !== recovered.hash) {
+          throw new Error('journal append invariant failed: caller prevHash does not match recovered chain');
+        }
+        head = recovered;
+        actualPrev = recovered.hash;
+        if (callerWasStale) prevHash = recovered.hash;
+        try { record('journal.head_reconciled_after_append'); } catch { /* best effort */ }
       }
     } else if (head.active > 0) {
-      throw new Error(`journal append invariant failed: active segment missing for head active=${head.active}`);
+      const recovered = reconcileHead(root, head.hash);
+      if (!recovered) {
+        throw new Error(`journal append invariant failed: active segment missing for head active=${head.active}`);
+      }
+      head = { ...recovered, active: 0 };
+      writeHead(root, head);
+      try { record('journal.head_reconciled_after_rotate'); } catch { /* best effort */ }
     }
   }
+  const effectivePrev = prevHash || actualPrev;
   const body = { ...entry, prev: effectivePrev };
   const hash = createHash('sha256').update(effectivePrev + JSON.stringify(body)).digest('hex');
   appendDurable(activeFile, `${JSON.stringify({ ...body, hash })}\n`);

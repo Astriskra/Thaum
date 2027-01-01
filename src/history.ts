@@ -8,10 +8,11 @@
 // (`SYMBOLIC_HISTORY_FILE` or `historyFile` in thaum.json) so importing the
 // library never writes to the working directory.
 
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, openSync, closeSync, fsyncSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { hashText } from './cache.js';
 import { config } from './config.js';
+import { record } from './metrics.js';
 import type { Op } from './types.js';
 
 export const HISTORY_STATES = ['planned', 'confirmed'] as const;
@@ -41,6 +42,10 @@ export interface PatchRecord {
   at: number;
   /** Stable hash of the patch payload (or synthesized ops) for evidence joins. */
   patchHash?: string;
+  /** Caller-assigned per-plan identity; distinguishes repeated intent commands. */
+  planId?: string;
+  /** Hash of the original payload for joining callers that did not pass planId. */
+  payloadKey?: string;
   /** Files the patch targets, in first-seen order. */
   files?: string[];
   /** Number of edits (update hunks or whole-file operations) in the patch. */
@@ -110,9 +115,51 @@ let entries: PatchRecord[] = [];
  * entry — across the plan turn, the repair turn and the turn that confirms
  * what landed.
  */
-function entryKey(patchText: unknown, ops: readonly Op[] = []): string {
+function entryKey(patchText: unknown, ops: readonly Op[] = [], planId?: unknown): string {
   const text = String(patchText ?? '');
+  const plan = typeof planId === 'string' && planId.trim() ? planId.trim() : '';
+  if (plan) return hashText(`plan:${plan}`);
   return hashText(text || JSON.stringify(ops));
+}
+
+/** A pasted diff is re-used across plan/repair/confirm turns; a command is a new plan each turn. */
+function looksLikePatchPayload(text: string): boolean {
+  return text.includes('\n')
+    || /^(?:diff --git|--- |\+\+\+ |@@|\*\*\* (?:Begin Patch|Update File|Add File|Delete File)|--- a\/|<<<<<<< SEARCH)/m.test(text);
+}
+
+function metaPlanId(meta: unknown): string | undefined {
+  if (typeof meta === 'string' && meta.trim()) return meta.trim();
+  if (meta && typeof meta === 'object') {
+    const p = (meta as { planId?: unknown }).planId;
+    if (typeof p === 'string' && p.trim()) return p.trim();
+  }
+  return undefined;
+}
+
+function metaSessionId(meta: unknown): string | undefined {
+  if (meta && typeof meta === 'object') {
+    const s = (meta as { sessionId?: unknown }).sessionId;
+    if (typeof s === 'string' && s.trim()) return s;
+  }
+  return undefined;
+}
+
+function findEntryByPayload(patchText: unknown, planId?: string): PatchRecord | undefined {
+  const text = String(patchText ?? '');
+  if (planId) {
+    return entries.find((e) => e.planId === planId)
+      || entries.find((e) => e.key === entryKey(text, [], planId));
+  }
+  const payload = hashText(text);
+  if (!looksLikePatchPayload(text)) {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const e = entries[i]!;
+      if (e.key === payload || e.payloadKey === payload) return e;
+    }
+    return undefined;
+  }
+  return entries.find((e) => e.key === payload || e.payloadKey === payload);
 }
 
 /**
@@ -147,16 +194,32 @@ function load() {
     if (Array.isArray(raw.entries)) entries = raw.entries.slice(-MAX);
   } catch {
     entries = [];
+    try { record('history.load_failed'); } catch { /* metrics are best effort */ }
   }
 }
+
+let saveSeq = 0;
 
 function save() {
   const file = filePath();
   if (!file) return;
+  const tmp = `${file}.${process.pid}.${(++saveSeq).toString(36)}.tmp`;
   try {
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify({ version: 1, entries }, null, 2));
+    const fd = openSync(tmp, 'w', 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify({ version: 1, entries }, null, 2));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, file);
+    try {
+      const dirFd = openSync(dirname(file), 'r');
+      try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+    } catch { /* directory fsync is best effort on some platforms */ }
   } catch {
+    try { unlinkSync(tmp); } catch { /* best effort */ }
     // History is best-effort; never fail a request because it could not persist.
   }
 }
@@ -193,9 +256,10 @@ function errorLines(failed: ReadonlyArray<{ id?: string; path?: string | null; r
 
 function stampMeta(
   hit: PatchRecord,
-  opts: { sessionId?: string; ops?: readonly Op[] } = {},
+  opts: { sessionId?: string; ops?: readonly Op[]; planId?: string } = {},
 ): void {
   hit.patchHash = hit.patchHash || hit.key;
+  if (opts.planId && !hit.planId) hit.planId = opts.planId;
   if (opts.ops?.length) {
     if (!hit.files?.length) hit.files = filesOfOps(opts.ops);
     if (hit.editCount == null) hit.editCount = editCountOf(opts.ops);
@@ -211,21 +275,40 @@ function stampMeta(
   }
 }
 
-export function rememberApplied(patchText: unknown, ops: Op[], meta: { sessionId?: string } = {}): void {
+export function rememberApplied(
+  patchText: unknown,
+  ops: Op[],
+  meta: { sessionId?: string; planId?: string } | string = {},
+): void {
   load();
   if (!ops || !ops.length) return;
-  const key = entryKey(patchText, ops);
-  const existing = entries.find((e) => e.key === key);
+  const planId = metaPlanId(meta);
+  const sessionId = metaSessionId(meta);
+  const text = String(patchText ?? '');
+  const payloadKey = hashText(text || JSON.stringify(ops));
+  let key = entryKey(patchText, ops, planId);
+  let existing = entries.find((e) => e.key === key || (planId ? e.planId === planId : false));
+  if (!planId && existing && !looksLikePatchPayload(text)
+    && (existing.status === 'confirmed' || (existing.landings?.length ?? 0) > 0 || existing.result === 'applied' || existing.result === 'partial')) {
+    // A repeated single-line command is a new plan, not the already-landed one.
+    let n = entries.length + 1;
+    let fresh = hashText(`${payloadKey}:${n}`);
+    while (entries.some((e) => e.key === fresh)) { n += 1; fresh = hashText(`${payloadKey}:${n}`); }
+    key = fresh;
+    existing = undefined;
+  }
   if (existing) {
-    stampMeta(existing, { sessionId: meta.sessionId, ops });
+    stampMeta(existing, { sessionId, ops, ...(planId ? { planId } : {}) });
+    if (!existing.payloadKey) existing.payloadKey = payloadKey;
     save();
     return;
   }
   const entry: PatchRecord = {
     key, ops, status: 'planned', at: Date.now(),
-    patchHash: key, files: filesOfOps(ops), editCount: editCountOf(ops),
+    patchHash: key, payloadKey, files: filesOfOps(ops), editCount: editCountOf(ops),
     result: 'planned', verdict: 'planned',
-    ...(meta.sessionId ? { sessionId: meta.sessionId, session: meta.sessionId } : {}),
+    ...(planId ? { planId } : {}),
+    ...(sessionId ? { sessionId, session: sessionId } : {}),
   };
   entries.push(entry);
   while (entries.length > MAX) entries.shift();
@@ -242,11 +325,13 @@ export function rememberApplied(patchText: unknown, ops: Op[], meta: { sessionId
 export function recordLandings(
   patchText: unknown,
   landings: ReadonlyArray<{ id: string; ops: Op[] }>,
+  meta: { planId?: string } | string = {},
 ): void {
   load();
   if (!landings || !landings.length) return;
-  const key = entryKey(patchText);
-  let hit = entries.find((e) => e.key === key);
+  const planId = metaPlanId(meta);
+  const key = entryKey(patchText, [], planId);
+  let hit = findEntryByPayload(patchText, planId);
   if (!hit) {
     for (const l of landings) {
       const owner = entries.find((e) => e.landings?.some((t) => t.id === l.id));
@@ -256,10 +341,13 @@ export function recordLandings(
   if (!hit) {
     const allOps = landings.flatMap((l) => l.ops);
     if (!allOps.length) return;
+    const text = String(patchText ?? '');
     hit = {
       key, ops: allOps, status: 'planned', at: Date.now(),
-      patchHash: key, files: filesOfOps(allOps), editCount: editCountOf(allOps),
+      patchHash: key, payloadKey: hashText(text || JSON.stringify(allOps)),
+      files: filesOfOps(allOps), editCount: editCountOf(allOps),
       result: 'planned', verdict: 'planned',
+      ...(planId ? { planId } : {}),
     };
     entries.push(hit);
     while (entries.length > MAX) entries.shift();
@@ -304,32 +392,48 @@ export function recordForCall(callId: string): PatchRecord | null {
  */
 export function confirmAllPending(paths: Iterable<string> | null = null): void {
   load();
-  const wanted: Set<string> | null = paths ? new Set([...paths].filter(Boolean)) : null;
+  const normPath = (value: unknown): string => String(value ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+  const wanted: Set<string> | null = paths ? new Set([...paths].filter(Boolean).map(normPath)) : null;
   if (wanted && !wanted.size) return;
   const touches = (entry: PatchRecord): boolean => {
     if (!wanted) return true;
     for (const op of entry.ops || []) {
       if (op.kind === 'move') {
-        if (wanted.has(op.from) || wanted.has(op.to)) return true;
+        if (wanted.has(normPath(op.from)) || wanted.has(normPath(op.to))) return true;
         continue;
       }
-      if (op.path != null && wanted.has(op.path)) return true;
+      if (op.path != null && wanted.has(normPath(op.path))) return true;
     }
     return false;
   };
   let changed = false;
   for (const e of entries) {
     if (e.status === 'confirmed' || !touches(e)) continue;
-    e.status = 'confirmed';
+    // A failed patch never landed. Confirming it would make undo reverse
+    // bytes that were never written.
+    if (e.result === 'failed' || e.verdict === 'failed') continue;
+    if (e.landedOutcome === 'partial' || e.landed) {
+      e.status = 'confirmed';
+    } else if (!e.result || e.result === 'planned' || e.result === 'applied' || e.landedOutcome === 'all') {
+      e.status = 'confirmed';
+      e.landedOutcome = e.landedOutcome ?? 'all';
+      e.result = !e.result || e.result === 'planned' ? 'applied' : e.result;
+      e.verdict = !e.verdict || e.verdict === 'planned' ? 'applied' : e.verdict;
+    } else {
+      continue;
+    }
     changed = true;
   }
   if (changed) save();
 }
 
-export function confirmApplied(patchText: unknown, meta: { sessionId?: string } = {}): PatchRecord | null {
+export function confirmApplied(
+  patchText: unknown,
+  meta: { sessionId?: string; planId?: string } | string = {},
+): PatchRecord | null {
   load();
-  const key = entryKey(patchText);
-  const hit = entries.find((e) => e.key === key);
+  const planId = metaPlanId(meta);
+  const hit = findEntryByPayload(patchText, planId);
   if (hit) {
     hit.status = 'confirmed';
     hit.result = 'applied';
@@ -337,7 +441,7 @@ export function confirmApplied(patchText: unknown, meta: { sessionId?: string } 
     hit.landedOutcome = 'all';
     hit.landed = undefined;
     delete hit.errors;
-    stampMeta(hit, { sessionId: meta.sessionId });
+    stampMeta(hit, { sessionId: metaSessionId(meta), ...(planId ? { planId } : {}) });
     save();
   }
   return hit || null;
@@ -354,18 +458,18 @@ export function confirmApplied(patchText: unknown, meta: { sessionId?: string } 
 export function confirmLanded(
   patchText: unknown,
   landed: readonly Op[] | null,
-  meta: { sessionId?: string } = {},
+  meta: { sessionId?: string; planId?: string } | string = {},
 ): PatchRecord | null {
   load();
-  const key = entryKey(patchText);
-  const hit = entries.find((e) => e.key === key);
+  const planId = metaPlanId(meta);
+  const hit = findEntryByPayload(patchText, planId);
   if (!hit) return null;
   hit.status = 'confirmed';
   hit.landedOutcome = landed ? 'partial' : 'all';
   hit.landed = landed ? landed.map((o) => o) : undefined;
   hit.result = landed ? 'partial' : 'applied';
   hit.verdict = hit.result;
-  stampMeta(hit, { sessionId: meta.sessionId });
+  stampMeta(hit, { sessionId: metaSessionId(meta), ...(planId ? { planId } : {}) });
   save();
   return hit;
 }
@@ -382,6 +486,7 @@ export interface ApplyOutcomeInput {
   okCalls?: readonly string[];
   failedCalls?: readonly OutcomeCallFailure[];
   sessionId?: string;
+  planId?: string;
 }
 
 /**
@@ -400,15 +505,14 @@ export function recordApplyOutcome(input: ApplyOutcomeInput = {}): PatchRecord |
   const ok = [...(input.okCalls || [])];
   const failed = [...(input.failedCalls || [])];
   const callIds = [...ok, ...failed.map((f) => f.id).filter((id): id is string => !!id)];
-  let hit: PatchRecord | undefined = input.patchText
-    ? entries.find((e) => e.key === entryKey(input.patchText!))
-    : undefined;
-  if (!hit) {
-    for (const id of callIds) {
-      const found = recordForCall(id);
-      if (found) { hit = found; break; }
-    }
+  // Call IDs are unique per emitted call; they are the strongest join key.
+  let hit: PatchRecord | undefined;
+  for (const id of callIds) {
+    const found = recordForCall(id);
+    if (found) { hit = found; break; }
   }
+  if (!hit && input.planId) hit = entries.find((e) => e.planId === input.planId);
+  if (!hit && input.patchText) hit = findEntryByPayload(input.patchText);
   if (!hit) {
     if (!failed.length) return null;
     const files = [...new Set(failed
@@ -469,7 +573,7 @@ export function recordApplyOutcome(input: ApplyOutcomeInput = {}): PatchRecord |
     hit.result = 'failed';
     hit.verdict = 'failed';
     hit.errors = errorLines(failedBelong);
-  } else if (ok.length > 0) {
+  } else if (ok.length > 0 && !hasTable) {
     // Legacy record with no landing table: an acknowledged call means applied.
     hit.status = 'confirmed';
     hit.result = 'applied';
@@ -477,6 +581,10 @@ export function recordApplyOutcome(input: ApplyOutcomeInput = {}): PatchRecord |
     hit.landedOutcome = 'all';
     hit.landed = undefined;
     delete hit.errors;
+  } else if (ok.length > 0 && hasTable) {
+    // The record has a landing table but none of the acknowledged calls belong
+    // to it; fail closed instead of promoting an unrelated plan.
+    hit.errors = [...(hit.errors || []), 'acknowledged call does not belong to this plan'];
   }
   save();
   return hit;
@@ -484,8 +592,7 @@ export function recordApplyOutcome(input: ApplyOutcomeInput = {}): PatchRecord |
 
 export function recallApplied(patchText: unknown): PatchRecord | null {
   load();
-  const key = entryKey(patchText);
-  return entries.find((e) => e.key === key) || null;
+  return findEntryByPayload(patchText) || null;
 }
 
 /** Most recent planned patch, confirmed or not. */
@@ -519,8 +626,9 @@ export function recentConfirmed(n = 1): PatchRecord[] {
 
 export function dropApplied(patchText: unknown): void {
   load();
-  const key = entryKey(patchText);
-  const i = entries.findIndex((e) => e.key === key);
+  const hit = findEntryByPayload(patchText);
+  if (!hit) return;
+  const i = entries.indexOf(hit);
   if (i >= 0) { entries.splice(i, 1); save(); }
 }
 
