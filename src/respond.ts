@@ -2,9 +2,11 @@
 // short terminal text reply. Keeps the agentic loop finite, and turns a failed
 // edit into a repair turn instead of a dead end.
 
+import { calcExpression, evaluateArithmeticExpr, looksLikeCalc } from './calc.js';
+import { detectTitleRequest, buildConversationTitle } from './title.js';
 import { normalizeText, isDiffLike, firstFencedDiff, stripHarnessRef } from './normalize.js';
 import { parseAny, sanitizeOps, hunkOld, hunkNew } from './diff-parser.js';
-import { parseIntent, isGreeting, greetingStreak, repeatStreak, NO_PROJECT_ROOT } from './intents.js';
+import { parseIntent, isGreeting, greetingStreak, repeatStreak, repeatInputNote, NO_PROJECT_ROOT } from './intents.js';
 import {
   parseReaction, inferReactionContext, reactionReply,
   type ReactionContext, type ReactionValue,
@@ -2753,6 +2755,100 @@ function minimalFrame(text: string, intent: string, context: SemanticFrame['disc
   };
 }
 
+/**
+ * Auxiliary harness title generation: answer with a derived title instead of
+ * parsing the copied conversation as a task. The request is not appended to
+ * the user's dialogue session and uses skip token accounting.
+ */
+function titleDecision(
+  body: WireMessage,
+  opts: Opts,
+  messages: WireMessage[],
+  lastUserIdx: number,
+  claim: Claim<InputClassValue>,
+): Decision {
+  const model = String(body.model || opts.modelId || 'symbolic-edit');
+  const variant = normalizeVariant(opts.variant) ?? 'medium';
+  const raw = lastUserIdx >= 0 ? textOf(messages[lastUserIdx]) : '';
+  const text = buildConversationTitle(messages);
+  const meta: DecisionMeta = {
+    model,
+    source: 'user',
+    format: 'title',
+    intent: 'title',
+    ops: 0,
+    warnings: [],
+    inTokens: 0,
+    outTokens: 0,
+    cachedTokens: 0,
+    cacheHitRate: 0,
+    cache: 'SKIP',
+    variant,
+    turnId: cleanTurnId(opts.turnId) || turnIdFor(opts.sessionId || 'default', stripHarnessRef(raw), lastUserIdx),
+    context: contextOf(0, opts, model),
+    verdicts: [],
+    inputClass: claim,
+    canned: true,
+    tokensMeaningful: false,
+  };
+  return { mode: 'text', text, toolCalls: [], meta };
+}
+
+/**
+ * Context-free arithmetic fast path: a whole-message calculation needs no
+ * history, diff scan or token counting, so it bypasses the full pipeline and
+ * reports skip token accounting like the social fast path.
+ */
+function calcDecision(
+  body: WireMessage,
+  opts: Opts,
+  messages: WireMessage[],
+  lastUserIdx: number,
+  claim: Claim<InputClassValue>,
+): Decision | null {
+  if (lastUserIdx < 0 || lastUserIdx !== messages.length - 1) return null;
+  const raw = textOf(messages[lastUserIdx]);
+  if (!String(raw || '').trim()) return null;
+  const shape = calcExpression(raw);
+  if (shape === null && !looksLikeCalc(raw)) return null;
+  let text: string;
+  let intent: 'calc' | 'calc-error';
+  if (shape !== null) {
+    const res = evaluateArithmeticExpr(shape);
+    text = res.text;
+    intent = res.ok ? 'calc' : 'calc-error';
+  } else {
+    text = `Arithmetic parse error: "${String(raw).slice(0, 80)}" is not a supported expression ` +
+      '(`calc <expression>`, or just type an expression, with an optional trailing ? / = / =? terminator). Or say `help`.';
+    intent = 'calc-error';
+  }
+  const repeatNote = repeatInputNote(repeatStreak(messages));
+  if (repeatNote) text = `${text}\n\n${repeatNote}`;
+  const model = String(body.model || opts.modelId || 'symbolic-edit');
+  const variant = normalizeVariant(opts.variant) ?? 'medium';
+  const meta: DecisionMeta = {
+    model,
+    source: 'user',
+    format: `nl:${intent}`,
+    intent,
+    ops: 0,
+    warnings: [],
+    inTokens: 0,
+    outTokens: 0,
+    cachedTokens: 0,
+    cacheHitRate: 0,
+    cache: 'SKIP',
+    variant,
+    turnId: cleanTurnId(opts.turnId) || turnIdFor(opts.sessionId || 'default', stripHarnessRef(raw), lastUserIdx),
+    context: contextOf(0, opts, model),
+    verdicts: [],
+    inputClass: claim,
+    canned: true,
+    tokensMeaningful: false,
+  };
+  return { mode: 'text', text, toolCalls: [], meta };
+}
+
 /** A canned reply (greeting/no-op) routed before history walks, token counting,
  * normalization, semantic framing or repo probing. */
 function cannedDecision(
@@ -2863,6 +2959,16 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   }
   const originalText = stripHarnessRef(lastUserIdx >= 0 ? textOf(messages[lastUserIdx]) : '');
   const inputClaim = classifyInput(lastUserIdx >= 0 ? textOf(messages[lastUserIdx]) : '');
+  // Harness title generation is auxiliary metadata, not a conversation turn.
+  // Detect it before any user-turn classification or diff/command parsing so
+  // the title prompt and copied conversation never become "I didn't understand".
+  const titleRequest = detectTitleRequest(messages);
+  if (titleRequest) {
+    const title = titleDecision(body, opts, messages, lastUserIdx, inputClaim);
+    title.meta.phase = requestPhaseOf(title.meta.format, title.mode);
+    title.meta.titleSource = titleRequest.source;
+    return title;
+  }
   const inputKind = inputClassOf(inputClaim);
   const fastReaction = inputKind === 'reaction'
     ? parseReaction(lastUserIdx >= 0 ? textOf(messages[lastUserIdx]) : '')
@@ -2892,6 +2998,34 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
       });
     }
     return fast;
+  }
+  // Self-contained arithmetic is context-free: evaluate it before the history
+  // walk and prompt-token counting, and report skip tokens rather than charging
+  // the full transcript that the harness happened to include.
+  if (lastUserIdx >= 0
+    && lastUserIdx === messages.length - 1
+    && messages[lastUserIdx]?.role === 'user') {
+    const calc = calcDecision(body, opts, messages, lastUserIdx, inputClaim);
+    if (calc) {
+      calc.meta.phase = requestPhaseOf(calc.meta.format, calc.mode);
+      if (originalText.trim()) {
+        const context = discourseContext(session);
+        appendDialogueEvent(session, {
+          input: originalText,
+          frame: minimalFrame(originalText, String(calc.meta.intent), context, String(calc.meta.format)),
+          decision: {
+            mode: calc.mode,
+            format: String(calc.meta.format),
+            intent: String(calc.meta.intent),
+            ops: 0,
+            targets: decisionTargets(calc),
+            outcome: decisionOutcome(calc),
+            phase: String(calc.meta.phase),
+          },
+        });
+      }
+      return calc;
+    }
   }
   const compaction = !!originalText.trim() && isCompactionPrompt(originalText);
   const context = discourseContext(session);
