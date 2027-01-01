@@ -256,14 +256,15 @@ export function parseAny(input: unknown, opts: Opts = {}): ParseResult {
   }
 
   const ops = sanitizeOps(res.ops, warnings, { ...opts, decisions });
-  if (res.format !== 'unknown' && !ops.length) {
+  if (res.format !== 'unknown' && !ops.length
+    && !warnings.some((w) => /ellipsis-separated insertion|omission marker|no path|unsafe|skipped|no file path|unterminated/i.test(w))) {
     warnings.push('recognized a diff shape but could not extract any file operation');
   }
   const merged = mergeHunks(ops);
   return {
     ...res,
     ops: merged,
-    warnings,
+    warnings: [...new Set(warnings)],
     normalized: norm.text,
     decisions: opts.explain ? decisions : undefined,
     stats: norm.stats,
@@ -437,7 +438,7 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
       if (markedFile && !hasEdit(hunk)) {
         // Context-only slice between placeholders: nothing to edit.
       } else if (markedFile && !hunk.atEof && !hasAnchor(hunk)) {
-        warnings.push('skipped an ellipsis-separated insertion with no real context line; add an existing line above or below the insertion so it can be anchored');
+        warnings.push('skipped an ellipsis-separated insertion with no real context line (insertion point is ambiguous); add an existing line above or below the insertion so it can be anchored');
       } else {
         ensureCur().hunks.push(hunk);
       }
@@ -510,7 +511,7 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
           if (!hasEdit(hunk)) {
             // Context-only slice before a placeholder: no operation.
           } else if (hunk.atEof || hasAnchor(hunk)) ensureCur().hunks.push(hunk);
-          else warnings.push('skipped an ellipsis-separated insertion with no real context line; add an existing line above or below the insertion so it can be anchored');
+          else warnings.push('skipped an ellipsis-separated insertion with no real context line (insertion point is ambiguous); add an existing line above or below the insertion so it can be anchored');
         }
         hunk = { changes: [], header: null, startOld: null, startNew: null };
       }
@@ -671,7 +672,7 @@ function parseBeginPatch(lines: readonly string[], warnings: string[]): ParseOut
       if (markedUpdate && !hasEdit(hunk)) {
         // Context-only slice between placeholders: no operation.
       } else if (markedUpdate && !hunk.atEof && !hasAnchor(hunk)) {
-        warnings.push('skipped an ellipsis-separated insertion with no real context line; add an existing line above or below the insertion so it can be anchored');
+        warnings.push('skipped an ellipsis-separated insertion with no real context line (insertion point is ambiguous); add an existing line above or below the insertion so it can be anchored');
       } else {
         cur.hunks.push(hunk);
       }
@@ -748,7 +749,7 @@ function parseBeginPatch(lines: readonly string[], warnings: string[]): ParseOut
         if (!hasEdit(hunk)) {
           // Context-only slice before a placeholder: no operation.
         } else if (hunk.atEof || hasAnchor(hunk)) cur.hunks.push(hunk);
-        else warnings.push('skipped an ellipsis-separated insertion with no real context line; add an existing line above or below the insertion so it can be anchored');
+        else warnings.push('skipped an ellipsis-separated insertion with no real context line (insertion point is ambiguous); add an existing line above or below the insertion so it can be anchored');
       }
       hunk = { changes: [], header: null, startOld: null, startNew: null };
       continue;
@@ -834,7 +835,7 @@ function parseSearchReplace(lines: readonly string[], warnings: string[], opts: 
         if (!oldSeg.length && !newSeg.length) continue;
         if (oldSeg.length === newSeg.length && oldSeg.every((lineText, i) => lineText === newSeg[i])) continue;
         if (!oldSeg.length && newSeg.length) {
-          warnings.push('skipped an ellipsis-separated insertion with no real context line; add an existing line above or below the insertion so it can be anchored');
+          warnings.push('skipped an ellipsis-separated insertion with no real context line (insertion point is ambiguous); add an existing line above or below the insertion so it can be anchored');
           continue;
         }
         const changes: Change[] = [

@@ -1171,6 +1171,38 @@ function terminalText(hist: History, feedback: FailureInsight[] = []): string {
   return `${lines.join('\n')}${turnIssueNotes(hist)}`;
 }
 
+function diffShapeLabel(format: string): string {
+  if (format === 'begin-patch') return '*** Begin Patch';
+  if (format === 'search-replace') return 'SEARCH/REPLACE';
+  return 'unified';
+}
+
+/**
+ * A recognized diff shape that produced no operations is not an unknown
+ * message. Explain the concrete parse problem (for omission markers: the
+ * insertion point is ambiguous) so the caller does not retry with a different
+ * format. Returns null only for formats that are not diff shapes.
+ */
+function recognizedDiffFailureReply(format: string, warnings: readonly string[], opts: Opts): string | null {
+  if (format !== 'unified' && format !== 'begin-patch' && format !== 'search-replace') return null;
+  const label = diffShapeLabel(format);
+  const zh = /^zh/i.test(String(opts.i18n || ''));
+  const ambiguousInsertion = warnings.some((w) => /ellipsis-separated insertion|insertion point is ambiguous|no real context/i.test(w));
+  if (ambiguousInsertion) {
+    return zh
+      ? `我识别出这是一个 ${label} diff，但插入位置不明确：省略号标记之间的新增行没有可锚定的真实上下文行，我无法确定它应该插到哪里。请在新增内容的上方或下方补一行文件中确实存在的上下文（或把省略号注释换成真实相邻行），再发一次；这次没有修改任何文件。`
+      : `I recognized this as a ${label} diff, but the insertion point is ambiguous: the added line(s) between ellipsis markers have no real context line to anchor against, so I can't tell where they belong. Add an existing line above or below the insertion (or replace one ellipsis comment with the real neighboring line) and send it again — nothing was changed.`;
+  }
+  if (warnings.some((w) => /omission marker/i.test(w))) {
+    return zh
+      ? `我识别出这是一个 ${label} diff，但它只包含省略占位行，没有可执行的增删内容。请补上真实的 +/- 行和一行既有上下文后再发一次；这次没有修改任何文件。`
+      : `I recognized this as a ${label} diff, but it only contains omission placeholders and no actual change. Add the real +/− lines with an existing context line and send it again — nothing was changed.`;
+  }
+  return zh
+    ? `我识别出这是一个 ${label} diff，但没能从中安全提取出一个可验证的编辑。请检查 hunk 头，并在每个改动附近保留至少一行文件中确实存在的上下文，再发一次；这次没有修改任何文件。`
+    : `I recognized this as a ${label} diff, but I couldn't extract an edit I can verify safely. Check the hunk headers and include at least one existing context line near each change, then send it again — nothing was changed.`;
+}
+
 function withWarnings(text: string, warnings: readonly string[] | null | undefined): string {
   const notes = (warnings || []).filter(Boolean);
   if (!notes.length) return text;
@@ -1521,7 +1553,12 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   const inputRepeat = repeatStreak(messages);
   const { payload, source } = pickPayload(messages, hist);
   const { norm, parsed, cached } = parseCached(payload, runOpts);
-  const warnings = [...(parsed.warnings || [])];
+  // Parse warnings belong to the fresh user turn that introduced the payload.
+  // On a tool-result/verify/repair continuation (or a recalled earlier diff)
+  // those warnings were already shown/logged; replaying them pollutes every
+  // follow-up Notes and log line. Keep only warnings produced by this turn.
+  const freshUserTurn = hist.lastUserIdx >= 0 && hist.lastUserIdx === messages.length - 1;
+  const warnings = freshUserTurn && source === 'user' ? [...(parsed.warnings || [])] : [];
   // The harness's rejection is the most specific ground truth in the loop. Read
   // its words once, up front, so every branch below acts on the same diagnosis
   // and the thinking block can say why.
@@ -2141,6 +2178,14 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   // No tools (title/summary calls, tool_choice:none, echo model): never emit
   // tool_calls. For diff payloads, return the canonical patch as plain text.
   if (phase === 'emit-text') {
+    if ((parsed.ops || []).length === 0 && parsed.format !== 'unknown') {
+      const failureReply = recognizedDiffFailureReply(parsed.format, warnings, opts);
+      if (failureReply) {
+        return textResult(failureReply, {
+          ...meta, format: parsed.format, intent: 'apply', ops: 0,
+        }, inTokens);
+      }
+    }
     let text;
     const filteredOps = applyRoleFilter(parsed.ops || [], runOpts, warnings, meta);
     if ((parsed.ops || []).length > 0 && !filteredOps.length
@@ -2182,6 +2227,14 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   let ops = askOps || parsed.ops;
   let anchorTexts = askTexts ? mergeAnchorTexts(hist.fileTexts, askTexts) : hist.fileTexts;
   let intentResult = null;
+  if (!askOps && !ops.length && parsed.format !== 'unknown') {
+    const failureReply = recognizedDiffFailureReply(parsed.format, warnings, opts);
+    if (failureReply) {
+      return textResult(failureReply, {
+        ...meta, format: parsed.format, intent: 'apply', ops: 0,
+      }, inTokens);
+    }
+  }
   if (!askOps && !ops.length) {
     intentResult = parseIntent(norm, { ...runOpts, messages, greetingStreak: greetingStreak(messages), repeatStreak: inputRepeat });
     if (Array.isArray(intentResult.warnings) && intentResult.warnings.length) warnings.push(...intentResult.warnings);

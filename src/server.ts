@@ -44,7 +44,7 @@ import {
 import { packageVersion } from './paths.js';
 import { buildStateSnapshot } from './state.js';
 import { dashboardHtml } from './ui.js';
-import { cleanDetail, logText, writeLog } from './voice.js';
+import { cleanDetail, colorEnabled, logText, paint, writeLog } from './voice.js';
 
 const VERSION = packageVersion();
 
@@ -635,16 +635,46 @@ function symbolicHeaders(result: Decision, requestId: string, ms: number): Recor
   return headers;
 }
 
+/**
+ * Format one request log entry for the terminal. Plain output keeps the stable
+ * `[symbolic]` prefix and one warning per line (for pipes/tests); interactive
+ * terminals get a compact styled header with indented warnings so a follow-up
+ * never repeats a wall of warning lines. Warnings are deduplicated in order.
+ */
+export function formatRequestLog(entry: Record<string, any>, color = false): string[] {
+  const route = String(entry.route ?? '');
+  const warnings = [...new Set((Array.isArray(entry.warnings) ? entry.warnings : [])
+    .filter((w: unknown) => typeof w === 'string' && w.trim()).map((w: string) => w.trim()))];
+  const warningCount = warnings.length || Number(entry.warningCount) || 0;
+  const fields = [
+    `fmt=${entry.format}`,
+    `ops=${entry.ops}`,
+    `calls=${entry.calls}`,
+    tokenLogText(entry),
+    `${entry.ms}ms`,
+  ];
+  if (warningCount) fields.push(`warn=${warningCount}`);
+  if (color) {
+    const stream = { isTTY: true };
+    const sep = paint(' · ', 'gray', stream);
+    const line = `[symbolic] ${paint('●', 'green', stream)} ${paint(route, 'bold', stream)}${sep}${fields.join(sep)}`;
+    const warningLines = warnings.map((w) =>
+      `  ${paint('↳', 'gray', stream)} ${paint('heads-up:', 'yellow', stream)} ${w}`);
+    return [line, ...warningLines];
+  }
+  const line = logText('info', `${route} · ${fields.join(' · ')}`, { isTTY: false });
+  const warningLines = warnings.map((w) => logText('warn', w, { isTTY: false }));
+  return [line, ...warningLines];
+}
+
 function logLine(cfg: Opts, entry: Record<string, any>): void {
   if (!cfg.log) return;
   if (cfg.logFormat === 'json') {
     console.log(JSON.stringify(entry));
     return;
   }
-  console.log(logText('info', `${entry.route} · fmt=${entry.format} · ops=${entry.ops} · calls=${entry.calls} `
-    + `· ${tokenLogText(entry)} · ${entry.ms}ms`
-    + (entry.warningCount ? ` · warn=${entry.warningCount}` : '')));
-  for (const w of entry.warnings || []) writeLog('warn', w);
+  const colored = colorEnabled(process.stdout);
+  for (const line of formatRequestLog(entry, colored)) process.stdout.write(`${line}\n`);
 }
 
 /* --------------------------------- routing -------------------------------- */
