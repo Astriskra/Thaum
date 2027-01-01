@@ -9,34 +9,58 @@
 //                 is likely to want that "occupying it" is not the complaint.
 //   2. 8787    — the historical default, kept as the fallback candidate so an
 //                 existing setup that already points at it keeps working.
-//   3. random  — a fresh private port from 40000..49999, re-rolled on a
-//                 second collision. The range is large, unassigned and not a
-//                 common choice, so the odds of clobbering something the user
-//                 wants are the smallest available.
+//   3. random  — a fresh port from 20000..29999, below Linux's default ephemeral
+//                 range (32768..60999), re-rolled on a second EADDRINUSE. The
+//                 band avoids source-port collisions far better than 40000..49999.
 //
 // An explicit `--port` / `SYMBOLIC_PORT` / `X-Symbolic-Port` wins: it is a
 // promise, not a preference, so a collision there is an error, not a move.
+// Only EADDRINUSE means "try the next candidate"; EACCES/EADDRNOTAVAIL surface
+// a concrete refusal instead of silently moving on.
+//
+// Note: a probe closes its listener before the caller binds, so it narrows the
+// race but does not eliminate TOCTOU; the caller still handles bind errors.
 
 import net from 'node:net';
 
 /** The order of candidates when no port was explicitly requested. */
 export const PREFERRED_PORTS: ReadonlyArray<number> = [44088, 8787];
 
-/** The random draw range, inclusive: private, unassigned, and large. */
-export const RANDOM_PORT_RANGE: Readonly<{ min: number; max: number }> = { min: 40000, max: 49999 };
+/** Deterministic fallback draw range: below the Linux ephemeral band. */
+export const RANDOM_PORT_RANGE: Readonly<{ min: number; max: number }> = { min: 20000, max: 29999 };
 
-const isFree = (port: number, host: string): Promise<boolean> => new Promise((resolveFree) => {
-  const probe = net
-    .createServer()
-    .on('error', () => resolveFree(false))
-    .listen({ port, host, exclusive: true }, () => {
-      probe.close(() => resolveFree(true));
-    });
-});
+export interface PortProbeResult {
+  free: boolean;
+  code?: string;
+  message?: string;
+}
 
-// Deterministic fallback cursor: the range is private and large, and trying
-// sequential ports from a pid-derived offset avoids escalating a busy default
-// into nondeterministic RNG in the deterministic engine.
+/** Probe one port and preserve the socket error code/message rather than collapsing it. */
+export function probePort(port: number, host: string): Promise<PortProbeResult> {
+  return new Promise((resolveProbe) => {
+    const probe = net
+      .createServer()
+      .on('error', (err: NodeJS.ErrnoException) => {
+        const code = err.code || 'UNKNOWN';
+        const message = code === 'EADDRINUSE'
+          ? `port ${port} is already in use under ${host}`
+          : code === 'EACCES' || code === 'EPERM'
+            ? `permission denied binding port ${port} under ${host}`
+            : code === 'EADDRNOTAVAIL'
+              ? `host ${host} is not available for port ${port}`
+              : err.message || code;
+        resolveProbe({ free: false, code, message });
+      })
+      .listen({ port, host, exclusive: true }, () => {
+        probe.close(() => resolveProbe({ free: true }));
+      });
+  });
+}
+
+export const isFree = async (port: number, host: string): Promise<boolean> => (await probePort(port, host)).free;
+
+// Deterministic fallback cursor: trying sequential ports from a pid-derived
+// offset avoids escalating a busy default into nondeterministic RNG.
 let fallbackCursor = 0;
 const randomPort = (): number => {
   const span = RANDOM_PORT_RANGE.max - RANDOM_PORT_RANGE.min + 1;
@@ -46,31 +70,56 @@ const randomPort = (): number => {
   return port;
 };
 
+export interface PickPortResult {
+  port: number | null;
+  /** Error code when probing failed or no candidate was free. */
+  code?: string;
+  message?: string;
+  tried: number[];
+}
+
 /**
- * Bind the first candidate that is free, trying at most `attempts` ports.
- *
- * Returns the port actually bound, or null when every attempt lost (which
- * means the caller should surface the error rather than keep guessing). The
- * probe is a real `listen` on the real host, so it sees the same socket the
- * server will — no TOCTOU between the check and the bind.
+ * Bind the first candidate that is free, trying at most `attempts` random
+ * draws. Only EADDRINUSE advances to the next candidate; a permission/address
+ * error stops immediately with its reason.
  */
+export async function pickFreePortDetailed(
+  candidates: ReadonlyArray<number | null>,
+  host: string,
+  attempts = 3,
+): Promise<PickPortResult> {
+  const tried: number[] = [];
+  const tryOne = async (port: number): Promise<PickPortResult | null> => {
+    tried.push(port);
+    const probe = await probePort(port, host);
+    if (probe.free) return { port, tried };
+    if (probe.code && probe.code !== 'EADDRINUSE') {
+      return { port: null, code: probe.code, message: probe.message, tried };
+    }
+    return null;
+  };
+  for (const port of candidates) {
+    if (port != null) {
+      const result = await tryOne(port);
+      if (result) return result;
+      continue;
+    }
+    for (let i = 0; i < attempts; i += 1) {
+      const drawn = randomPort();
+      const result = await tryOne(drawn);
+      if (result) return result;
+    }
+  }
+  return { port: null, code: 'EADDRINUSE', message: `no candidate port is free under ${host}`, tried };
+}
+
+/** Backwards-compatible wrapper: returns only the chosen port or null. */
 export async function pickFreePort(
   candidates: ReadonlyArray<number | null>,
   host: string,
   attempts = 3,
 ): Promise<number | null> {
-  for (const port of candidates) {
-    if (port != null) {
-      if (await isFree(port, host)) return port;
-      continue;
-    }
-    // A `null` slot is a random draw.
-    for (let i = 0; i < attempts; i += 1) {
-      const drawn = randomPort();
-      if (await isFree(drawn, host)) return drawn;
-    }
-  }
-  return null;
+  return (await pickFreePortDetailed(candidates, host, attempts)).port;
 }
 
 /**

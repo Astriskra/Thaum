@@ -15,7 +15,7 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync,
+  appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { Decision, Opts } from './types.js';
@@ -35,6 +35,7 @@ const TAG_KEYS = new Set([
   'fact', 'proof', 'replay', 'quorum',
   'size', 'candidates', 'shape', 'transition', 'txn', 'call', 'harness', 'budget',
   'method', 'ratio', 'margin', 'scope', 'probe', 'drift',
+  'candidate', 'correct', 'policy',
 ]);
 
 const SAFE = /^[a-z0-9_:.+-]{1,40}$/;
@@ -368,6 +369,12 @@ export function flush(root: string, opts: Opts = {}): { written: number; file: s
   const dir = join(root, opts.journalDir || '.thaum');
   mkdirSync(dir, { recursive: true });
   const file = metricsPath(root, opts);
+  const rotateBytes = Number(process.env.SYMBOLIC_METRICS_ROTATE_BYTES || 5 * 1024 * 1024);
+  if (Number.isFinite(rotateBytes) && rotateBytes > 0 && existsSync(file) && statSync(file).size >= rotateBytes) {
+    let index = 1;
+    while (existsSync(join(dir, `metrics.${index}.jsonl`))) index += 1;
+    renameSync(file, join(dir, `metrics.${index}.jsonl`));
+  }
   let prev = lastHash(file);
   const lines: string[] = [];
   const rows = takePending();

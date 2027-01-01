@@ -11,9 +11,13 @@ import {
   type Rational,
 } from './posterior.js';
 import {
-  focused, vacuous, combine, decide, belief, plausibility, vacuity,
+  THETA, focused, vacuous, combine, decide, belief, plausibility, vacuity,
   type Mass, type Decision,
 } from './belief.js';
+import { canonicalTier } from './tiers.js';
+import {
+  DEFAULT_POLICY_REGISTRY, policyRational, policyDigest,
+} from './policy.js';
 import type { LocateResult } from './types.js';
 
 export interface BelPolicyShape {
@@ -35,14 +39,25 @@ export interface BellPlacementInput {
   basePlacements?: readonly number[];
   /** Optional evidence about the outer scope matching the same candidate set. */
   scopeMatches?: readonly number[];
+  /** Opt-in calibrated tier weights; omitted uses the policy defaults. */
+  calibratedTierWeights?: Readonly<Partial<Record<string, Rational>>>;
 }
 
 export interface PlacementEvidence {
   mass: Mass;
   decision: Decision;
   conflict: Rational;
+  /** Pairwise K of the most recent combination attempt (0 when none). */
+  pairwiseK: Rational;
+  /** True when a combination was refused because its pairwise K exceeded the gate. */
+  gated?: boolean;
   vacuity: Rational;
   sources: string[];
+  /** Digest of the policy registry applied to these thresholds/weights. */
+  policyDigest: string;
+  /** True when an opt-in calibrated tier weight influenced content mass. */
+  calibrated?: boolean;
+  warnings?: string[];
   conflictReason?: string;
   top?: string;
   belief?: Rational;
@@ -51,39 +66,42 @@ export interface PlacementEvidence {
 
 const LINE = (n: number): string => `line:${n}`;
 
+function parsePolicyRational(text: string): Rational {
+  const q = policyRational(text);
+  return rat(q.num, q.den);
+}
+
 function tierWeight(tier: string): Rational | null {
-  switch (String(tier || '').toLowerCase()) {
-    case 'exact': return rat(4n, 5n);
-    case 'loose': return rat(3n, 4n);
-    case 'collapsed': return rat(2n, 3n);
-    case 'unified': return rat(3n, 5n);
-    case 'fuzzy': return rat(1n, 2n);
-    case 'alignment': return rat(3n, 5n);
-    default: return null;
-  }
+  const key = canonicalTier(tier);
+  if (key === 'none') return null;
+  const text = DEFAULT_POLICY_REGISTRY.placement.tierWeights[key];
+  return text ? parsePolicyRational(text) : null;
 }
 
 function distributionMass(
   entries: ReadonlyArray<{ id: string; weight: Rational }>,
   alpha: Rational,
 ): Mass {
-  // Normalize total weight first; then commit alpha across singleton sets and
-  // leave 1-alpha uncommitted. This is a valid BPA, not a joint likelihood.
+  // Sum the channel weights S. If S < 1 the channel's own residual ignorance
+  // (1 - S) must survive as vacuity: commit alpha*S, not alpha. If S > 1 the
+  // input is not a valid sub-probability distribution, so fail closed vacuous.
   let total = rat(0n, 1n);
   for (const e of entries) if (e.weight.num > 0n) total = addR(total, e.weight);
   if (total.num <= 0n) return vacuous();
+  if (compareRationals(total, rat(1n, 1n)) > 0) return vacuous();
+  const alphaEff = compareRationals(total, rat(1n, 1n)) < 0 ? mulR(alpha, total) : alpha;
   const m = new Map<string, Rational>();
   let committed = rat(0n, 1n);
   for (const e of entries) {
     if (e.weight.num <= 0n) continue;
-    const share = mulR(alpha, divR(e.weight, total));
+    const share = mulR(alphaEff, divR(e.weight, total));
     if (share.num <= 0n) continue;
     const prev = m.get(e.id) ?? rat(0n, 1n);
     m.set(e.id, addR(prev, share));
     committed = addR(committed, share);
   }
   const rest = subR(rat(1n, 1n), committed);
-  if (rest.num > 0n) m.set('*', rest);
+  if (rest.num > 0n) m.set(THETA, rest);
   return { m, conflict: rat(0n, 1n) };
 }
 
@@ -93,71 +111,101 @@ function distributionMass(
  */
 export function placementBelief(input: BellPlacementInput): PlacementEvidence {
   const placements = [...new Set(input.placements.filter((n) => Number.isInteger(n) && n >= 0))].sort((a, b) => a - b);
-  const weight = tierWeight(input.tier);
+  const defaultWeight = tierWeight(input.tier);
+  const tierKey = canonicalTier(input.tier);
+  const override = input.calibratedTierWeights?.[tierKey];
+  const calibrated = !!override && override.num > 0n;
+  const weight = calibrated ? override! : defaultWeight;
   const sources: string[] = [];
+  const warnings: string[] = [];
   let mass: Mass = vacuous();
   let conflict = rat(0n, 1n);
-  const maxConflict = rat(1n, 4n);
+  let pairwiseK = rat(0n, 1n);
+  let gated = false;
+  const policy = DEFAULT_POLICY_REGISTRY.placement;
+  const maxConflict = parsePolicyRational(policy.maxConflict);
+  const alignmentAlpha = parsePolicyRational(policy.alignmentAlpha);
+  const priorWeight = parsePolicyRational(policy.priorWeight);
+  const scopeWeight = parsePolicyRational(policy.scopeWeight);
+  const baseWeight = parsePolicyRational(policy.baseWeight);
+  const defaultDriftWindow = policy.driftWindow;
+
+  const combineGated = (other: Mass): void => {
+    if (compareRationals(conflict, maxConflict) >= 0) return;
+    const trial = combine(mass, other);
+    pairwiseK = trial.pairwiseK;
+    // Dempster's normalization divides by 1-pairwiseK. Refuse to commit a
+    // combination that introduces more conflict than the gate allows, while
+    // retaining the conflict diagnostic for the caller.
+    if (compareRationals(trial.pairwiseK, maxConflict) >= 0) {
+      conflict = trial.conflict;
+      gated = true;
+      return;
+    }
+    mass = trial.mass;
+    conflict = trial.conflict;
+  };
 
   if (placements.length && weight) {
     sources.push(`content:${String(input.tier).toLowerCase()}`);
-    mass = combine(mass, focused(placements.map(LINE), weight)).mass;
-    conflict = mass.conflict;
+    combineGated(focused(placements.map(LINE), weight));
   }
 
   if (input.alignment && input.alignment.length) {
     sources.push('alignment:noisy-channel');
-    const dist = distributionMass(
-      input.alignment.filter((c) => c.p.num > 0n).map((c) => ({ id: LINE(c.start), weight: c.p })),
-      rat(3n, 5n),
-    );
-    // Do not combine once conflict is already above threshold: report it
-    // instead of silently dividing by a vanishing 1-K.
-    if (compareRationals(conflict, maxConflict) < 0) {
-      const next = combine(mass, dist);
-      mass = next.mass;
-      conflict = next.conflict;
+    const positive = input.alignment.filter((c) => c.p.num > 0n);
+    let channelTotal = rat(0n, 1n);
+    for (const c of positive) channelTotal = addR(channelTotal, c.p);
+    if (compareRationals(channelTotal, rat(1n, 1n)) > 0) {
+      warnings.push(`alignment distribution sums to ${channelTotal.num}/${channelTotal.den} > 1; channel evidence ignored`);
+    } else {
+      const dist = distributionMass(
+        positive.map((c) => ({ id: LINE(c.start), weight: c.p })),
+        alignmentAlpha,
+      );
+      combineGated(dist);
     }
   }
 
   if (input.scopeMatches && input.scopeMatches.length) {
     sources.push('scope:enclosing');
-    const scope = focused(input.scopeMatches.map(LINE), rat(1n, 2n));
-    if (compareRationals(conflict, maxConflict) < 0) {
-      const next = combine(mass, scope);
-      mass = next.mass;
-      conflict = next.conflict;
-    }
+    combineGated(focused(input.scopeMatches.map(LINE), scopeWeight));
   }
 
-  if (Number.isFinite(input.startOld)) {
-    const priorLine = Math.max(0, Number(input.startOld) - 1);
-    const window = Number.isFinite(input.driftWindow) ? Number(input.driftWindow) : 200;
-    const near = placements.filter((p) => Math.abs(p - priorLine) <= window);
-    sources.push(`prior:header@${priorLine + 1}`);
-    // If no content placement is within the drift window, the prior votes for
-    // its own line, which intersects no content placement -> honest conflict.
-    const target = near.length ? near : [priorLine];
-    const prior = focused(target.map(LINE), rat(3n, 5n));
-    if (compareRationals(conflict, maxConflict) < 0) {
-      const next = combine(mass, prior);
-      mass = next.mass;
-      conflict = next.conflict;
+  if (input.startOld != null) {
+    if (!Number.isInteger(input.startOld) || Number(input.startOld) < 1) {
+      warnings.push(`invalid startOld ${String(input.startOld)}; header prior ignored`);
+    } else {
+      const priorLine = Number(input.startOld) - 1;
+      const window = Number.isFinite(input.driftWindow) ? Number(input.driftWindow) : defaultDriftWindow;
+      sources.push(`prior:header@${priorLine + 1}`);
+      const distances = placements.map((p) => ({ p, dist: Math.abs(p - priorLine) }));
+      const near = distances.filter((d) => d.dist <= window);
+      if (near.length) {
+        // Soft drift prior: confidence decays with distance instead of clipping
+        // abruptly at the window edge; distance 0 keeps the full prior weight.
+        const minDist = Math.min(...near.map((d) => d.dist));
+        const decay = rat(BigInt(window + 1 - minDist), BigInt(window + 1));
+        combineGated(focused(near.map((d) => LINE(d.p)), mulR(priorWeight, decay)));
+      } else {
+        // No content placement is near the header: the prior votes for its own
+        // line, intersecting no content placement -> honest conflict.
+        combineGated(focused([LINE(priorLine)], priorWeight));
+      }
     }
   }
 
   if (input.basePlacements && input.basePlacements.length) {
     sources.push('journal:pre-image');
     const priorLine = input.basePlacements[0]!;
-    const window = Number.isFinite(input.driftWindow) ? Number(input.driftWindow) : 200;
+    const window = Number.isFinite(input.driftWindow) ? Number(input.driftWindow) : defaultDriftWindow;
     const near = placements.filter((p) => Math.abs(p - priorLine) <= window);
     if (near.length) {
-      const base = focused(near.map(LINE), rat(1n, 2n));
-      if (compareRationals(conflict, maxConflict) < 0) {
-        const next = combine(mass, base);
-        mass = next.mass;
-        conflict = next.conflict;
-      }
+      const minDist = Math.min(...near.map((p) => Math.abs(p - priorLine)));
+      const decay = rat(BigInt(window + 1 - minDist), BigInt(window + 1));
+      combineGated(focused(near.map(LINE), mulR(baseWeight, decay)));
+    } else {
+      warnings.push('journal pre-image placement is outside the drift window; pre-image evidence ignored');
     }
   }
 
@@ -165,7 +213,7 @@ export function placementBelief(input: BellPlacementInput): PlacementEvidence {
   const evidenceEmpty = !hasEvidence && conflict.num === 0n;
   const effectiveMass: Mass = evidenceEmpty ? vacuous() : { ...mass, conflict };
   const decision = decide(effectiveMass, {
-    minBelief: rat(4n, 5n),
+    minBelief: parsePolicyRational(policy.minBelief),
     maxConflict,
   });
   const topRaw = decision.top;
@@ -177,8 +225,13 @@ export function placementBelief(input: BellPlacementInput): PlacementEvidence {
     mass: effectiveMass,
     decision,
     conflict,
+    pairwiseK,
+    ...(gated ? { gated: true } : {}),
     vacuity: vacuity(effectiveMass),
     sources,
+    policyDigest: policyDigest(),
+    ...(calibrated ? { calibrated: true } : {}),
+    ...(warnings.length ? { warnings } : {}),
     ...(conflictReason ? { conflictReason } : {}),
     ...(topRaw ? { top: topRaw.replace(/^line:/, '') } : {}),
     ...(topRaw ? { belief: belief(effectiveMass, topRaw), plausibility: plausibility(effectiveMass, topRaw) } : {}),

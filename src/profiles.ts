@@ -31,7 +31,7 @@ export interface PathProfileValue {
   reason: string;
 }
 
-export type ProfileStatus = 'active' | 'stale' | 'missing' | 'unreadable';
+export type ProfileStatus = 'active' | 'stale' | 'missing' | 'unreadable' | 'unchecked';
 
 export interface ResolvedPathProfile {
   status: ProfileStatus;
@@ -120,14 +120,21 @@ export function recordPathProfile(
   const existing = profileForHash(root, hash, opts);
   const base = existing.status === 'active' && existing.profile ? existing.profile : null;
   const digest = input.digest ?? fileDigest(root, rel);
+  const pick = <T>(next: T | undefined, previous: T | undefined): T | undefined => (next !== undefined ? next : previous);
+  const eol = pick(input.eol, base?.eol);
+  const bom = pick(input.bom, base?.bom);
+  const mode = pick(input.mode, base?.mode);
+  const maxContext = pick(input.maxContext, base?.maxContext);
+  const fuzzy = pick(input.fuzzy, base?.fuzzy);
+  const readFirst = pick(input.readFirst, base?.readFirst);
   const value: PathProfileValue = {
     pathHash: hash,
-    ...(input.eol ?? base?.eol ? { eol: input.eol ?? base?.eol } : {}),
-    ...(input.bom ?? base?.bom ? { bom: input.bom ?? base?.bom } : {}),
-    ...(input.mode ?? base?.mode ? { mode: input.mode ?? base?.mode } : {}),
-    ...(input.maxContext ?? base?.maxContext ? { maxContext: input.maxContext ?? base?.maxContext } : {}),
-    ...(input.fuzzy ?? base?.fuzzy ? { fuzzy: input.fuzzy ?? base?.fuzzy } : {}),
-    ...(input.readFirst ?? base?.readFirst ? { readFirst: input.readFirst ?? base?.readFirst } : {}),
+    ...(eol !== undefined ? { eol } : {}),
+    ...(bom !== undefined ? { bom } : {}),
+    ...(mode !== undefined ? { mode } : {}),
+    ...(maxContext !== undefined ? { maxContext } : {}),
+    ...(fuzzy !== undefined ? { fuzzy } : {}),
+    ...(readFirst !== undefined ? { readFirst } : {}),
     digest,
     evidence: [...new Set([...(base?.evidence || []), ...(input.evidence || [])].map(String))],
     reason: input.reason || 'learned path profile',
@@ -189,11 +196,12 @@ export function profileForPath(
   return { ...resolved, actualDigest: actual };
 }
 
-/** Active profile entries with their current drift status. */
+/** Profile entries by salted hash; byte status is `unchecked` without a path. */
 export function pathProfiles(root: string, opts: Opts = {}, now = Date.now()): Array<{
   hash: string;
   profile: PathProfileValue;
-  status: 'active' | 'stale';
+  status: 'unchecked';
+  expectedDigest?: string;
   currentDigest?: string;
   entry: LearningEntry;
 }> {
@@ -201,10 +209,13 @@ export function pathProfiles(root: string, opts: Opts = {}, now = Date.now()): A
   return active.map((entry) => {
     const profile = entry.value as PathProfileValue;
     const hash = String(entry.id);
-    // Profiles are keyed by salted hash, so drift can only be checked when a
-    // caller supplies the path. Here we report the stored digest; runtime
-    // callers use profileForPath for byte-verified status.
-    return { hash, profile, status: 'active', entry };
+    // Profiles are keyed by salted hash, so drift cannot be checked here.
+    // Callers that know the path use profileForPath for byte-verified status.
+    return {
+      hash, profile, status: 'unchecked' as const,
+      ...(profile.digest ? { expectedDigest: profile.digest } : {}),
+      entry,
+    };
   });
 }
 

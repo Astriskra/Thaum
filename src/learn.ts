@@ -9,6 +9,7 @@
 // normal audit/replay/recover machinery covers learning too.
 
 import { createHash } from 'node:crypto';
+import { canonicalJson } from './canonical.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { relative, resolve, join } from 'node:path';
 import { readMetrics, record } from './metrics.js';
@@ -1174,13 +1175,6 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
     pid: proposalFingerprint(p),
     applicable: p.proof.status === 'proven' && p.quorum.ok,
   }));
-}
-
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  const obj = value as Record<string, unknown>;
-  return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
 }
 
 function proposalFingerprint(p: Pick<Draft, 'kind' | 'key' | 'value'>): string {

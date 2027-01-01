@@ -23,8 +23,12 @@
 // boundary the metrics ledger already keeps: no paths, no file contents. This
 // module inherits that privacy boundary rather than widening it.
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import {
+  isVerdictRecord, verdictOutcomeOf, normalizeVerdictFields,
+} from './verdict-rows.js';
+import { DEFAULT_POLICY_REGISTRY, policyDigest, policyRational } from './policy.js';
 
 /* ------------------------------- rationals ------------------------------- */
 
@@ -174,31 +178,8 @@ export interface VerdictBatch {
 
 const OUTCOMES = new Set(['ok', 'failed', 'unknown']);
 
-function pick(r: Record<string, unknown>, key: string): unknown {
-  if (r[key] !== undefined) return r[key];
-  for (const holder of [r.value, r.tags, r.fields]) {
-    if (holder && typeof holder === 'object') {
-      const v = (holder as Record<string, unknown>)[key];
-      if (v !== undefined) return v;
-    }
-  }
-  return undefined;
-}
-
-/**
- * The metrics ledger writes `tool_verdict` rows as `{ name, tags: { verdict } }`
- * while other producers/tests use `{ event|metric|type: 'tool_verdict', outcome }`.
- * Accept both documented spellings rather than silently skipping a whole ledger.
- */
-function pickOutcome(r: Record<string, unknown>): unknown {
-  const direct = pick(r, 'outcome');
-  if (direct !== undefined) return direct;
-  return pick(r, 'verdict');
-}
-
 function looksLikeVerdict(r: Record<string, unknown>): boolean {
-  return r.event === 'tool_verdict' || r.type === 'tool_verdict'
-    || r.metric === 'tool_verdict' || r.name === 'tool_verdict';
+  return isVerdictRecord(r);
 }
 
 /**
@@ -227,32 +208,58 @@ export function verdictsFromMetricsFile(file: string): VerdictBatch {
     if (!parsed || typeof parsed !== 'object') continue;
     const r = parsed as Record<string, unknown>;
     if (!looksLikeVerdict(r)) continue;
-    const outcome = pickOutcome(r);
+    const outcome = verdictOutcomeOf(r);
     if (typeof outcome !== 'string' || !OUTCOMES.has(outcome)) { badLines += 1; continue; }
-    const kind = pick(r, 'kind');
-    const reason = pick(r, 'reason');
+    const { kind, reason } = normalizeVerdictFields(r);
     rows.push({
       outcome: outcome as VerdictRow['outcome'],
-      ...(typeof kind === 'string' && kind ? { kind } : {}),
-      ...(typeof reason === 'string' && reason ? { reason } : {}),
+      ...(kind ? { kind } : {}),
+      ...(reason ? { reason } : {}),
     });
   }
   return { file, missing: false, rows, badLines, digest };
 }
 
-/* Stamp-keyed cache: a ledger is read many times per turn, parsed once. */
-const cache = new Map<string, { stamp: string; batch: VerdictBatch }>();
+/* Content-digest-keyed cache: a ledger is read many times per turn, parsed once. */
+const cache = new Map<string, { digest: string; batch: VerdictBatch }>();
 
 export function verdictsFromMetricsFileCached(file: string): VerdictBatch {
-  let stamp = 'missing';
+  let buf: Buffer;
   try {
-    const s = statSync(file);
-    stamp = `${s.size}:${s.mtimeMs}`;
-  } catch { stamp = 'missing'; }
+    buf = readFileSync(file);
+  } catch {
+    cache.delete(file);
+    return { file, missing: true, rows: [], badLines: 0, digest: null };
+  }
+  // Key by the file's content digest (not size:mtime, which misses same-ms appends).
+  const fullDigest = createHash('sha256').update(buf).digest('hex');
   const hit = cache.get(file);
-  if (hit && hit.stamp === stamp) return hit.batch;
-  const batch = verdictsFromMetricsFile(file);
-  cache.set(file, { stamp, batch });
+  if (hit && hit.digest === fullDigest) return hit.batch;
+  const raw = buf.toString('utf8');
+  const rows: VerdictRow[] = [];
+  let badLines = 0;
+  for (const line of raw.split('\n')) {
+    const text = line.trim();
+    if (!text) continue;
+    let parsed: unknown;
+    try { parsed = JSON.parse(text); } catch { badLines += 1; continue; }
+    if (!parsed || typeof parsed !== 'object') continue;
+    const r = parsed as Record<string, unknown>;
+    if (!isVerdictRecord(r)) continue;
+    const outcome = verdictOutcomeOf(r);
+    if (typeof outcome !== 'string' || !OUTCOMES.has(outcome)) { badLines += 1; continue; }
+    const { kind, reason } = normalizeVerdictFields(r);
+    rows.push({
+      outcome: outcome as VerdictRow['outcome'],
+      ...(kind ? { kind } : {}),
+      ...(reason ? { reason } : {}),
+    });
+  }
+  const batch: VerdictBatch = {
+    file, missing: false, rows, badLines,
+    digest: fullDigest.slice(0, 16),
+  };
+  cache.set(file, { digest: fullDigest, batch });
   if (cache.size > 16) {
     const oldest = cache.keys().next().value;
     if (typeof oldest === 'string') cache.delete(oldest);
@@ -269,11 +276,49 @@ export function verdictsDefaultPath(root: string): string {
 
 /* -------------------------------- buckets -------------------------------- */
 
-/** Fixed-vocabulary tag: lowercase, `[a-z0-9_-]`, ≤32 chars. No paths. */
+const TAG_VARIANTS = new Map<string, Set<string>>();
+
+/**
+ * Fixed-vocabulary tag: lowercase, `[a-z0-9_-]`, bounded length. No paths.
+ * Long raw inputs get a deterministic hash suffix so distinct long reasons do
+ * not merge; short inputs that normalize together are recorded as collisions
+ * (queryable via tagCollisionReport) instead of silently conflating evidence.
+ */
 export function tag(value: unknown): string {
-  const t = String(value ?? '').toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 32);
-  return t || 'other';
+  const raw = String(value ?? '').trim();
+  if (!raw) return 'other';
+  const base = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  let out = base || 'other';
+  if (raw.length > 32 || out.length > 32) {
+    out = `${out.slice(0, 24)}_${createHash('sha256').update(raw).digest('hex').slice(0, 8)}`;
+  }
+  let variants = TAG_VARIANTS.get(out);
+  if (!variants) { variants = new Set<string>(); TAG_VARIANTS.set(out, variants); }
+  variants.add(raw);
+  return out;
 }
+
+export interface TagCollision {
+  tag: string;
+  variants: number;
+  /** Deterministic sample of raw spellings (bounded, no path policy change). */
+  examples: string[];
+}
+
+/** Tags that merged more than one distinct raw spelling. */
+export function tagCollisionReport(): TagCollision[] {
+  const out: TagCollision[] = [];
+  for (const [tagValue, variants] of TAG_VARIANTS) {
+    if (variants.size <= 1) continue;
+    out.push({
+      tag: tagValue, variants: variants.size,
+      examples: [...variants].sort().slice(0, 5),
+    });
+  }
+  return out.sort((a, b) => a.tag.localeCompare(b.tag));
+}
+
+export function clearTagCollisionReport(): void { TAG_VARIANTS.clear(); }
 
 /** Bucket for "will the repair for this failure shape land?" */
 export function repairBucket(kind?: string, reason?: string): string {
@@ -361,14 +406,9 @@ export function measure(
   opts: { prior?: Smooth; minTrials?: number | bigint } = {},
 ): Posterior {
   const minTrials = toBig(opts.minTrials, 0n);
-  let successes = 0n;
-  let trials = 0n;
-  for (const r of batch.rows) {
-    if (r.outcome !== 'ok' && r.outcome !== 'failed') continue;
-    if (bucketOf(r) !== bucket) continue;
-    trials += 1n;
-    if (r.outcome === 'ok') successes += 1n;
-  }
+  const counts = countsByBucket(batch.rows, bucketOf).get(bucket);
+  const successes = counts?.successes ?? 0n;
+  const trials = counts?.trials ?? 0n;
   if (trials === 0n) {
     return withJson({ status: 'unknown', bucket, reason: 'no recorded verdicts for this bucket' });
   }
@@ -393,12 +433,28 @@ export interface Policy {
   declineBelow: Rational;
 }
 
-/** Defaults are deliberately conservative: 8 trials, act at ≥ 4/5, decline at ≤ 1/5. */
-export const DEFAULT_POLICY: Policy = {
-  minTrials: 8n,
-  autoAbove: rat(4n, 5n),
-  declineBelow: rat(1n, 5n),
-};
+/** Defaults come from the policy registry: 8 trials, act at ≥ 4/5, decline at ≤ 1/5. */
+export const DEFAULT_POLICY: Policy = (() => {
+  const d = DEFAULT_POLICY_REGISTRY.decision;
+  const auto = policyRational(d.autoAbove);
+  const decline = policyRational(d.declineBelow);
+  return {
+    minTrials: BigInt(d.minTrials),
+    autoAbove: rat(auto.num, auto.den),
+    declineBelow: rat(decline.num, decline.den),
+  };
+})();
+
+export interface DecisionCertificate {
+  /** Exact e-process wealth for successes/failures under p0=1/2, p1=3/4, alpha=1/2. */
+  eValue: Rational;
+  threshold: Rational;
+  alpha: Rational;
+  p0: Rational;
+  p1: Rational;
+  sufficient: boolean;
+  policyDigest: string;
+}
 
 export interface Decision {
   action: 'auto' | 'ask' | 'decline' | 'unknown';
@@ -407,34 +463,69 @@ export interface Decision {
   trials: bigint | null;
   /** The claim, in words a human can check. */
   why: string;
+  policyDigest?: string;
+  certificate?: DecisionCertificate;
+}
+
+function powR(base: Rational, exp: bigint): Rational {
+  let e = exp < 0n ? -exp : exp;
+  let b = base;
+  let out = rat(1n, 1n);
+  while (e > 0n) {
+    if (e & 1n) out = mulR(out, b);
+    b = mulR(b, b);
+    e >>= 1n;
+  }
+  return exp < 0n ? divR(rat(1n, 1n), out) : out;
+}
+
+function decisionCertificate(counts: BetaCounts): DecisionCertificate {
+  const p0 = rat(1n, 2n);
+  const p1 = rat(3n, 4n);
+  const alpha = rat(1n, 2n);
+  const successes = counts.successes;
+  const failures = counts.trials - counts.successes;
+  // Kelly lambda at p0=1/2, p1=3/4 is 1, so per-step factors are 3/2 (ok) and 1/2 (failed).
+  const eValue = mulR(powR(rat(3n, 2n), successes), powR(rat(1n, 2n), failures));
+  const threshold = divR(rat(1n, 1n), alpha);
+  return {
+    eValue, threshold, alpha, p0, p1,
+    sufficient: compareRationals(eValue, threshold) >= 0,
+    policyDigest: policyDigest(),
+  };
 }
 
 export function decide(post: Posterior, policy: Policy = DEFAULT_POLICY): Decision {
+  const digest = policyDigest();
   if (post.status === 'unknown') {
-    return { action: 'unknown', bucket: post.bucket, p: null, trials: null, why: post.reason };
+    return { action: 'unknown', bucket: post.bucket, p: null, trials: null, why: post.reason, policyDigest: digest };
   }
   const minTrials = toBig(policy.minTrials, 0n);
   if (post.counts.trials < minTrials) {
     return {
       action: 'unknown', bucket: post.bucket, p: null, trials: post.counts.trials,
-      why: `only ${post.counts.trials} trial(s); the policy requires ${minTrials}`,
+      why: `only ${post.counts.trials} trial(s); the policy requires ${minTrials}`, policyDigest: digest,
     };
   }
   if (compareRationals(post.p, policy.autoAbove) >= 0) {
     return {
       action: 'auto', bucket: post.bucket, p: post.p, trials: post.counts.trials,
       why: `${formatRational(post.p)} >= ${formatRational(policy.autoAbove)} over ${post.counts.trials} trial(s)`,
+      policyDigest: digest,
+      certificate: decisionCertificate(post.counts),
     };
   }
   if (compareRationals(post.p, policy.declineBelow) <= 0) {
     return {
       action: 'decline', bucket: post.bucket, p: post.p, trials: post.counts.trials,
       why: `${formatRational(post.p)} <= ${formatRational(policy.declineBelow)} over ${post.counts.trials} trial(s)`,
+      policyDigest: digest,
     };
   }
   return {
     action: 'ask', bucket: post.bucket, p: post.p, trials: post.counts.trials,
     why: `${formatRational(policy.declineBelow)} < ${formatRational(post.p)} < ${formatRational(policy.autoAbove)} over ${post.counts.trials} trial(s)`,
+    policyDigest: digest,
   };
 }
 

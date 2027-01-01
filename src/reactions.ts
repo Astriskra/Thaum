@@ -168,6 +168,23 @@ function maxRepeat(body: string): number {
   return max;
 }
 
+/** Read-only view of the closed-class reaction lexicons for conformance tests. */
+export const REACTION_LEXICONS: Readonly<{ en: Readonly<Record<string, ReactionKind>>; zh: Readonly<Record<string, ReactionKind>> }> = {
+  en: EN_KINDS,
+  zh: ZH_KINDS,
+};
+
+/** Deterministic collision report: keys present in both scripts with conflicting kinds. */
+export function reactionLexiconCollisions(): Array<{ key: string; en: ReactionKind; zh: ReactionKind }> {
+  const out: Array<{ key: string; en: ReactionKind; zh: ReactionKind }> = [];
+  for (const key of Object.keys(EN_KINDS).sort()) {
+    if (Object.prototype.hasOwnProperty.call(ZH_KINDS, key) && ZH_KINDS[key] !== EN_KINDS[key]) {
+      out.push({ key, en: EN_KINDS[key]!, zh: ZH_KINDS[key]! });
+    }
+  }
+  return out;
+}
+
 function collapseLatinRepeats(body: string): string {
   return body.toLowerCase().replace(/([a-z])\1+/g, '$1');
 }
@@ -246,8 +263,9 @@ export function parseReaction(input: unknown): ReactionValue | null {
   if (HAN_RE.test(body)) {
     const rawHan = body.replace(/\s+/g, '');
     if ([...rawHan].length > 10) return null;
-    const base = collapseHanRepeats(rawHan);
-    let kind = ZH_KINDS[base];
+    const collapsed = collapseHanRepeats(rawHan);
+    const base = ZH_KINDS[rawHan] !== undefined ? rawHan : collapsed;
+    let kind = ZH_KINDS[rawHan] ?? ZH_KINDS[collapsed];
     // "啊？" / "嗯？" read as confusion; bare "啊" is surprise, bare "嗯" acknowledgement.
     if (!kind && base === '哦' && punctuation === 'question') kind = 'confusion';
     if (!kind) return null;

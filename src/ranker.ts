@@ -10,6 +10,10 @@
 //   * a missing or mismatched `rankerModelSha` pin fails closed.
 
 import { createHash } from 'node:crypto';
+import { canonicalJson } from './canonical.js';
+import {
+  harnessVerdictOutcome, isVerdictRecord, normalizeVerdictFields, pickVerdictField,
+} from './verdict-rows.js';
 import type { EvidenceRef } from './claim.js';
 import type { Opts } from './types.js';
 
@@ -36,14 +40,7 @@ export interface RankerPin {
 const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
 
 function stableJson(value: unknown): string {
-  if (value === null || value === undefined) return 'null';
-  if (typeof value === 'number') return Number.isFinite(value) ? JSON.stringify(value) : 'null';
-  if (typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
-  if (typeof value !== 'object') return 'null';
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(',')}}`;
+  return canonicalJson(value);
 }
 
 export function canonicalRankerJson(artifact: RankerArtifact): string {
@@ -237,7 +234,7 @@ export function rankCandidates<T>(
     const scoreNumber = Number(score);
     ranked.push({
       item, index,
-      score: Number.isSafeInteger(scoreNumber) ? scoreNumber : scoreNumber,
+      score: scoreNumber,
       scoreExact: score.toString(),
       features,
     });
@@ -354,10 +351,7 @@ export interface HarnessLabelSet {
 
 /** Only a direct harness tool verdict is an admissible training label. */
 export function isHarnessVerdictRow(row: Record<string, any> | null | undefined): boolean {
-  if (!row || typeof row !== 'object') return false;
-  if (row.name !== 'tool_verdict') return false;
-  const tags = row.tags && typeof row.tags === 'object' ? row.tags : {};
-  return tags.verdict === 'ok' || tags.verdict === 'failed';
+  return harnessVerdictOutcome(row) !== null;
 }
 
 /**
@@ -370,38 +364,45 @@ export function extractHarnessVerdictLabels(rows: readonly Record<string, any>[]
   const examples: HarnessLabelExample[] = [];
   const rejected: RejectedLabelRow[] = [];
   rows.forEach((row, index) => {
-    const name = String(row?.name ?? 'unknown');
+    const name = String(row?.name ?? row?.event ?? row?.metric ?? row?.type ?? 'unknown');
     if (!row || typeof row !== 'object') {
       rejected.push({ index, source: name, reason: 'row is not an object' });
       return;
     }
-    if (name !== 'tool_verdict') {
+    if (!isVerdictRecord(row)) {
       rejected.push({
         index, source: name,
         reason: name === 'feedback' ? 'manual feedback is not a harness verdict' : 'not a direct harness tool verdict',
       });
       return;
     }
-    const tags = row.tags && typeof row.tags === 'object' ? row.tags : {};
-    const verdict = String(tags.verdict ?? '');
-    if (verdict !== 'ok' && verdict !== 'failed') {
-      rejected.push({ index, source: name, reason: `verdict "${verdict || 'missing'}" is not a harness label` });
+    const verdict = harnessVerdictOutcome(row);
+    if (!verdict) {
+      const raw = String(normalizeVerdictFields(row).outcome ?? '');
+      rejected.push({ index, source: name, reason: `verdict "${raw || 'missing'}" is not a harness label` });
       return;
     }
     const id = typeof row.hash === 'string' && row.hash ? row.hash : `seq:${String(row.seq ?? index)}`;
     const fixed = (value: unknown): string | undefined =>
       typeof value === 'string' && /^[a-z0-9_:.+-]{1,40}$/.test(value) ? value : undefined;
+    const fields = normalizeVerdictFields(row);
+    const kind = fixed(fields.kind ?? pickVerdictField(row, 'kind'));
+    const reason = fixed(fields.reason ?? pickVerdictField(row, 'reason'));
+    const lang = fixed(pickVerdictField(row, 'lang'));
+    const tier = fixed(pickVerdictField(row, 'tier'));
+    const shape = fixed(pickVerdictField(row, 'shape'));
+    const candidates = fixed(pickVerdictField(row, 'candidates'));
     examples.push({
       source: 'harness-verdict',
       id,
       label: verdict === 'ok' ? 1 : 0,
       outcome: verdict,
-      ...(fixed(tags.kind) ? { kind: fixed(tags.kind)! } : {}),
-      ...(fixed(tags.reason) ? { reason: fixed(tags.reason)! } : {}),
-      ...(fixed(tags.lang) ? { lang: fixed(tags.lang)! } : {}),
-      ...(fixed(tags.tier) ? { tier: fixed(tags.tier)! } : {}),
-      ...(fixed(tags.shape) ? { shape: fixed(tags.shape)! } : {}),
-      ...(fixed(tags.candidates) ? { candidates: fixed(tags.candidates)! } : {}),
+      ...(kind ? { kind } : {}),
+      ...(reason ? { reason } : {}),
+      ...(lang ? { lang } : {}),
+      ...(tier ? { tier } : {}),
+      ...(shape ? { shape } : {}),
+      ...(candidates ? { candidates } : {}),
     });
   });
   return { source: 'harness-verdict-only', examples, rejected, totalRows: rows.length };

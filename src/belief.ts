@@ -111,7 +111,7 @@ function normalizeMap(acc: Map<Key, Rational>): Map<Key, Rational> {
  * conflict mass K. Total conflict is refused as vacuous mass with conflict 1;
  * callers must never divide by 1-K silently.
  */
-export function combine(a: Mass, b: Mass): { mass: Mass; conflict: Rational } {
+export function combine(a: Mass, b: Mass): { mass: Mass; conflict: Rational; pairwiseK: Rational } {
   const acc = new Map<Key, Rational>();
   let K = ZERO;
   for (const [ka, ma] of a.m) {
@@ -146,11 +146,13 @@ export function combine(a: Mass, b: Mass): { mass: Mass; conflict: Rational } {
     return {
       mass: { m: new Map([[THETA, ONE]]), conflict: cumulative, lastConflict: K, ...extra },
       conflict: K,
+      pairwiseK: K,
     };
   }
   return {
     mass: { m: normalizeMap(acc), conflict: cumulative, lastConflict: K, ...extra },
     conflict: K,
+    pairwiseK: K,
   };
 }
 

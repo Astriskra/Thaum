@@ -1,15 +1,17 @@
 // Deterministic candidate scoring for pathless probe binding.
 //
 // The margin is the evidence: binding is allowed only when the winner is exact
-// and clearly ahead of the runner-up; ties still ask.
+// and clearly ahead of the runner-up; ties still ask. Scoring is pure: callers
+// record metrics from the decision, not from inside the scorer.
 
-import { record } from './metrics.js';
+import { canonicalTier } from './tiers.js';
+import { DEFAULT_POLICY_REGISTRY, policyRational } from './policy.js';
 
 export interface ProbeCandidate {
   path: string;
   /** 0..1 score. */
   score: number;
-  tier: 'exact' | 'ws' | 'token' | 'fuzzy';
+  tier: 'exact' | 'ws' | 'token' | 'fuzzy' | 'none';
   matched: number;
   total: number;
   why: string;
@@ -19,13 +21,18 @@ export function rankProbeCandidates(candidates: readonly ProbeCandidate[]): Prob
   return [...candidates].sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
 }
 
+function policyNumber(text: string): number {
+  const q = policyRational(text);
+  return Number(q.num) / Number(q.den);
+}
+const PROBE_MIN_SCORE = policyNumber(DEFAULT_POLICY_REGISTRY.probe.minScore);
+const PROBE_MIN_MARGIN = policyNumber(DEFAULT_POLICY_REGISTRY.probe.minMargin);
+
 export function autoBind(probe: readonly ProbeCandidate[]): ProbeCandidate | null {
   const [top, second] = rankProbeCandidates(probe);
   if (!top) return null;
   const margin = top.score - (second?.score ?? 0);
-  const bind = top.score >= 0.98 && margin >= 0.02;
-  try { record(bind ? 'probe.auto_bound' : 'probe.asked'); } catch { /* metrics are best effort */ }
-  return bind ? top : null;
+  return top.score >= PROBE_MIN_SCORE && margin >= PROBE_MIN_MARGIN ? top : null;
 }
 
 export function probeMargin(probe: readonly ProbeCandidate[]): { top: ProbeCandidate | null; second: ProbeCandidate | null; margin: number } {
@@ -41,14 +48,17 @@ export function scoreProbeCandidate(candidate: {
   total?: number;
   why?: string;
 }): ProbeCandidate {
-  const tier: ProbeCandidate['tier'] = candidate.tier === 'exact' ? 'exact'
-    : candidate.tier === 'loose' || candidate.tier === 'collapsed' ? 'ws'
-      : candidate.tier === 'unified' ? 'token' : 'fuzzy';
+  const ct = canonicalTier(candidate.tier);
+  const tier: ProbeCandidate['tier'] = ct === 'exact' ? 'exact'
+    : ct === 'loose' || ct === 'collapsed' ? 'ws'
+      : ct === 'unified' ? 'token'
+        : ct === 'fuzzy' ? 'fuzzy' : 'none';
   const matched = candidate.matched ?? 1;
   const total = Math.max(1, candidate.total ?? matched);
-  const base = tier === 'exact' ? 1 : tier === 'ws' ? 0.98 : tier === 'token' ? 0.95 : 0.9;
+  const bases = DEFAULT_POLICY_REGISTRY.probe.tierBases;
+  const base = policyNumber(bases[tier] ?? '0/1');
   // Below-perfect tiers are scaled by the coverage of matched/total units.
-  const score = tier === 'exact' ? base : Math.round(base * Math.min(1, matched / total) * 1000) / 1000;
+  const score = tier === 'none' ? 0 : tier === 'exact' ? base : Math.round(base * Math.min(1, matched / total) * 1000) / 1000;
   return {
     path: candidate.path,
     score,

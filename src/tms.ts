@@ -12,6 +12,7 @@
 // invalidates it), and a preference is a claim with evidence and explicit
 // alternatives.
 
+import { canonicalJson } from './canonical.js';
 import {
   type Claim, type ClaimStatus, type EvidenceRef, type ClaimOptions,
   derived, proven, observed, unknown, isKnown, isPass, isClaim, invalidate, nonEmptyEvidence,
@@ -281,22 +282,8 @@ export function resolvePreference<T = unknown>(
   };
 }
 
-/** Deterministic JSON for versioned rules/snapshots. */
-export function canonicalJson(value: unknown): string {
-  const walk = (v: unknown): unknown => {
-    if (Array.isArray(v)) return v.map(walk);
-    if (v && typeof v === 'object') {
-      const out: Record<string, unknown> = {};
-      for (const k of Object.keys(v as Record<string, unknown>).sort()) {
-        const val = (v as Record<string, unknown>)[k];
-        if (val !== undefined) out[k] = walk(val);
-      }
-      return out;
-    }
-    return v;
-  };
-  return JSON.stringify(walk(value));
-}
+/** Deterministic JSON for versioned rules/snapshots (shared canonicalizer). */
+export { canonicalJson };
 
 /**
  * In-memory TMS graph. It is deterministic: iteration order is insertion order

@@ -23,10 +23,11 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { analyzeApiImpact, type ApiChange, type ApiCallSite } from './api-impact.js';
 import { buildCodeIndex, findCallSitesForDeclaration } from './code-intel.js';
 import {
-  derived, observed, unknown, isPass, type Claim, type EvidenceRef,
+  derived, observed, unknown, isPass, nonEmptyEvidence, type Claim, type EvidenceRef,
 } from './claim.js';
 import type { Change, Hunk, Op, Opts } from './types.js';
 
@@ -108,11 +109,22 @@ export interface OfflineCommitResult {
   /** Forced candidates that differ from the after-commit bytes. */
   mismatches: number;
   exactMatchRate: number | null;
+  /** Forced candidates whose specific old->new edit landed at the predicted line. */
+  landedCandidates: number;
+  candidateTotal: number;
+  candidateRate: number | null;
   siteCoverage: number;
   typecheck: {
     status: 'passed' | 'failed' | 'not-run' | 'unknown';
+    /** Fresh diagnostics versus the before snapshot (true regressions). */
     regressions: number | null;
-    claim: Claim<{ regressions: number | null }>;
+    /** Baseline diagnostics absent from the predicted snapshot (checkable improvement). */
+    fixed: number | null;
+    /** Total baseline diagnostics observed. */
+    baselineDiagnostics: number | null;
+    tscVersion?: string;
+    tsconfigDigest?: string;
+    claim: Claim<{ regressions: number | null; fixed?: number | null }>;
     detail: string;
   };
 }
@@ -130,13 +142,23 @@ export interface OfflineReport {
     exactMatches: number;
     mismatches: number;
     exactMatchRate: number | null;
+    landedCandidates: number;
+    candidateTotal: number;
+    candidateRate: number | null;
     typecheckRegressions: number | null;
+    typecheckFixed: number | null;
   };
   warnings: string[];
 }
 
 const sha256 = (value: unknown): string => createHash('sha256').update(String(value ?? '')).digest('hex');
 const normPath = (path: unknown): string => String(path ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+
+function normalizeFiles(files: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [path, text] of Object.entries(files || {})) out[normPath(path)] = text;
+  return out;
+}
 
 function copyFiles(root: string, files: Record<string, string>): void {
   for (const [path, content] of Object.entries(files)) {
@@ -570,10 +592,12 @@ export function classifyApiChangeSites(change: ApiChange): PropagationSite[] {
 
 /** Analyze one in-memory before/after repository pair. */
 export function analyzePropagationPair(
-  beforeFiles: Record<string, string>,
-  afterFiles: Record<string, string>,
+  beforeFilesRaw: Record<string, string>,
+  afterFilesRaw: Record<string, string>,
   opts: Opts = {},
 ): PropPairReport {
+  const beforeFiles = normalizeFiles(beforeFilesRaw);
+  const afterFiles = normalizeFiles(afterFilesRaw);
   const warnings: string[] = [];
   const temp = mkdtempSync(join(tmpdir(), 'thaum-prop-'));
   try {
@@ -666,88 +690,217 @@ export function applyPropagationCandidate(
   return null;
 }
 
+function packageRoot(): string {
+  let dir = dirname(fileURLToPath(import.meta.url));
+  for (let i = 0; i < 8; i += 1) {
+    if (existsSync(join(dir, 'package.json'))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return process.cwd();
+}
+
+function typescriptVersion(): string | undefined {
+  try {
+    const pkg = JSON.parse(readFileSync(join(packageRoot(), 'node_modules', 'typescript', 'package.json'), 'utf8')) as { version?: unknown };
+    return typeof pkg.version === 'string' ? pkg.version : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+interface TscDiagnostic {
+  key: string;
+  file: string;
+  line: number;
+  column: number;
+  code: string;
+}
+
+function parseTscDiagnostics(output: string, root: string): TscDiagnostic[] {
+  const text = String(output ?? '').replace(/\r\n/g, '\n');
+  const re = /^(.+?)\((\d+),(\d+)\): error TS(\d+):/gm;
+  const out: TscDiagnostic[] = [];
+  const seen = new Set<string>();
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text))) {
+    const rawFile = match[1]!.trim();
+    const abs = resolve(root, rawFile);
+    let rel = relative(root, abs).replace(/\\/g, '/');
+    if (rel.startsWith('..')) rel = rawFile.replace(/\\/g, '/');
+    const code = match[4]!;
+    const line = Number(match[2]);
+    const column = Number(match[3]);
+    const key = `${rel}|${code}|${line}|${column}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ key, file: rel, line, column, code });
+  }
+  out.sort((a, b) => a.key.localeCompare(b.key));
+  return out;
+}
+
+type TscRun =
+  | { kind: 'ok' | 'failed'; output: string }
+  | { kind: 'timeout'; output: string; message: string }
+  | { kind: 'error'; output: string; message: string };
+
+function prepareTscRoot(root: string, files: Record<string, string>): { tsconfigDigest: string } {
+  rmSync(root, { recursive: true, force: true });
+  mkdirSync(root, { recursive: true });
+  copyFiles(root, files);
+  let tsconfigText = files['tsconfig.json'];
+  if (!tsconfigText) {
+    tsconfigText = JSON.stringify({
+      compilerOptions: {
+        target: 'ES2020', module: 'ESNext', moduleResolution: 'bundler',
+        strict: true, noEmit: true, skipLibCheck: true, allowJs: true,
+      },
+      include: ['**/*.ts', '**/*.tsx'],
+    }, null, 2);
+    writeFileSync(join(root, 'tsconfig.json'), tsconfigText);
+  }
+  return { tsconfigDigest: sha256(tsconfigText) };
+}
+
+function runTscOnce(tsc: string, root: string, budgetMs: number): TscRun {
+  try {
+    execFileSync(process.execPath, [tsc, '--noEmit', '--pretty', 'false', '-p', join(root, 'tsconfig.json')], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: budgetMs,
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { kind: 'ok', output: '' };
+  } catch (err) {
+    const e = err as { killed?: boolean; signal?: string; status?: number; code?: string; message?: string; stdout?: unknown; stderr?: unknown };
+    const output = `${e.stdout ?? ''}${e.stderr ?? ''}`.trim();
+    if (e.killed || e.signal === 'SIGTERM' || e.code === 'ETIMEDOUT') {
+      return { kind: 'timeout', output, message: `exceeded budget ${budgetMs}ms` };
+    }
+    if (typeof e.status === 'number') return { kind: 'failed', output };
+    return { kind: 'error', output, message: String(e.message || e.code || 'tsc could not be started') };
+  }
+}
+
 function oracleTypecheck(
-  files: Record<string, string>,
+  beforeFilesRaw: Record<string, string>,
+  predictedFilesRaw: Record<string, string>,
   opts: Opts,
 ): OfflineCommitResult['typecheck'] {
   const budgetMs = Number(opts.oracleBudgetMs ?? 60_000);
+  const unknownResult = (
+    reason: string,
+    detail: string,
+    extra: Partial<Pick<OfflineCommitResult['typecheck'], 'tscVersion' | 'tsconfigDigest'>> = {},
+  ): OfflineCommitResult['typecheck'] => ({
+    status: 'unknown',
+    regressions: null,
+    fixed: null,
+    baselineDiagnostics: null,
+    ...extra,
+    claim: unknown<{ regressions: number | null; fixed?: number | null }>(reason, {
+      about: ['oracle:typecheck'],
+      assumes: ['dependency:typescript'],
+    }),
+    detail,
+  });
+  if (opts.oracle !== 'tsc' && opts.typecheck !== true) {
+    return {
+      status: 'not-run',
+      regressions: null,
+      fixed: null,
+      baselineDiagnostics: null,
+      claim: unknown<{ regressions: number | null; fixed?: number | null }>('typecheck oracle not requested (set oracle:"tsc" or typecheck:true)', {
+        about: ['oracle:typecheck'],
+        assumes: ['dependency:typescript'],
+      }),
+      detail: 'typecheck oracle not run; regression count is unknown, not zero',
+    };
+  }
+  const tsc = resolve(packageRoot(), 'node_modules', 'typescript', 'bin', 'tsc');
+  const version = typescriptVersion();
+  if (!existsSync(tsc)) {
+    return unknownResult(
+      'typescript compiler not found for oracle',
+      `typescript compiler missing at ${tsc}; regression count is unknown`,
+      version ? { tscVersion: version } : {},
+    );
+  }
   const root = mkdtempSync(join(tmpdir(), 'thaum-prop-tsc-'));
   try {
-    copyFiles(root, files);
-    // A minimal tsconfig keeps the gate bounded to the fixture sources.
-    if (!files['tsconfig.json']) {
-      writeFileSync(join(root, 'tsconfig.json'), JSON.stringify({
-        compilerOptions: {
-          target: 'ES2020', module: 'ESNext', moduleResolution: 'bundler',
-          strict: true, noEmit: true, skipLibCheck: true, allowJs: true,
-        },
-        include: ['**/*.ts', '**/*.tsx'],
-      }, null, 2));
-    }
-    if (opts.oracle !== 'tsc' && opts.typecheck !== true) {
-      return {
-        status: 'not-run',
-        regressions: null,
-        claim: unknown<{ regressions: number | null }>('typecheck oracle not requested (set oracle:"tsc" or typecheck:true)', {
-          about: ['oracle:typecheck'],
-          assumes: ['dependency:typescript'],
-        }),
-        detail: 'typecheck oracle not run; regression count is unknown, not zero',
-      };
-    }
-    const tsc = resolve(process.cwd(), 'node_modules', 'typescript', 'bin', 'tsc');
-    if (!existsSync(tsc)) {
-      return {
-        status: 'unknown',
-        regressions: null,
-        claim: unknown<{ regressions: number | null }>('typescript compiler not found for oracle', {
-          about: ['oracle:typecheck'],
-          assumes: ['dependency:typescript'],
-        }),
-        detail: `typescript compiler missing at ${tsc}; regression count is unknown`,
-      };
-    }
-    try {
-      execFileSync(process.execPath, [tsc, '--noEmit', '-p', join(root, 'tsconfig.json')], {
-        cwd: root,
-        encoding: 'utf8',
-        timeout: budgetMs,
-        stdio: 'pipe',
+    const beforeFiles = normalizeFiles(beforeFilesRaw);
+    const predictedFiles = normalizeFiles(predictedFilesRaw);
+
+    const beforeCfg = prepareTscRoot(root, beforeFiles);
+    const beforeRun = runTscOnce(tsc, root, budgetMs);
+    if (beforeRun.kind === 'timeout') {
+      return unknownResult(`typecheck oracle exceeded budget ${budgetMs}ms on baseline`, `typecheck baseline exceeded ${budgetMs}ms; regression count unknown`, {
+        tsconfigDigest: beforeCfg.tsconfigDigest, ...(version ? { tscVersion: version } : {}),
       });
-      return {
-        status: 'passed',
-        regressions: 0,
-        claim: derived({ regressions: 0 }, [{ kind: 'typecheck', id: 'tsc --noEmit', note: 'zero diagnostics in offline snapshot' }], {
-          about: ['oracle:typecheck'],
-          assumes: ['dependency:typescript'],
-        }),
-        detail: 'tsc --noEmit passed once at the certificate gate',
-      };
-    } catch (err) {
-      const e = err as { killed?: boolean; signal?: string; stdout?: unknown; stderr?: unknown };
-      if (e.killed || e.signal === 'SIGTERM') {
-        return {
-          status: 'unknown',
-          regressions: null,
-          claim: unknown<{ regressions: number | null }>(`typecheck oracle exceeded budget ${budgetMs}ms`, {
-            about: ['oracle:typecheck'],
-            assumes: ['dependency:typescript'],
-          }),
-          detail: `typecheck oracle exceeded ${budgetMs}ms; regression count unknown`,
-        };
-      }
-      const out = `${e.stdout ?? ''}${e.stderr ?? ''}`.trim();
-      const count = (out.match(/error TS\d+/g) || []).length;
-      return {
-        status: 'failed',
-        regressions: count,
-        claim: observed({ regressions: count }, [{ kind: 'typecheck', id: 'tsc --noEmit', note: out.slice(0, 500) }], {
-          about: ['oracle:typecheck'],
-          assumes: ['dependency:typescript'],
-        }),
-        detail: `tsc --noEmit reported ${count} diagnostic(s)`,
-      };
     }
+    if (beforeRun.kind === 'error') {
+      return unknownResult(`typescript baseline oracle failed to run: ${beforeRun.message}`, `typecheck baseline could not run: ${beforeRun.message}; regression count unknown`, {
+        tsconfigDigest: beforeCfg.tsconfigDigest, ...(version ? { tscVersion: version } : {}),
+      });
+    }
+    const baseDiags = parseTscDiagnostics(beforeRun.output, root);
+    if (beforeRun.kind === 'failed' && baseDiags.length === 0) {
+      return unknownResult('typescript baseline failed without parseable diagnostics', 'typecheck baseline exited non-zero without parseable TS diagnostics; regression count unknown', {
+        tsconfigDigest: beforeCfg.tsconfigDigest, ...(version ? { tscVersion: version } : {}),
+      });
+    }
+
+    const predCfg = prepareTscRoot(root, predictedFiles);
+    const predRun = runTscOnce(tsc, root, budgetMs);
+    if (predRun.kind === 'timeout') {
+      return unknownResult(`typecheck oracle exceeded budget ${budgetMs}ms on predicted snapshot`, `typecheck predicted snapshot exceeded ${budgetMs}ms; regression count unknown`, {
+        tsconfigDigest: predCfg.tsconfigDigest, ...(version ? { tscVersion: version } : {}),
+      });
+    }
+    if (predRun.kind === 'error') {
+      return unknownResult(`typescript predicted oracle failed to run: ${predRun.message}`, `typecheck predicted snapshot could not run: ${predRun.message}; regression count unknown`, {
+        tsconfigDigest: predCfg.tsconfigDigest, ...(version ? { tscVersion: version } : {}),
+      });
+    }
+    const predDiags = parseTscDiagnostics(predRun.output, root);
+    if (predRun.kind === 'failed' && predDiags.length === 0) {
+      return unknownResult('typescript predicted snapshot failed without parseable diagnostics', 'typecheck predicted snapshot exited non-zero without parseable TS diagnostics; regression count unknown', {
+        tsconfigDigest: predCfg.tsconfigDigest, ...(version ? { tscVersion: version } : {}),
+      });
+    }
+    const baseKeys = new Set(baseDiags.map((d) => d.key));
+    const predKeys = new Set(predDiags.map((d) => d.key));
+    const fresh = predDiags.filter((d) => !baseKeys.has(d.key));
+    const fixed = baseDiags.filter((d) => !predKeys.has(d.key));
+    const evidence: EvidenceRef[] = [
+      {
+        kind: 'typecheck', id: 'tsc --noEmit baseline',
+        digest: sha256(beforeRun.output), note: `${baseDiags.length} diagnostic(s) in baseline`,
+      },
+      {
+        kind: 'typecheck', id: 'tsc --noEmit predicted',
+        digest: sha256(predRun.output), note: `${fresh.length} fresh, ${fixed.length} fixed; baseline ${baseDiags.length}`,
+      },
+    ];
+    const detail = fresh.length
+      ? `tsc --noEmit reported ${fresh.length} new diagnostic(s), fixed ${fixed.length} (baseline ${baseDiags.length})`
+      : `tsc --noEmit passed with 0 regressions (baseline ${baseDiags.length} diagnostic(s), fixed ${fixed.length})`;
+    return {
+      status: fresh.length ? 'failed' : 'passed',
+      regressions: fresh.length,
+      fixed: fixed.length,
+      baselineDiagnostics: baseDiags.length,
+      ...(version ? { tscVersion: version } : {}),
+      tsconfigDigest: predCfg.tsconfigDigest,
+      claim: observed({ regressions: fresh.length, fixed: fixed.length }, nonEmptyEvidence(evidence, 'typecheck oracle'), {
+        about: ['oracle:typecheck'],
+        assumes: ['dependency:typescript'],
+      }),
+      detail,
+    };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -759,10 +912,12 @@ function oracleTypecheck(
  * bytes; the exact-match rate is null when there are no forced candidates.
  */
 export function runOfflinePropagationPair(
-  beforeFiles: Record<string, string>,
-  afterFiles: Record<string, string>,
+  beforeFilesRaw: Record<string, string>,
+  afterFilesRaw: Record<string, string>,
   opts: Opts & { commit?: string; parent?: string; subject?: string } = {},
 ): OfflineCommitResult {
+  const beforeFiles = normalizeFiles(beforeFilesRaw);
+  const afterFiles = normalizeFiles(afterFilesRaw);
   const report = analyzePropagationPair(beforeFiles, afterFiles, opts);
   // The signature change is the input to propagation, not something we are
   // predicting: start from the after state for files that declare the changed
@@ -774,24 +929,38 @@ export function runOfflinePropagationPair(
   let exactFiles = 0;
   let mismatchedFiles = 0;
   const changedTargets = new Set<string>();
+  let landedCandidates = 0;
+  let candidateTotal = 0;
   for (const site of report.sites) {
     if (site.classification !== 'forced' || !site.candidate) continue;
     const candidate = site.candidate;
+    candidateTotal += 1;
     changedTargets.add(candidate.file);
     const current = predicted[candidate.file];
-    if (current == null) { mismatchedFiles += 1; continue; }
-    const next = applyPropagationCandidate(current, candidate);
-    if (next != null) predicted[candidate.file] = next;
+    if (current == null) {
+      mismatchedFiles += 1;
+    } else {
+      const next = applyPropagationCandidate(current, candidate);
+      if (next != null) predicted[candidate.file] = next;
+    }
+    // Candidate-specific metric: did this exact old->new edit land at the
+    // predicted line in the actual after commit? Unrelated edits elsewhere in
+    // the same file no longer hide a correct prediction.
+    const afterLine = afterFiles[candidate.file]?.split('\n')[candidate.line - 1];
+    if (afterLine !== undefined
+      && (afterLine === candidate.newText || afterLine.trim() === candidate.newText.trim())) {
+      landedCandidates += 1;
+    }
   }
   for (const file of [...changedTargets].sort()) {
     if (predicted[file] === afterFiles[file]) exactFiles += 1;
     else mismatchedFiles += 1;
   }
-  const forcedCandidates = report.sites.filter((s) => s.classification === 'forced' && s.candidate).length;
-  const exactMatchRate = forcedCandidates > 0
+  const exactMatchRate = candidateTotal > 0
     ? (exactFiles / Math.max(1, changedTargets.size))
     : null;
-  const typecheck = oracleTypecheck(predicted, opts);
+  const candidateRate = candidateTotal > 0 ? landedCandidates / candidateTotal : null;
+  const typecheck = oracleTypecheck(beforeFiles, predicted, opts);
   return {
     commit: String(opts.commit ?? 'working'),
     parent: String(opts.parent ?? 'before'),
@@ -804,6 +973,9 @@ export function runOfflinePropagationPair(
     exactMatches: exactFiles,
     mismatches: mismatchedFiles,
     exactMatchRate,
+    landedCandidates,
+    candidateTotal,
+    candidateRate,
     siteCoverage: report.siteCoverage,
     typecheck,
   };
@@ -855,19 +1027,20 @@ function gitFile(root: string, rev: string, path: string): string | undefined {
   return out == null ? undefined : out;
 }
 
-/** Snapshot tracked source files at a revision into memory (bounded). */
-function snapshotAt(root: string, rev: string, maxFiles = 500): Record<string, string> {
+/** Snapshot tracked source files at a revision into memory (bounded, with truncation flag). */
+export function snapshotAt(root: string, rev: string, maxFiles = 500): { files: Record<string, string>; truncated: boolean } {
   const names = git(root, ['ls-tree', '-r', '--name-only', rev]) || '';
   const files: Record<string, string> = {};
+  let truncated = false;
   for (const path of names.split('\n')) {
-    if (Object.keys(files).length >= maxFiles) break;
     const p = path.trim();
     if (!p || !/\.(?:ts|tsx|js|jsx|mjs|cjs|py)$/i.test(p)) continue;
     if (/(^|\/)(?:node_modules|dist|build|coverage|\.git)\//.test(p)) continue;
+    if (Object.keys(files).length >= maxFiles) { truncated = true; break; }
     const text = gitFile(root, rev, p);
     if (text !== undefined) files[p] = text;
   }
-  return files;
+  return { files, truncated };
 }
 
 /**
@@ -885,8 +1058,14 @@ export function runOfflinePropagation(
   if (!commits.length) warnings.push('no mineable source-changing commits with a parent were found');
   const results: OfflineCommitResult[] = [];
   for (const mined of commits) {
-    const after = snapshotAt(absRoot, mined.commit);
-    const before = snapshotAt(absRoot, mined.parent);
+    const afterSnap = snapshotAt(absRoot, mined.commit);
+    const beforeSnap = snapshotAt(absRoot, mined.parent);
+    if (afterSnap.truncated || beforeSnap.truncated) {
+      warnings.push(`${mined.commit.slice(0, 8)}: snapshot truncated at 500 tracked source files; skipped (unknown, not scored on a partial snapshot)`);
+      continue;
+    }
+    const after = afterSnap.files;
+    const before = beforeSnap.files;
     if (!Object.keys(before).length || !Object.keys(after).length) {
       warnings.push(`${mined.commit.slice(0, 8)}: snapshot unavailable; skipped`);
       continue;
@@ -905,8 +1084,11 @@ export function runOfflinePropagation(
   const sum = (fn: (r: OfflineCommitResult) => number): number => results.reduce((n, r) => n + fn(r), 0);
   const totalExactMatches = sum((r) => r.exactMatches);
   const totalMismatches = sum((r) => r.mismatches);
+  const totalLanded = sum((r) => r.landedCandidates);
+  const totalCandidates = sum((r) => r.candidateTotal);
   const rated = totalExactMatches + totalMismatches;
   const typechecks = results.map((r) => r.typecheck.regressions).filter((n): n is number => n != null);
+  const fixed = results.map((r) => r.typecheck.fixed).filter((n): n is number => n != null);
   return {
     root: absRoot,
     commits: results,
@@ -920,7 +1102,11 @@ export function runOfflinePropagation(
       exactMatches: totalExactMatches,
       mismatches: totalMismatches,
       exactMatchRate: rated > 0 ? totalExactMatches / rated : null,
+      landedCandidates: totalLanded,
+      candidateTotal: totalCandidates,
+      candidateRate: totalCandidates > 0 ? totalLanded / totalCandidates : null,
       typecheckRegressions: typechecks.length ? typechecks.reduce((a, b) => a + b, 0) : null,
+      typecheckFixed: fixed.length ? fixed.reduce((a, b) => a + b, 0) : null,
     },
     warnings,
   };
@@ -1038,10 +1224,15 @@ export function offlineReportJson(report: OfflineReport): Record<string, unknown
       changes: c.changes, sites: c.sites,
       forced: c.forced, hypothesis: c.hypothesis, requiresDecision: c.requiresDecision,
       exactMatches: c.exactMatches, mismatches: c.mismatches, exactMatchRate: c.exactMatchRate,
+      landedCandidates: c.landedCandidates, candidateTotal: c.candidateTotal, candidateRate: c.candidateRate,
       siteCoverage: c.siteCoverage,
       typecheck: {
         status: c.typecheck.status,
         regressions: c.typecheck.regressions,
+        fixed: c.typecheck.fixed,
+        baselineDiagnostics: c.typecheck.baselineDiagnostics,
+        tscVersion: c.typecheck.tscVersion ?? null,
+        tsconfigDigest: c.typecheck.tsconfigDigest ?? null,
         claimStatus: c.typecheck.claim.status,
         claimPass: isPass(c.typecheck.claim),
         detail: c.typecheck.detail,

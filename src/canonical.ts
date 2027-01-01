@@ -1,0 +1,41 @@
+// One canonical JSON serialization for every digest in Thaum.
+//
+// Sorted object keys, undefined/function-valued object fields omitted, arrays
+// in order. Non-finite numbers and bigints are tagged so they cannot collide
+// with null or with ordinary strings. Version is stamped into plan bodies and
+// policy digests so a hash always cites the encoding it used.
+
+import { createHash } from 'node:crypto';
+
+export const CANONICAL_VERSION = 'canon-v1';
+
+export function canonicalJson(value: unknown): string {
+  if (value === null || value === undefined) return 'null';
+  const t = typeof value;
+  if (t === 'number') {
+    const n = value as number;
+    return Number.isFinite(n) ? JSON.stringify(n) : JSON.stringify(`\u0000nonfinite:${String(n)}`);
+  }
+  if (t === 'bigint') return JSON.stringify(`\u0000bigint:${String(value)}`);
+  if (t === 'boolean' || t === 'string') return JSON.stringify(value);
+  if (t === 'function' || t === 'symbol') return 'null';
+  if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v)).join(',')}]`;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined && typeof obj[k] !== 'function' && typeof obj[k] !== 'symbol')
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
+}
+
+export function canonicalDigest(value: unknown): string {
+  return createHash('sha256').update(canonicalJson(value)).digest('hex');
+}
+
+/** Small fixed vectors used by conformance tests and version checks. */
+export const CANONICAL_VECTORS: ReadonlyArray<{ input: unknown; json: string }> = [
+  { input: { b: 1, a: 2 }, json: '{"a":2,"b":1}' },
+  { input: [{ z: 1, a: 2 }], json: '[{"a":2,"z":1}]' },
+  { input: { a: undefined, b: 1 }, json: '{"b":1}' },
+  { input: [undefined, null], json: '[null,null]' },
+  { input: Number.NaN, json: '"\\u0000nonfinite:NaN"' },
+];

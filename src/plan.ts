@@ -16,6 +16,10 @@
 // snapshot is `unknown`, never reported as a pass.
 
 import { createHash } from 'node:crypto';
+import { CANONICAL_VERSION, canonicalJson } from './canonical.js';
+import {
+  DEFAULT_POLICY_REGISTRY, policyDigest, type PolicyRegistry,
+} from './policy.js';
 import { hunkOld, hunkNew } from './diff-parser.js';
 import {
   type Claim, type EvidenceRef,
@@ -101,28 +105,15 @@ export interface PatchPlan {
   groupoidDigest?: string;
   groupoidCancelled?: number;
   groupoidCertificate?: GroupoidCertificate;
+  /** Canonical serialization version stamped into the digest. */
+  canonicalVersion?: string;
+  /** Digest of the policy registry that produced this plan. */
+  policyDigest?: string;
   /** sha256 over the canonical body below (everything except `digest`). */
   digest: string;
 }
 
-/** Canonical JSON: sorted object keys, undefined object fields omitted, arrays in order. */
-export function canonicalJson(value: unknown): string {
-  return canon(value);
-}
-
-function canon(value: unknown): string {
-  if (value === null || value === undefined) return 'null';
-  const t = typeof value;
-  if (t === 'number') return Number.isFinite(value as number) ? JSON.stringify(value) : 'null';
-  if (t === 'boolean' || t === 'string') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canon).join(',')}]`;
-  if (t !== 'object') return 'null';
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj)
-    .filter((k) => obj[k] !== undefined && typeof obj[k] !== 'function')
-    .sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canon(obj[k])}`).join(',')}}`;
-}
+export { canonicalJson };
 
 /** The plan without its own digest — the exact object the digest covers. */
 export function planBody(plan: PatchPlan | Omit<PatchPlan, 'digest'>): Omit<PatchPlan, 'digest'> {
@@ -277,6 +268,28 @@ function derivePreconditions(ops: readonly Op[]): PlanCondition[] {
 
 function derivePostconditions(ops: readonly Op[]): PlanCondition[] {
   const out: PlanCondition[] = [];
+  // A sibling hunk/op on the same path may re-add text an earlier hunk
+  // removed. Postconditions are checked against the final output, so a
+  // not-contains condition is only valid when no later added text brings the
+  // old string back.
+  const addedByPath = new Map<string, string[]>();
+  for (const op of ops) {
+    if (op.kind === 'update') {
+      if (!op.path || op.unresolved) continue;
+      for (const h of op.hunks || []) {
+        const nw = hunkNew(h);
+        if (nw) {
+          const list = addedByPath.get(op.path) ?? [];
+          list.push(nw);
+          addedByPath.set(op.path, list);
+        }
+      }
+    } else if ((op.kind === 'add' || op.kind === 'write') && op.path && op.content != null) {
+      const list = addedByPath.get(op.path) ?? [];
+      list.push(String(op.content));
+      addedByPath.set(op.path, list);
+    }
+  }
   for (const op of ops) {
     if (op.kind === 'update') {
       if (!op.path || op.unresolved) continue;
@@ -285,7 +298,10 @@ function derivePostconditions(ops: readonly Op[]): PlanCondition[] {
         const nw = hunkNew(h);
         if (old === nw) continue;
         if (nw) out.push({ kind: 'content-contains', path: op.path, text: nw });
-        if (old && !nw.includes(old)) out.push({ kind: 'content-not-contains', path: op.path, text: old });
+        const readded = (addedByPath.get(op.path) ?? []).some((text) => text.includes(old));
+        if (old && !nw.includes(old) && !readded) {
+          out.push({ kind: 'content-not-contains', path: op.path, text: old });
+        }
       }
     } else if (op.kind === 'add' || op.kind === 'write') {
       out.push({ kind: 'content-hash', path: op.path, sha256: sha256(op.content ?? '') });
@@ -384,17 +400,47 @@ export interface PlanBuildOptions {
   expectedHashes?: Record<string, string>;
   /** Attach patch certificates (default true). */
   certificates?: boolean;
+  /** Policy registry that produced the plan (default registry when omitted). */
+  policy?: PolicyRegistry;
+}
+
+function clonePlanOp(op: Op): Op {
+  const seen = new Set<object>();
+  const walk = (value: unknown, path: string): void => {
+    const t = typeof value;
+    if (t === 'number' && !Number.isFinite(value as number)) {
+      throw new Error(`plan op contains a non-finite number at ${path}`);
+    }
+    if (t === 'bigint' || t === 'function' || t === 'symbol') {
+      throw new Error(`plan op contains a non-JSON ${t} value at ${path}`);
+    }
+    if (!value || t !== 'object') return;
+    if (seen.has(value as object)) throw new Error(`plan op contains a cycle at ${path}`);
+    seen.add(value as object);
+    if (Array.isArray(value)) {
+      value.forEach((v, i) => walk(v, `${path}[${i}]`));
+    } else {
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (v === undefined) continue;
+        walk(v, `${path}.${k}`);
+      }
+    }
+    seen.delete(value as object);
+  };
+  walk(op, 'op');
+  return JSON.parse(JSON.stringify(op)) as Op;
 }
 
 /**
  * Build a serializable plan from operations.
  *
- * The input `ops` are copied as plain JSON-compatible data; the resulting plan
- * carries its canonical digest and can be serialized, compared and re-verified
- * independently.
+ * The input `ops` are copied as plain JSON-compatible data; non-finite
+ * numbers, cycles and non-JSON values are refused instead of silently
+ * collapsing to null. The resulting plan carries its canonical digest and can
+ * be serialized, compared and re-verified independently.
  */
 export function buildPlan(ops: readonly Op[] | null | undefined, options: PlanBuildOptions = {}): PatchPlan {
-  const copied: Op[] = (ops || []).map((op) => JSON.parse(JSON.stringify(op)) as Op);
+  const copied: Op[] = (ops || []).map((op) => clonePlanOp(op));
   const preconditions = options.preconditions
     ? dedupeConditions([...options.preconditions])
     : derivePreconditions(copied);
@@ -413,8 +459,11 @@ export function buildPlan(ops: readonly Op[] | null | undefined, options: PlanBu
   }
   const rollbackStrategy = buildRollback(copied, options.state);
   const groupoid = reduceGroupoidPlan(copied);
+  const effectivePolicy = options.policy ?? DEFAULT_POLICY_REGISTRY;
   const body: Omit<PatchPlan, 'digest'> = {
     version: 1,
+    canonicalVersion: CANONICAL_VERSION,
+    policyDigest: policyDigest(effectivePolicy),
     ops: copied,
     preconditions,
     postconditions,
@@ -448,31 +497,16 @@ export interface PlanVerification {
   };
 }
 
-/**
- * Independently verify a plan.
- *
- * Checks:
- *   1. structural shape;
- *   2. digest matches the canonical body;
- *   3. certificates (when present) verify and their digest matches;
- *   4. every precondition/postcondition evaluates to a `proven` claim against
- *      the supplied state. Unknown conditions leave `ok: false` — an unproven
- *      check is never a pass.
- */
-export function verifyPlan(
-  plan: unknown,
-  state?: CalculusState,
-  options: { input?: CalculusState; output?: CalculusState } = {},
-): PlanVerification {
+interface StructureCheck {
+  p: PatchPlan | null;
+  faults: string[];
+  digest: string;
+  certificates: CertificateReport | null;
+}
+
+function checkPlanStructure(plan: unknown, options: { policy?: PolicyRegistry } = {}): StructureCheck {
   const faults: string[] = [];
-  const emptyClaim = unknown<boolean>('plan is not structurally valid');
-  if (!plan || typeof plan !== 'object') {
-    return {
-      ok: false, digest: '', faults: ['plan is not an object'],
-      preconditions: emptyClaim, postconditions: emptyClaim, certificates: null,
-      conditionClaims: { preconditions: [], postconditions: [] },
-    };
-  }
+  if (!plan || typeof plan !== 'object') return { p: null, faults: ['plan is not an object'], digest: '', certificates: null };
   const p = plan as PatchPlan;
   if (p.version !== 1) faults.push(`unsupported plan version: ${String(p.version)}`);
   if (!Array.isArray(p.ops)) faults.push('plan.ops is not an array');
@@ -483,7 +517,13 @@ export function verifyPlan(
     faults.push('plan.expectedHashes is not an object');
   }
   if (!p.rollbackStrategy || typeof p.rollbackStrategy !== 'object') faults.push('plan.rollbackStrategy is missing');
-
+  if (p.canonicalVersion !== undefined && p.canonicalVersion !== CANONICAL_VERSION) {
+    faults.push(`unsupported canonical version: ${String(p.canonicalVersion)} (expected ${CANONICAL_VERSION})`);
+  }
+  const expectedPolicyDigest = policyDigest(options.policy ?? DEFAULT_POLICY_REGISTRY);
+  if (p.policyDigest !== undefined && p.policyDigest !== expectedPolicyDigest) {
+    faults.push(`plan policy digest mismatch: expected ${expectedPolicyDigest}, found ${String(p.policyDigest)}`);
+  }
   let digest = '';
   if (typeof p.digest !== 'string' || !/^[0-9a-f]{64}$/.test(p.digest)) {
     faults.push('plan.digest is missing or malformed');
@@ -492,7 +532,6 @@ export function verifyPlan(
     digest = expected;
     if (expected !== p.digest) faults.push(`plan digest mismatch: expected ${expected}, found ${p.digest}`);
   }
-
   let certificates: CertificateReport | null = null;
   if (p.certificates !== undefined) {
     certificates = verifyCertificates(p.certificates);
@@ -520,7 +559,44 @@ export function verifyPlan(
       }
     }
   }
+  return { p, faults, digest, certificates };
+}
 
+/** Structural verification only: shape, digest, policy provenance and certificates. */
+export function verifyPlanStructure(
+  plan: unknown,
+  options: { policy?: PolicyRegistry } = {},
+): PlanVerification {
+  const check = checkPlanStructure(plan, options);
+  const notEvaluated = unknown<boolean>('plan execution conditions were not evaluated');
+  return {
+    ok: check.faults.length === 0,
+    digest: check.digest,
+    faults: check.faults,
+    preconditions: notEvaluated,
+    postconditions: notEvaluated,
+    certificates: check.certificates,
+    conditionClaims: { preconditions: [], postconditions: [] },
+  };
+}
+
+/** Execution verification: structure plus pre/postconditions against supplied states. */
+export function verifyPlanExecution(
+  plan: unknown,
+  state?: CalculusState,
+  options: { input?: CalculusState; output?: CalculusState; policy?: PolicyRegistry } = {},
+): PlanVerification {
+  const check = checkPlanStructure(plan, options);
+  const faults = check.faults;
+  const emptyClaim = unknown<boolean>('plan is not structurally valid');
+  if (!check.p) {
+    return {
+      ok: false, digest: '', faults,
+      preconditions: emptyClaim, postconditions: emptyClaim, certificates: null,
+      conditionClaims: { preconditions: [], postconditions: [] },
+    };
+  }
+  const p = check.p;
   const inputState = options.input ?? state;
   const outputState = options.output;
   const preClaims = (Array.isArray(p.preconditions) ? p.preconditions : [])
@@ -540,13 +616,25 @@ export function verifyPlan(
   }
   return {
     ok,
-    digest,
+    digest: check.digest,
     faults,
     preconditions,
     postconditions,
-    certificates,
+    certificates: check.certificates,
     conditionClaims: { preconditions: preClaims, postconditions: postClaims },
   };
+}
+
+/**
+ * Independently verify a plan (structure + execution conditions against state).
+ * Call verifyPlanStructure when only the artifact/digest must be checked.
+ */
+export function verifyPlan(
+  plan: unknown,
+  state?: CalculusState,
+  options: { input?: CalculusState; output?: CalculusState; policy?: PolicyRegistry } = {},
+): PlanVerification {
+  return verifyPlanExecution(plan, state, options);
 }
 
 /** True when a verification is a full pass; unknown is never a pass. */

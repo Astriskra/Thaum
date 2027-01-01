@@ -20,9 +20,11 @@ test('an explicit --port is a single candidate: collision is an error, not a mov
   assert.deepEqual(portCandidates(12345, undefined), [12345]);
 });
 
-test('the random range is private, unassigned and large', () => {
-  assert.ok(RANDOM_PORT_RANGE.min >= 40000, 'the floor keeps it out of the well-known range');
-  assert.ok(RANDOM_PORT_RANGE.max <= 49999, 'the ceiling stays in the IANA dynamic/private range');
+test('the random range avoids privileged and default Linux ephemeral ports', () => {
+  assert.ok(RANDOM_PORT_RANGE.min >= 1024, 'the floor stays out of the privileged range');
+  assert.ok(RANDOM_PORT_RANGE.min >= 20000, 'the floor stays in the chosen private band');
+  assert.ok(RANDOM_PORT_RANGE.max < 32768, 'the ceiling stays below Linux ephemeral ports (32768..60999)');
+  assert.ok(RANDOM_PORT_RANGE.max - RANDOM_PORT_RANGE.min >= 4096, 'the band is large enough to find a free port');
 });
 
 test('the first free candidate wins; a busy one falls through', async () => {
