@@ -376,6 +376,14 @@ hunk into independently anchored segments. A marker-separated insertion with no
 real context line is refused with a warning rather than guessed; literal
 `+...` and `-// existing code` lines remain code.
 
+When a recognized diff shape parses to zero operations, the reply names the
+shape (unified / `*** Begin Patch` / SEARCH/REPLACE) and the concrete parse
+problem — ambiguous ellipsis-separated insertion, placeholders with no actual
+change, or no verifiable context near an edit — and states that no file was
+modified. Parse warnings attach only to the turn that introduced the payload;
+tool-result / verify / repair continuations do not replay the original turn's
+warnings into subsequent Notes or log lines.
+
 ### Messy whitespace
 
 Chat/email pastes are noisy. The normalizer removes:
