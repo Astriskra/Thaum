@@ -14,7 +14,7 @@
 
 import { rat, compareRationals, formatRational, type Rational } from './posterior.js';
 import { normalizeDistribution, sumRationals, entropyBits } from './stats.js';
-import { locateIn, indexOf } from './file-index.js';
+import { locateIn, indexOf, type FileIndex } from './file-index.js';
 import { resolveRankerPin, rankCandidates } from './ranker.js';
 import type { EvidenceRef } from './claim.js';
 
@@ -62,7 +62,7 @@ const tokenCache = new Map<string, string>();
 function tokenKey(line: string): string {
   const hit = tokenCache.get(line);
   if (hit !== undefined) return hit;
-  const out = (line.match(TOKEN_RE) || []).join('\u0000');
+  const out = (line.match(TOKEN_RE) || []).filter((t) => !/^\s+$/.test(t)).join('\u0000');
   if (tokenCache.size < 4096) tokenCache.set(line, out);
   return out;
 }
@@ -97,16 +97,32 @@ export function lineEmissionCost(diffLine: string, fileLine: string, costs: Alig
   // Partial similarity: a shared long prefix/suffix reduces the substitution
   // cost a little, but never below the token tier. This keeps identifier
   // substitutions expensive without treating every unrelated edit equally.
-  const minLen = Math.min(d.trim().length, f.trim().length);
+  const dTrim = d.trim();
+  const fTrim = f.trim();
+  const minLen = Math.min(dTrim.length, fTrim.length);
   if (minLen >= 4) {
     let common = 0;
-    const limit = Math.min(d.trim().length, f.trim().length);
-    while (common < limit && d.trim()[common] === f.trim()[common]) common += 1;
+    const limit = Math.min(dTrim.length, fTrim.length);
+    while (common < limit && dTrim[common] === fTrim[common]) common += 1;
     if (common / minLen >= 0.6) return costs.substitute;
   }
   return costs.substitute + costs.gap;
 }
 
+/**
+ * Backward semi-global DP for one candidate offset, preserving the bounded
+ * window contract exactly: width = min(fileLines.length - start, n + 4), the
+ * first file line may not be skipped, and the alignment may end at any
+ * consumed file offset >= 1 (trailing window lines are free).
+ *
+ * State R(i, j) is the minimum remaining cost from "i old lines consumed, j
+ * window file lines consumed" to any valid terminal. Row i = n is terminal for
+ * j >= 1 and pays one insertion at j = 0 so stopping without consuming a file
+ * line is impossible. Row i = 0 is evaluated only from the start state and
+ * therefore forbids a leading insertion, matching the forward contract without
+ * INF sentinels in every cell. The loop is a hybrid of the backward suffix
+ * recurrence for i >= 1 and a direct start-state evaluation for i = 0.
+ */
 function boundedWindowCost(
   oldLines: readonly string[],
   fileLines: readonly string[],
@@ -117,31 +133,28 @@ function boundedWindowCost(
   if (!n || start < 0 || start >= fileLines.length) return costs.substitute * BigInt(Math.max(1, n)) + costs.gap;
   const maxJ = Math.min(fileLines.length, start + n + 4);
   const width = Math.max(1, maxJ - start);
-  // dp[i][j]: cost of aligning first i old lines against first j file lines in
-  // the window, starting at the candidate offset (no leading file-line skips;
-  // gaps inside/after the window are allowed). A leading skip would silently
-  // turn start 0 into start 1 and blur the posterior over offsets.
-  let prev = new Array<bigint>(width + 1);
-  let cur = new Array<bigint>(width + 1);
   const gap = costs.gap;
-  const INF = (costs.substitute + costs.gap) * BigInt(n + width + 2);
-  prev[0] = 0n;
-  for (let j = 1; j <= width; j += 1) prev[j] = INF;
-  for (let i = 1; i <= n; i += 1) {
-    cur[0] = BigInt(i) * gap;
-    for (let j = 1; j <= width; j += 1) {
-      const sub = prev[j - 1]! + lineEmissionCost(oldLines[i - 1]!, fileLines[start + j - 1]!, costs);
-      const del = prev[j]! + gap;
-      const ins = cur[j - 1]! + gap;
+  // next = R(i + 1, *), initialized to terminal row R(n, *).
+  let next = new Array<bigint>(width + 1);
+  let cur = new Array<bigint>(width + 1);
+  next[0] = gap;
+  for (let j = 1; j <= width; j += 1) next[j] = 0n;
+  // Compute rows i = n-1 down to 1 with insertion transitions allowed.
+  for (let i = n - 1; i >= 1; i -= 1) {
+    cur[width] = gap + next[width]!;
+    for (let j = width - 1; j >= 0; j -= 1) {
+      const sub = next[j + 1]! + lineEmissionCost(oldLines[i]!, fileLines[start + j]!, costs);
+      const del = next[j]! + gap;
+      const ins = cur[j + 1]! + gap;
       cur[j] = sub <= del ? (sub <= ins ? sub : ins) : (del <= ins ? del : ins);
     }
-    [prev, cur] = [cur, prev];
+    [next, cur] = [cur, next];
   }
-  // Best alignment may end before the end of the window (semi-global over the
-  // tail); INF sentinels make an unreachable offset stay expensive.
-  let best = prev[1] ?? prev[0]!;
-  for (let j = 2; j <= width; j += 1) if (prev[j]! < best) best = prev[j]!;
-  return best;
+  // Start state R(0, 0): no leading file insertion; either align old[0] with
+  // file[start] or delete old[0] and continue from R(1, 0).
+  const subStart = next[1]! + lineEmissionCost(oldLines[0]!, fileLines[start]!, costs);
+  const delStart = next[0]! + gap;
+  return subStart <= delStart ? subStart : delStart;
 }
 
 export interface AlignmentCandidate {
@@ -196,6 +209,8 @@ export interface AlignmentOptions {
   /** Optional @@ prior for the ranker's near_prior feature. */
   startOld?: number | null;
   driftWindow?: number;
+  /** Optional already-built index for the file text (avoids re-splitting). */
+  index?: FileIndex;
 }
 
 /** Exact rational posterior over candidate file line offsets. */
@@ -225,7 +240,7 @@ export function alignmentPosterior(
   // support truthful for large files and sharpens the DP cost dramatically.
   const seeds = new Set<number>();
   try {
-    const index = indexOf(text);
+    const index = opts.index ?? indexOf(text);
     for (const policy of [
       { unify: false, fuzzy: false },
       { unify: true, fuzzy: false },

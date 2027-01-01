@@ -8,6 +8,24 @@ import { configuredLocale, isChineseProse, proseOnly, type ReplyLocale } from '.
 import type { Opts } from './types.js';
 
 export type CompactionPromptKind = 'summary' | 'update' | 'nudge' | 'claude' | 'codex';
+export type CompactionPhase = CompactionPromptKind;
+export const COMPACTION_NEXT_KIND: Readonly<Record<CompactionPhase, CompactionPhase | null>> = {
+  summary: null,
+  update: 'summary',
+  nudge: 'summary',
+  claude: null,
+  codex: null,
+};
+const COMPACTION_REQUIRED_HEADINGS = ['## Objective', '## Requirements', '## Decisions', '## Work State', '## Next Move'];
+
+/** Validate that a generated summary carries every heading its harness requires. */
+export function validateCompactionTemplate(text: string, kind: CompactionPromptKind = 'summary'): boolean {
+  if (!text || typeof text !== 'string') return false;
+  if (kind === 'claude') {
+    return text.includes('<summary>') && text.includes('</summary>') && text.includes('## Objective');
+  }
+  return COMPACTION_REQUIRED_HEADINGS.every((heading) => text.includes(heading));
+}
 
 export interface CompactionMessage {
   role?: unknown;

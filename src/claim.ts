@@ -439,6 +439,9 @@ export function disjoin<T = unknown>(claims: readonly Claim<T>[] | null | undefi
   const good = list.find((c) => isKnown(c) && (c as Claim<boolean>).value !== false)
     || list.find((c) => isKnown(c));
   if (good) {
+    if (modelDependentEvidence(evidence).length) {
+      return unknown<T>('promotion refused: model-dependent evidence cannot establish a disjunction', opts);
+    }
     return {
       status: good.status,
       ...(good.value !== undefined ? { value: good.value } : {}),
@@ -481,6 +484,31 @@ export function disjoin<T = unknown>(claims: readonly Claim<T>[] | null | undefi
     about: opts.about || [],
     reason: 'no alternative is established',
   };
+}
+
+export const CLAIM_TRANSITIONS: Readonly<Record<ClaimStatus, readonly ClaimStatus[]>> = {
+  proven: ['contradicted', 'invalidated'],
+  observed: ['contradicted', 'invalidated'],
+  derived: ['contradicted', 'invalidated'],
+  estimated: ['invalidated'],
+  unknown: ['proven', 'observed', 'derived', 'estimated', 'contradicted'],
+  invalidated: ['proven', 'observed', 'derived', 'estimated', 'contradicted'],
+  contradicted: [],
+};
+
+/** Fail closed when a transitioned claim violates the evidence lattice invariants. */
+export function assertClaimInvariants<T>(claim: Claim<T>): Claim<T> {
+  if (!isClaim(claim)) throw new TypeError('claim invariants: not a claim object');
+  if (isKnown(claim) && !claim.evidence.length) {
+    throw new Error(`claim invariants: ${claim.status} claim has no evidence`);
+  }
+  if (claim.status === 'proven' && !isModelFreeWitness(claim.evidence)) {
+    throw new Error('claim invariants: proven claim requires a model-free witness chain');
+  }
+  if (claim.status === 'estimated' && !claim.evidence.length) {
+    throw new Error('claim invariants: estimated claim requires provenance');
+  }
+  return claim;
 }
 
 /** Defensive check that an untrusted value is a claim and not a raw boolean. */

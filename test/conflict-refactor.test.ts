@@ -1,4 +1,4 @@
-// Tests for Phase I-B: conflict algebra, language provider, refactoring algebra
+// Tests for conflict algebra, language provider, refactoring algebra
 // and the strict plan optimizer. Every test asserts the central rule: an
 // unproven relation or transform is `unknown`, never a pass.
 

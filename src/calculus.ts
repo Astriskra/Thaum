@@ -516,7 +516,7 @@ export function commutes(a: Op, b: Op, state?: CalculusState): Claim<boolean> {
         && r.anchorSha !== sha256(h.old).slice(0, 16)) return false;
       return true;
     };
-    // E3: exact unique receipts carry resolved byte ranges only when they were
+    // Exact unique receipts carry resolved byte ranges only when they were
     // resolved against the same snapshot digest; comparing coordinates from
     // different file versions proves nothing, so fall through to content proof.
     const receiptRanges = (hs: HunkText[]): { snapshotSha: string; ranges: Array<[number, number]> } | null => {

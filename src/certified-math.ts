@@ -62,7 +62,13 @@ export function lnBounds(x: Rational, terms = DEFAULT_TERMS): RationalBounds {
   let e = shift;
   while (cmpR(m, ONE) < 0) { m = mulR(m, TWO); e -= 1n; }
   while (cmpR(m, TWO) >= 0) { m = divR(m, TWO); e += 1n; }
-  if (cmpR(m, ONE) === 0) return { lo: rat(e, 1n), hi: rat(e, 1n) }; // only exact for m=1
+  if (cmpR(m, ONE) === 0) {
+    if (e === 0n) return { lo: ZERO, hi: ZERO };
+    const eR = rat(e, 1n);
+    if (e > 0n) return { lo: mulR(eR, LN2.lo), hi: mulR(eR, LN2.hi) };
+    // Multiplying an interval by a negative rational swaps its endpoints.
+    return { lo: mulR(eR, LN2.hi), hi: mulR(eR, LN2.lo) };
+  }
   // ln(x) = e*ln(2) + ln(m), with m in (1,2).
   const z = divR(subR(m, ONE), addR(m, ONE));
   const at = atanhBounds(z, terms);

@@ -7,6 +7,7 @@
 
 import { rat, addR, mulR, divR, cmpR, formatRational, type Rational } from './posterior.js';
 import { entropyBounds, type RationalBounds } from './certified-math.js';
+import { AddManager, AddBudgetError, type AddFactor } from './add.js';
 
 export interface VariableSpec {
   name: string;
@@ -105,6 +106,7 @@ export function validateModel(model: BayesModel): ValidationResult {
     if (!v || typeof v.name !== 'string' || !v.name) return { ok: false, reason: 'variable name must be non-empty' };
     if (!Array.isArray(v.values) || !v.values.length) return { ok: false, reason: `variable ${v.name} has no values` };
     if (new Set(v.values).size !== v.values.length) return { ok: false, reason: `variable ${v.name} has duplicate values` };
+    if (v.values.some((val: unknown) => String(val).includes(ASSIGN_SEP))) return { ok: false, reason: `variable ${v.name} value contains the assignment separator` };
   }
   for (let fi = 0; fi < model.factors.length; fi += 1) {
     const f = model.factors[fi]!;
@@ -194,7 +196,8 @@ function multiply(a: InternalFactor, b: InternalFactor): InternalFactor {
   scope.forEach((s, i) => at.set(s, i));
   const put = (merged: readonly string[], v: Rational): void => {
     const k = keyOf(merged);
-    table.set(k, addR(table.get(k) ?? rat(0n, 1n), v));
+    if (table.has(k)) throw new Error(`factor product produced duplicate assignment key ${JSON.stringify(k)}`);
+    table.set(k, v);
   };
   const merge = (aParts: string[], bParts: string[], va: Rational, vb: Rational): void => {
     const merged: string[] = new Array(scope.length);
@@ -261,6 +264,142 @@ export interface InferenceOptions {
   budget?: bigint;
   /** Alias for budget. */
   eliminationBudget?: bigint;
+  /** Use exact ADD-compressed factors (H2). */
+  add?: boolean;
+  /** Explicit representation choice; `add` is equivalent to add: true. */
+  compression?: 'dense' | 'add';
+}
+
+function useAddCompression(opts?: InferenceOptions): boolean {
+  return opts?.add === true || opts?.compression === 'add';
+}
+
+function buildAddFactor(
+  manager: AddManager,
+  factor: Factor,
+  domains: ReadonlyMap<string, readonly string[]>,
+  evidence: Record<string, string>,
+): AddFactor {
+  const sortedVars = [...factor.scope].sort((a, b) => manager.level(a) - manager.level(b));
+  const build = (index: number, assignment: Record<string, string>): number => {
+    if (index === sortedVars.length) {
+      const key = factor.scope.map((v) => assignment[v] ?? '').join(ASSIGN_SEP);
+      const prob = parseProb(factor.table[key] as ProbInput);
+      if (!prob) throw new Error(`ADD: invalid probability at ${key || '(scalar)'}`);
+      return manager.terminal(prob);
+    }
+    const variable = sortedVars[index]!;
+    const children = domains.get(variable)!.map((value) =>
+      build(index + 1, { ...assignment, [variable]: value }));
+    return manager.decision(variable, children);
+  };
+  let root = build(0, {});
+  for (const [name, value] of Object.entries(evidence)) {
+    if (factor.scope.includes(name)) root = manager.restrict(root, name, value);
+  }
+  const scope = factor.scope.filter((name) => !(name in evidence));
+  return { scope, root };
+}
+
+function multiplyAddFactors(manager: AddManager, a: AddFactor, b: AddFactor): AddFactor {
+  return {
+    scope: [...new Set([...a.scope, ...b.scope])],
+    root: manager.apply('mul', a.root, b.root),
+  };
+}
+
+function inferAdd(
+  model: BayesModel,
+  query: string,
+  evidence: Record<string, string>,
+  domains: ReadonlyMap<string, readonly string[]>,
+  qValues: readonly string[],
+  plan: EliminationPlan,
+  budget: bigint,
+): InferenceResult {
+  const planMeta = { width: plan.width, maxBucket: plan.maxBucket.toString() };
+  const order = plan.order;
+  const steps: string[] = [
+    `compression: exact ADD (${model.factors.length} factor(s))`,
+    `evidence: ${Object.keys(evidence).sort().map((k) => `${k}=${evidence[k]}`).join(', ') || '(none)'}`,
+  ];
+  try {
+    const manager = new AddManager(model.variables.map((v) => v.name), domains, { maxNodes: budget });
+    let factors = model.factors.map((f) => buildAddFactor(manager, f, domains, evidence));
+    for (const v of order) {
+      if (v === query) continue;
+      const incident = factors.filter((f) => f.scope.includes(v));
+      if (!incident.length) continue;
+      let combined: AddFactor = { scope: [], root: manager.terminal(rat(1n, 1n)) };
+      for (const f of incident) combined = multiplyAddFactors(manager, combined, f);
+      const summed: AddFactor = {
+        scope: combined.scope.filter((name) => name !== v),
+        root: manager.sumOut(combined.root, v),
+      };
+      steps.push(`eliminate ${v}: multiply ${incident.length} ADD factor(s), sum out`);
+      factors = factors.filter((f) => !f.scope.includes(v));
+      factors.push(summed);
+    }
+    let marginal: AddFactor = { scope: [], root: manager.terminal(rat(1n, 1n)) };
+    for (const f of factors) marginal = multiplyAddFactors(manager, marginal, f);
+    const raw = new Map<string, Rational>();
+    let partition = rat(0n, 1n);
+    for (const qv of qValues) {
+      const value = manager.evaluate(marginal.root, { [query]: qv }) ?? rat(0n, 1n);
+      raw.set(qv, value);
+      partition = addR(partition, value);
+    }
+    if (partition.num <= 0n) {
+      return { ok: false, reason: 'evidence has zero probability (partition=0)', order, evidence, explanation: steps };
+    }
+    const uniformPrior = !marginal.scope.includes(query);
+    const distribution: Record<string, { p: Rational; probability: number }> = {};
+    const probs: Rational[] = [];
+    for (const qv of qValues) {
+      const p = divR(raw.get(qv)!, partition);
+      probs.push(p);
+      distribution[qv] = { p, probability: Number(formatRational(p, 6)) };
+    }
+    const ent = entropyBounds(probs);
+    const entMid = mulR(addR(ent.lo, ent.hi), rat(1n, 2n));
+    const stats = manager.stats();
+    return {
+      ok: true,
+      query,
+      queryValues: qValues,
+      distribution,
+      partition,
+      entropyBits: Number(formatRational(entMid, 6)),
+      entropyBounds: ent,
+      ...planMeta,
+      order,
+      evidence,
+      explanation: [
+        ...steps,
+        ...(uniformPrior ? [`query ${query} appears in no factor; returned its uniform prior (1/${qValues.length})`] : []),
+        `partition Z=${partition.num}/${partition.den}`,
+        `ADD nodes=${stats.nodes} (${stats.decisions} decision, ${stats.terminals} terminal), induced width ${plan.width}, max bucket ${plan.maxBucket}${plan.maxBucketVar ? ` at ${plan.maxBucketVar}` : ''}`,
+      ],
+      compression: 'add',
+    };
+  } catch (err) {
+    if (err instanceof AddBudgetError) {
+      const estimateBytes = budget * 64n;
+      return {
+        ok: false,
+        reason: `bounded exact ADD inference refused: node budget ${budget} exceeded (estimated at least ${estimateBytes} bytes at ~64 bytes/node)`,
+        order,
+        evidence,
+        ...planMeta,
+        explanation: [
+          `evidence: ${Object.keys(evidence).sort().map((k) => `${k}=${evidence[k]}`).join(', ') || '(none)'}`,
+          `order: ${order.join(', ')}`,
+          'refusing rather than truncating or sampling',
+        ],
+      };
+    }
+    return { ok: false, reason: (err as Error).message, order, evidence, ...planMeta };
+  }
 }
 
 function inferenceBudget(opts?: InferenceOptions): bigint {
@@ -269,11 +408,18 @@ function inferenceBudget(opts?: InferenceOptions): bigint {
 }
 
 /** Min-fill over the induced graph with deterministic tie-break. */
-export function eliminationPlan(model: BayesModel, evidence: Record<string, string> = {}): EliminationPlan {
+export function eliminationPlan(
+  model: BayesModel,
+  evidence: Record<string, string> = {},
+  opts: { keep?: ReadonlySet<string> } = {},
+): EliminationPlan {
   const domains = variableMap(model.variables);
-  const active = new Set<string>();
-  for (const f of model.factors) for (const s of f.scope) if (!(s in evidence)) active.add(s);
-  for (const v of model.variables) if (!(v.name in evidence)) active.add(v.name);
+  const factorVars = new Set<string>();
+  for (const f of model.factors) for (const s of f.scope) if (!(s in evidence)) factorVars.add(s);
+  const keep = new Set<string>();
+  for (const k of opts.keep ?? []) if (!(k in evidence) && factorVars.has(k)) keep.add(k);
+  const active = new Set<string>(factorVars);
+  const eliminable = new Set<string>([...active].filter((name) => !keep.has(name)));
   const adj = new Map<string, Set<string>>();
   for (const s of active) adj.set(s, new Set());
   for (const f of model.factors) {
@@ -289,9 +435,9 @@ export function eliminationPlan(model: BayesModel, evidence: Record<string, stri
   let width = 0;
   let maxBucket = 1n;
   let maxBucketVar: string | null = null;
-  while (active.size) {
+  while (eliminable.size) {
     let best: { name: string; fill: number; degree: number } | null = null;
-    for (const name of active) {
+    for (const name of eliminable) {
       const neigh = [...adj.get(name)!].filter((s) => active.has(s)).sort();
       let fill = 0;
       for (let i = 0; i < neigh.length; i += 1) {
@@ -320,6 +466,7 @@ export function eliminationPlan(model: BayesModel, evidence: Record<string, stri
       }
     }
     active.delete(name);
+    eliminable.delete(name);
     order.push(name);
   }
   return { order, width, maxBucket, maxBucketVar };
@@ -342,6 +489,7 @@ export interface InferenceResult {
   order?: string[];
   evidence?: Record<string, string>;
   explanation?: string[];
+  compression?: 'dense' | 'add';
 }
 
 /** Exact posterior P(query | evidence) by variable elimination. */
@@ -370,21 +518,27 @@ export function infer(
     if (!dom) return { ok: false, reason: `evidence references unknown variable ${name}` };
     if (!dom.includes(value)) return { ok: false, reason: `evidence value ${value} is not in domain of ${name}` };
   }
-  const plan = eliminationPlan(model, evidence);
+  const plan = eliminationPlan(model, evidence, { keep: new Set([query]) });
   const planMeta = { width: plan.width, maxBucket: plan.maxBucket.toString() };
   const budget = inferenceBudget(opts);
-  if (plan.maxBucket > budget) {
-    const estimateBytes = plan.maxBucket * 64n;
+  if (useAddCompression(opts)) {
+    return inferAdd(model, query, evidence, domains, qValues, plan, budget);
+  }
+  const queryInFactor = model.factors.some((f) => f.scope.includes(query));
+  const finalBucket = queryInFactor ? BigInt(qValues.length) : 1n;
+  const neededBucket = plan.maxBucket > finalBucket ? plan.maxBucket : finalBucket;
+  if (neededBucket > budget) {
+    const estimateBytes = neededBucket * 64n;
     return {
       ok: false,
-      reason: `bounded exact inference refused: induced width ${plan.width} builds a ${plan.maxBucket}-entry intermediate factor (budget ${budget}; estimated at least ${estimateBytes} bytes at ~64 bytes/entry)`,
+      reason: `bounded exact inference refused: induced width ${plan.width} builds a ${neededBucket}-entry intermediate factor (budget ${budget}; estimated at least ${estimateBytes} bytes at ~64 bytes/entry)`,
       order: plan.order,
       evidence,
       ...planMeta,
       explanation: [
         `evidence: ${Object.keys(evidence).sort().map((k) => `${k}=${evidence[k]}`).join(', ') || '(none)'}`,
         `order: ${plan.order.join(', ')}`,
-        `largest bucket: ${plan.maxBucketVar ?? '(none)'} = ${plan.maxBucket} entries`,
+        `largest bucket: ${plan.maxBucketVar ?? '(none)'} = ${neededBucket} entries`,
         'refusing rather than truncating or sampling',
       ],
     };
@@ -457,6 +611,16 @@ export function infer(
     ],
   };
 }
+/** Named exact inference entry using ADD-compressed factors (H2). */
+export function inferWithADD(
+  model: BayesModel,
+  query: string,
+  evidence: Record<string, string> = {},
+  opts?: Omit<InferenceOptions, 'add' | 'compression'>,
+): InferenceResult {
+  return infer(model, query, evidence, { ...(opts || {}), add: true });
+}
+
 /** Joint posterior over several query variables. */
 export interface JointInferenceResult {
   ok: boolean;
@@ -497,14 +661,19 @@ export function inferJoint(
     if (!dom) return { ok: false, reason: `evidence references unknown variable ${name}` };
     if (!dom.includes(value)) return { ok: false, reason: `evidence value ${value} is not in domain of ${name}` };
   }
-  const plan = eliminationPlan(model, evidence);
+  const plan = eliminationPlan(model, evidence, { keep: new Set(qs) });
   const planMeta = { width: plan.width, maxBucket: plan.maxBucket.toString() };
   const budget = inferenceBudget(opts);
-  if (plan.maxBucket > budget) {
-    const estimateBytes = plan.maxBucket * 64n;
+  let finalBucket = 1n;
+  for (const q of qs) {
+    if (model.factors.some((f) => f.scope.includes(q))) finalBucket *= BigInt(domains.get(q)!.length);
+  }
+  const neededBucket = plan.maxBucket > finalBucket ? plan.maxBucket : finalBucket;
+  if (neededBucket > budget) {
+    const estimateBytes = neededBucket * 64n;
     return {
       ok: false,
-      reason: `bounded exact inference refused: induced width ${plan.width} builds a ${plan.maxBucket}-entry intermediate factor (budget ${budget}; estimated at least ${estimateBytes} bytes at ~64 bytes/entry)`,
+      reason: `bounded exact inference refused: induced width ${plan.width} builds a ${neededBucket}-entry intermediate factor (budget ${budget}; estimated at least ${estimateBytes} bytes at ~64 bytes/entry)`,
       queryVars: qs,
       order: plan.order,
       ...planMeta,

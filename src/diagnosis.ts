@@ -76,7 +76,12 @@ function priorForCause(reason: string): Record<string, ProbInput> {
   return prior;
 }
 
+const CAUSE_MODEL_CACHE = new Map<string, BayesModel>();
+
 function causeModel(prior: Record<string, ProbInput>): BayesModel {
+  const cacheKey = JSON.stringify(prior);
+  const cached = CAUSE_MODEL_CACHE.get(cacheKey);
+  if (cached) return cached;
   const bool = ['true', 'false'];
   const parentDomains = { cause: [...FAILURE_CAUSES] };
   const factors: Factor[] = [{
@@ -98,7 +103,13 @@ function causeModel(prior: Record<string, ProbInput>): BayesModel {
   signal('wasAttempted', (c) => (c === 'ambiguous' || c === 'stale' ? rat(1n, 2n) : rat(1n, 5n)));
   signal('canAsk', (c) => (c === 'ambiguous' ? rat(4n, 5n) : c === 'missing_file' ? rat(3n, 5n) : rat(1n, 2n)));
   signal('canRead', (c) => (c === 'permission' ? rat(1n, 2n) : rat(4n, 5n)));
-  return { name: 'failure-diagnosis-v1', variables: [{ name: 'cause', values: [...FAILURE_CAUSES] }, ...['hasGuidance', 'hasCount', 'hasAltPath', 'wasAttempted', 'canAsk', 'canRead'].map((name) => ({ name, values: bool }))], factors };
+  const built: BayesModel = { name: 'failure-diagnosis-v1', variables: [{ name: 'cause', values: [...FAILURE_CAUSES] }, ...['hasGuidance', 'hasCount', 'hasAltPath', 'wasAttempted', 'canAsk', 'canRead'].map((name) => ({ name, values: bool }))], factors };
+  if (CAUSE_MODEL_CACHE.size >= 32) {
+    const oldest = CAUSE_MODEL_CACHE.keys().next().value as string | undefined;
+    if (oldest !== undefined) CAUSE_MODEL_CACHE.delete(oldest);
+  }
+  CAUSE_MODEL_CACHE.set(cacheKey, built);
+  return built;
 }
 
 export function diagnoseFailure(obs: FailureObservation): FailureDiagnosis {

@@ -679,21 +679,40 @@ export function backdoorAdjustment(
   if (!domains.get(x)?.includes(xValue)) return { ok: false, reason: `${xValue} is not a value of ${x}` };
   const joint = inferJoint(compiled.model, [...z], {});
   if (!joint.ok) return { ok: false, reason: joint.reason };
+  const jointYZ = inferJoint(compiled.model, [y, ...z], { [x]: xValue });
+  if (!jointYZ.ok) {
+    return {
+      ok: false,
+      reason: `the adjustment is inapplicable: ${jointYZ.reason} (P(${y}|${x},z) is undefined for some stratum)`,
+    };
+  }
+  const byZ = new Map<string, Map<string, Rational>>();
+  for (const row of jointYZ.assignments ?? []) {
+    const zKey = z.map((name) => row.assignment[name] ?? '').join(EQ_SEP);
+    let bucket = byZ.get(zKey);
+    if (!bucket) { bucket = new Map(); byZ.set(zKey, bucket); }
+    const yv = row.assignment[y] ?? '';
+    bucket.set(yv, addR(bucket.get(yv) ?? rat(0n, 1n), row.p));
+  }
   const acc = new Map<string, Rational>();
   let covered = rat(0n, 1n);
   for (const za of joint.assignments ?? []) {
     if (za.p.num <= 0n) continue;
-    const ev: Record<string, string> = { [x]: xValue };
-    for (const name of z) ev[name] = za.assignment[name]!;
-    const cond = infer(compiled.model, y, ev);
-    if (!cond.ok) {
+    const zKey = z.map((name) => za.assignment[name] ?? '').join(EQ_SEP);
+    const weighted = byZ.get(zKey);
+    let stratumMass = rat(0n, 1n);
+    if (weighted) for (const v of yDomain) stratumMass = addR(stratumMass, weighted.get(v) ?? rat(0n, 1n));
+    if (stratumMass.num <= 0n) {
+      const ev: Record<string, string> = { [x]: xValue };
+      for (const name of z) ev[name] = za.assignment[name]!;
       return {
         ok: false,
-        reason: `the adjustment is inapplicable: ${cond.reason} (P(y|x,z) is undefined in the stratum ${JSON.stringify(ev)})`,
+        reason: `the adjustment is inapplicable: P(${y}|${x},z) is undefined in the stratum ${JSON.stringify(ev)}`,
       };
     }
     for (const v of yDomain) {
-      const p = cond.distribution?.[v]?.p ?? rat(0n, 1n);
+      const pYZ = weighted?.get(v) ?? rat(0n, 1n);
+      const p = divR(pYZ, stratumMass);
       acc.set(v, addR(acc.get(v) ?? rat(0n, 1n), mulR(za.p, p)));
     }
     covered = addR(covered, za.p);

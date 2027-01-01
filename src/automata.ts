@@ -120,8 +120,8 @@ export function globIntersects(
   const queue: Array<[number, number]> = [[na.start, nb.start]];
   const key = (x: number, y: number) => `${x},${y}`;
   seen.add(key(na.start, nb.start));
-  while (queue.length) {
-    const [x, y] = queue.shift()!;
+  for (let head = 0; head < queue.length; head += 1) {
+    const [x, y] = queue[head]!;
     if (na.accepts.has(x) && nb.accepts.has(y)) return true;
     for (const ta of na.transitions[x] ?? []) {
       for (const tb of nb.transitions[y] ?? []) {
@@ -178,8 +178,8 @@ function determinize(nfa: Nfa, alphabet: readonly string[], budget: number): Dfa
   const accepts = new Set<string>();
   const queue: number[][] = [startStates];
   const seen = new Set<string>([startKey]);
-  while (queue.length) {
-    const states = queue.shift()!;
+  for (let head = 0; head < queue.length; head += 1) {
+    const states = queue[head]!;
     const k = key(states);
     if (states.some((s) => nfa.accepts.has(s))) accepts.add(k);
     const row = new Map<string, string>();
@@ -219,8 +219,8 @@ export function globContains(
   const queue: Array<[string, string]> = [[dOuter.start, dInner.start]];
   const key = (a: string, b: string) => `${a}\u0000${b}`;
   seen.add(key(dOuter.start, dInner.start));
-  while (queue.length) {
-    const [a, b] = queue.shift()!;
+  for (let head = 0; head < queue.length; head += 1) {
+    const [a, b] = queue[head]!;
     if (dInner.accepts.has(b) && !dOuter.accepts.has(a)) return false;
     const rowA = dOuter.transitions.get(a);
     const rowB = dInner.transitions.get(b);

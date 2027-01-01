@@ -195,6 +195,36 @@ interface JournalReadCacheEntry {
 }
 const journalReadCache = new Map<string, JournalReadCacheEntry>();
 const JOURNAL_READ_CACHE_LIMIT = 16;
+interface JournalFileCacheEntry {
+  stamp: string;
+  entries: JournalRow[];
+  errors: JournalRead['errors'];
+  truncated: boolean;
+}
+const journalFileCache = new Map<string, JournalFileCacheEntry>();
+const JOURNAL_FILE_CACHE_LIMIT = 64;
+
+function readJournalFileCached(file: string, isActive: boolean): JournalFileCacheEntry {
+  const stamp = fileStamp(file);
+  const cached = journalFileCache.get(file);
+  if (cached && cached.stamp === stamp) {
+    journalFileCache.delete(file);
+    journalFileCache.set(file, cached);
+    return cached;
+  }
+  const entries: JournalRow[] = [];
+  const errors: JournalRead['errors'] = [];
+  const truncated = readLines(file, entries, errors, { tailMayBeTruncated: isActive });
+  const built: JournalFileCacheEntry = { stamp, entries, errors, truncated };
+  journalFileCache.delete(file);
+  journalFileCache.set(file, built);
+  while (journalFileCache.size > JOURNAL_FILE_CACHE_LIMIT) {
+    const oldest = journalFileCache.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    journalFileCache.delete(oldest);
+  }
+  return built;
+}
 
 const cloneRow = (row: JournalRow): JournalRow => JSON.parse(JSON.stringify(row)) as JournalRow;
 const cloneRead = (read: JournalRead): JournalRead => ({
@@ -219,8 +249,10 @@ export function readJournal(root: string): JournalRead {
     if (!existsSync(file)) continue;
     files.push(file);
     const isActive = file.endsWith(ACTIVE) && !file.includes(SEGMENTS);
-    const tail = readLines(file, entries, errors, { tailMayBeTruncated: isActive });
-    if (tail) truncatedTail = true;
+    const part = readJournalFileCached(file, isActive);
+    for (const row of part.entries) entries.push(row);
+    for (const err of part.errors) errors.push(err);
+    if (part.truncated) truncatedTail = true;
   }
   const read: JournalRead = {
     entries: entries.map(cloneRow),

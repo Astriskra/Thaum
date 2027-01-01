@@ -10,9 +10,10 @@
 // unlearned behaviour and say so.
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, openSync, fsyncSync, closeSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, openSync, fsyncSync, closeSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Opts } from './types.js';
+import type { LedgerView } from './ledger-view.js';
 
 export type LearningCollection =
   | 'path-profile'
@@ -115,16 +116,50 @@ function parseLearningRaw(raw: string, _file: string): ParsedLearning {
 }
 
 /** Read and verify the learning log. Throws on corruption instead of returning []. */
+const LEARNING_READ_CACHE = new Map<string, { sig: string; rows: LearningRow[] }>();
+const LEARNING_READ_CACHE_LIMIT = 16;
+
+function learningFileSig(file: string): string {
+  try {
+    const s = statSync(file, { bigint: true });
+    return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+  } catch {
+    return 'absent';
+  }
+}
+
 export function readLearning(root: string, opts: Opts = {}): LearningRow[] {
+  const view = opts.ledgerView as LedgerView | undefined;
+  if (view && view.root === root) {
+    if (view.learningRows === null) {
+      throw new LearningStoreError(view.learningError || 'learning store unreadable');
+    }
+    return view.learningRows;
+  }
   const file = learningFile(root, opts);
   if (!existsSync(file)) return [];
+  const sig = learningFileSig(file);
+  const cached = LEARNING_READ_CACHE.get(file);
+  if (cached && cached.sig === sig) {
+    LEARNING_READ_CACHE.delete(file);
+    LEARNING_READ_CACHE.set(file, cached);
+    return cached.rows;
+  }
   let raw: string;
   try {
     raw = readFileSync(file, 'utf8');
   } catch (err) {
     throw new LearningStoreError(`learning store cannot be read: ${(err as Error).message}`);
   }
-  return parseLearningRaw(raw, file).rows;
+  const rows = parseLearningRaw(raw, file).rows;
+  LEARNING_READ_CACHE.delete(file);
+  LEARNING_READ_CACHE.set(file, { sig, rows });
+  while (LEARNING_READ_CACHE.size > LEARNING_READ_CACHE_LIMIT) {
+    const oldest = LEARNING_READ_CACHE.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    LEARNING_READ_CACHE.delete(oldest);
+  }
+  return rows;
 }
 
 /**

@@ -180,7 +180,6 @@ export function calcExpression(input: unknown): CalcShape | null {
     s = stripCalcWrapper(s);
   }
   s = normalizePercentWords(s);
-  s = s.replace(/＝/g, '=');
   if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(s)) return null;
 
   // Collapse all whitespace (including newlines) to single spaces so the whole
@@ -204,11 +203,8 @@ export function calcExpression(input: unknown): CalcShape | null {
   if (zhTail) {
     terminator = zhTail[1].replace(/\s+/g, '');
     body = s.slice(0, zhTail.index).trim();
-  } else if (s.endsWith('=?') && s.length > 2) {
-    terminator = '=?';
-    body = s.slice(0, -2).trim();
-  } else if (s.endsWith('＝？') && s.length > 2) {
-    terminator = '＝？';
+  } else if (s.length > 2 && /^[=＝][?？]$/.test(s.slice(-2))) {
+    terminator = s.slice(-2);
     body = s.slice(0, -2).trim();
   } else if (/[?？]$/.test(s)) {
     terminator = s[s.length - 1];

@@ -41,6 +41,7 @@ import {
 } from './verdict.js';
 import { analyzeFailures, type FailureInsight } from './feedback.js';
 import { loadBehavior } from './behavior-store.js';
+import { loadLedgerView } from './ledger-view.js';
 import { buildCertificates, certificateDigest, classifyEditRule } from './certificate.js';
 import { CallIdPrefix, callIdKind, turnPhaseOf, requestPhaseOf } from './turn-phase.js';
 import { reverseOps } from './reverse.js';
@@ -1512,6 +1513,9 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     delete runOpts.root;
     runOpts.rootUnavailable = true;
   }
+  if (runOpts.root && !runOpts.rootUnavailable) {
+    runOpts.ledgerView = loadLedgerView(runOpts.root, runOpts, Date.now());
+  }
   let evidenceBudget: ReturnType<typeof effortBudget> | null = null;
   if (runOpts.root && !runOpts.rootUnavailable && opts.evidenceBudget !== false) {
     evidenceBudget = effortBudget(runOpts.root, runOpts);
@@ -2111,7 +2115,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     if ((hist.successfulMutations ?? 0) > 0 || hist.failures.length) {
       recordTurnOutcome(hist, norm, opts, feedback);
     }
-    // E7: a repaired edit that the harness accepted becomes a self-proving case.
+    // A repaired edit that the harness accepted becomes a self-proving case.
     // Only record on the turn the repair verdict actually arrived, so later
     // settlement turns do not append duplicate rows.
     if (runOpts.root && !runOpts.rootUnavailable && !hist.failures.length

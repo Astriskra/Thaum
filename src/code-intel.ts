@@ -29,6 +29,7 @@ import {
   type ValueInfo,
 } from './code-parse.js';
 import type { Opts } from './types.js';
+import { config } from './config.js';
 
 /* --------------------------------- types ---------------------------------- */
 
@@ -222,15 +223,18 @@ export interface CodeAnswer {
 /* ------------------------------ parse cache -------------------------------- */
 
 const PARSE_CACHE = new Map<string, FileAnalysis>();
-const MAX_PARSE_CACHE = 256;
+const MAX_PARSE_CACHE = Math.max(256, Math.ceil(1.25 * (Number(config.repoSearchMaxFiles) || 2000)));
 
 interface IndexCacheEntry {
   stamp: string;
   index: CodeIndex;
+  chars: number;
+  fileStamps: Map<string, string>;
 }
 
 const INDEX_CACHE = new Map<string, IndexCacheEntry>();
 const MAX_INDEX_CACHE = 8;
+const MAX_INDEX_CACHE_CHARS = 64 * 1024 * 1024;
 const INDEX_CACHE_STATS = {
   hits: 0,
   misses: 0,
@@ -387,16 +391,23 @@ function cloneFile(raw: FileAnalysis): IndexedFile {
     exportMap: new Map(),
     ...(raw.lang === 'python' ? { moduleName: pythonModuleName(raw.path) } : {}),
   };
-  for (const scope of scopes) {
-    const map = new Map<string, IndexedSymbol[]>();
-    for (const sym of symbols) {
-      if (sym.scopeId !== scope.id) continue;
-      const list = map.get(sym.name) ?? [];
-      list.push(sym);
-      map.set(sym.name, list);
-      scope.symbolIds?.push(sym.id);
+  const symbolsByScope = new Map<string, Map<string, IndexedSymbol[]>>();
+  for (const sym of symbols) {
+    const scopeId = String(sym.scopeId ?? '');
+    const scope = file.scopeById.get(scopeId);
+    if (!scope) continue;
+    let map = symbolsByScope.get(scopeId);
+    if (!map) {
+      map = new Map<string, IndexedSymbol[]>();
+      symbolsByScope.set(scopeId, map);
     }
-    file.scopeSymbols.set(scope.id, map);
+    const list = map.get(sym.name) ?? [];
+    list.push(sym);
+    map.set(sym.name, list);
+    scope.symbolIds?.push(sym.id);
+  }
+  for (const scope of scopes) {
+    file.scopeSymbols.set(scope.id, symbolsByScope.get(scope.id) ?? new Map<string, IndexedSymbol[]>());
   }
   return file;
 }
@@ -430,6 +441,22 @@ function indexScopeKey(root: string, opts: Opts): string {
     opts.repoSearchMaxDepth ?? '',
     opts.repoSearchSkipDirs ?? '',
   ].join('\u0000');
+}
+
+function rememberIndexCache(key: string, stamp: string, index: CodeIndex, fileStamps: Map<string, string>): void {
+  const chars = index.files.reduce((sum, f) => sum + f.text.length, 0);
+  INDEX_CACHE.delete(key);
+  INDEX_CACHE.set(key, { stamp, index, chars, fileStamps });
+  let totalChars = 0;
+  for (const entry of INDEX_CACHE.values()) totalChars += entry.chars;
+  while (INDEX_CACHE.size > MAX_INDEX_CACHE || (INDEX_CACHE.size > 1 && totalChars > MAX_INDEX_CACHE_CHARS)) {
+    const oldestKey = INDEX_CACHE.keys().next().value;
+    const oldest = oldestKey === undefined ? undefined : INDEX_CACHE.get(oldestKey);
+    if (oldestKey === undefined || !oldest) break;
+    INDEX_CACHE.delete(oldestKey);
+    totalChars -= oldest.chars;
+    INDEX_CACHE_STATS.evictions += 1;
+  }
 }
 
 export function buildCodeIndex(rootInput?: string, opts: Opts = {}): CodeIndex {
@@ -467,6 +494,16 @@ export function buildCodeIndex(rootInput?: string, opts: Opts = {}): CodeIndex {
     return cached.index;
   }
   INDEX_CACHE_STATS.misses += 1;
+  const rebuildStart = Date.now();
+  if (cached) {
+    const incremental = tryIncrementalBuild(root, walked, cached, opts);
+    if (incremental) {
+      INDEX_CACHE_STATS.builds += 1;
+      INDEX_CACHE_STATS.lastBuildMs = Date.now() - rebuildStart;
+      rememberIndexCache(key, walked.stamp, incremental.index, incremental.fileStamps);
+      return incremental.index;
+    }
+  }
   const fileMap = new Map<string, string>();
   for (const entry of walked.files) {
     try {
@@ -488,14 +525,8 @@ export function buildCodeIndex(rootInput?: string, opts: Opts = {}): CodeIndex {
   });
   INDEX_CACHE_STATS.builds += 1;
   INDEX_CACHE_STATS.lastBuildMs = Date.now() - buildStart;
-  INDEX_CACHE.delete(key);
-  INDEX_CACHE.set(key, { stamp: walked.stamp, index });
-  while (INDEX_CACHE.size > MAX_INDEX_CACHE) {
-    const oldest = INDEX_CACHE.keys().next().value;
-    if (oldest === undefined) break;
-    INDEX_CACHE.delete(oldest);
-    INDEX_CACHE_STATS.evictions += 1;
-  }
+  const fileStamps = new Map(walked.files.map((e) => [normalizePath(e.rel), e.stamp]));
+  rememberIndexCache(key, walked.stamp, index, fileStamps);
   return index;
 }
 
@@ -558,6 +589,302 @@ function buildIndex(
   return index;
 }
 
+function contentDigestFor(path: string, lang: LanguageId, text: string): string {
+  return createHash('sha256').update(`${lang}\u0000${path}\u0000${text}`).digest('hex');
+}
+
+function fileHasCrossFileDependencies(file: IndexedFile): boolean {
+  return file.imports.length > 0
+    || file.symbols.some((s) => s.kind === 'import')
+    || file.exports.some((e) => !!e.fromSpecifier)
+    || (file.starExports?.length ?? 0) > 0;
+}
+
+function fileDependencyPaths(index: CodeIndex, file: IndexedFile): Set<string> {
+  const deps = new Set<string>();
+  for (const sym of file.symbols) {
+    if (sym.kind !== 'import') continue;
+    const target = sym.importTarget;
+    if (target?.file) deps.add(target.file);
+    if (target?.symbolId) {
+      const t = index.symbolById.get(target.symbolId);
+      if (t && t.file !== file.path) deps.add(t.file);
+    }
+  }
+  for (const exp of file.exportMap.values()) {
+    if (exp.fromSpecifier) {
+      const mod = file.lang === 'python'
+        ? resolvePythonModule(index, file, exp.fromSpecifier)
+        : resolveJsModule(index, file, exp.fromSpecifier);
+      if (mod.status === 'local') deps.add(mod.path);
+    }
+    if (exp.symbolId) {
+      const t = index.symbolById.get(exp.symbolId);
+      if (t && t.file !== file.path) deps.add(t.file);
+    }
+  }
+  for (const star of file.starExports ?? []) {
+    if (!star.fromSpecifier) continue;
+    const mod = file.lang === 'python'
+      ? resolvePythonModule(index, file, star.fromSpecifier)
+      : resolveJsModule(index, file, star.fromSpecifier);
+    if (mod.status === 'local') deps.add(mod.path);
+  }
+  for (const rec of file.imports) {
+    const mod = file.lang === 'python'
+      ? resolvePythonModule(index, file, rec.specifier)
+      : resolveJsModule(index, file, rec.specifier);
+    if (mod.status === 'local') deps.add(mod.path);
+  }
+  for (const ref of file.refs) {
+    if (!ref.isWrite || ref.member || !ref.targetId) continue;
+    const t = index.symbolById.get(ref.targetId);
+    if (t) deps.add(t.file);
+  }
+  return deps;
+}
+
+function buildReverseDependencies(index: CodeIndex): Map<string, Set<string>> {
+  const reverse = new Map<string, Set<string>>();
+  for (const file of index.files) {
+    for (const dep of fileDependencyPaths(index, file)) {
+      if (dep === file.path) continue;
+      let set = reverse.get(dep);
+      if (!set) {
+        set = new Set<string>();
+        reverse.set(dep, set);
+      }
+      set.add(file.path);
+    }
+  }
+  return reverse;
+}
+
+interface IncrementalBuildResult {
+  index: CodeIndex;
+  fileStamps: Map<string, string>;
+}
+
+/**
+ * Incremental rebuild for content edits: keep the previous resolved
+ * IndexedFiles for unaffected paths, clone and sparse-resolve only the changed
+ * file plus its reverse import/re-export/write-annotation closure. Adding or
+ * removing a file can change previously unresolved module edits, so those
+ * invalidate every file that has cross-file imports/exports.
+ */
+function tryIncrementalBuild(
+  root: string,
+  walked: ReturnType<typeof walkTextFileStamps>,
+  cached: IndexCacheEntry,
+  opts: Opts,
+): IncrementalBuildResult | null {
+  const old = cached.index;
+  const oldStamps = cached.fileStamps;
+  if (!oldStamps) return null;
+  const entries = walked.files.map((e) => ({
+    path: normalizePath(e.rel),
+    abs: e.abs,
+    stamp: e.stamp,
+  })).sort((a, b) => a.path.localeCompare(b.path));
+  const newStamps = new Map(entries.map((e) => [e.path, e.stamp]));
+  const added: string[] = [];
+  const removed: string[] = [];
+  const modified: string[] = [];
+  for (const entry of entries) {
+    const prev = oldStamps.get(entry.path);
+    if (prev === undefined) added.push(entry.path);
+    else if (prev !== entry.stamp) modified.push(entry.path);
+  }
+  for (const path of oldStamps.keys()) {
+    if (!newStamps.has(path)) removed.push(path);
+  }
+  const changedPathsAll = [...added, ...removed, ...modified];
+  if (!changedPathsAll.length) return null;
+  // Configuration files and non-code files are cheap to handle with a full
+  // rebuild; keep the incremental path strictly to recognized source changes.
+  for (const path of changedPathsAll) {
+    if (/(^|\/)(?:tsconfig|jsconfig)\.json$/i.test(path)) return null;
+    if (!languageForPath(path)) return null;
+  }
+  const oldFileByPath = old.fileByPath;
+  const addedCode: string[] = [];
+  const removedCode: string[] = [];
+  const modifiedCode: string[] = [];
+  for (const path of added) addedCode.push(path);
+  for (const path of removed) {
+    if (oldFileByPath.has(path) || languageForPath(path)) removedCode.push(path);
+  }
+  for (const path of modified) modifiedCode.push(path);
+  const readTexts = new Map<string, string>();
+  const changedContent = new Set<string>();
+  for (const path of [...addedCode, ...modifiedCode]) {
+    const entry = entries.find((e) => e.path === path);
+    if (!entry) return null;
+    const lang = languageForPath(path);
+    if (!lang) return null;
+    let text: string;
+    try {
+      text = readFileSync(entry.abs, 'utf8');
+    } catch {
+      return null;
+    }
+    if (text.includes('\0')) return null;
+    if (addedCode.includes(path)) {
+      readTexts.set(path, text);
+      changedContent.add(path);
+      continue;
+    }
+    const oldFile = oldFileByPath.get(path);
+    const digest = contentDigestFor(path, lang, text);
+    if (oldFile && oldFile.digest === digest) continue;
+    readTexts.set(path, text);
+    changedContent.add(path);
+  }
+  if (!addedCode.length && !removedCode.length && changedContent.size === 0) {
+    return { index: old, fileStamps: newStamps };
+  }
+  const newPathSet = new Set(entries.map((e) => e.path));
+  const reverse = buildReverseDependencies(old);
+  const affected = new Set<string>();
+  const addWithDependents = (starts: Iterable<string>): void => {
+    const queue: string[] = [];
+    for (const path of starts) {
+      if (!affected.has(path)) {
+        affected.add(path);
+        queue.push(path);
+      }
+    }
+    while (queue.length) {
+      const target = queue.shift()!;
+      for (const importer of reverse.get(target) ?? []) {
+        if (affected.has(importer)) continue;
+        affected.add(importer);
+        queue.push(importer);
+      }
+    }
+  };
+  addWithDependents(changedContent);
+  // A deleted or added module can resolve/unresolve imports in files that had
+  // no edge to the path before; invalidate every file with cross-file edges.
+  if (addedCode.length || removedCode.length) {
+    const importers: string[] = [];
+    for (const file of old.files) {
+      if (fileHasCrossFileDependencies(file)) importers.push(file.path);
+    }
+    addWithDependents(importers);
+  }
+  // Old write refs from affected files may have annotated symbols in other
+  // files; bring those targets (and their dependents) into the affected set.
+  const oldWriteTargets: string[] = [];
+  for (const path of affected) {
+    const file = oldFileByPath.get(path);
+    if (!file) continue;
+    for (const ref of file.refs) {
+      if (!ref.isWrite || ref.member || !ref.targetId) continue;
+      const target = old.symbolById.get(ref.targetId);
+      if (target && !affected.has(target.file)) oldWriteTargets.push(target.file);
+    }
+  }
+  addWithDependents(oldWriteTargets);
+  let currentAffected = new Set(affected);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    // Affected files are always fresh clones; unaffected files are reused as
+    // immutable resolved files from the previous index.
+    const freshFiles = new Map<string, IndexedFile>();
+    const files: IndexedFile[] = [];
+    const warnings: string[] = [];
+    if (walked.truncated) warnings.push('the repository walk stopped at its file/byte budget; the index is partial');
+    const languages: Record<string, number> = {};
+    for (const entry of entries) {
+      const path = entry.path;
+      if (removedCode.includes(path) || !newPathSet.has(path)) continue;
+      const lang = languageForPath(path);
+      if (!lang) continue;
+      let file: IndexedFile | undefined;
+      if (currentAffected.has(path)) {
+        let text: string;
+        if (readTexts.has(path)) text = readTexts.get(path)!;
+        else {
+          const oldFile = oldFileByPath.get(path);
+          if (oldFile) text = oldFile.text;
+          else {
+            try { text = readFileSync(entry.abs, 'utf8'); } catch { return null; }
+          }
+        }
+        const raw = parseCached(path, text, lang);
+        if (!raw) { continue; }
+        file = cloneFile(raw);
+        freshFiles.set(path, file);
+      } else {
+        file = oldFileByPath.get(path);
+        if (!file) {
+          // Newly recognized file without an old object: rebuild full.
+          return null;
+        }
+      }
+      files.push(file);
+      languages[lang] = (languages[lang] ?? 0) + 1;
+      for (const w of file.warnings) warnings.push(`${path}: ${w}`);
+    }
+    // Any changed or added file must have produced an IndexedFile.
+    for (const path of changedContent) {
+      if (!freshFiles.has(path)) return null;
+    }
+    const fileByPath = new Map(files.map((f) => [f.path, f]));
+    const symbols: IndexedSymbol[] = files.flatMap((f) => f.symbols);
+    const symbolById = new Map(symbols.map((s) => [s.id, s]));
+    const refs: IndexedRef[] = files.flatMap((f) => f.refs);
+    const tsconfigPaths = readTsconfigPaths(root);
+    const index: CodeIndex = {
+      root,
+      files,
+      fileByPath,
+      symbols,
+      symbolById,
+      refs,
+      filesScanned: walked.filesCount,
+      filesRecognized: files.length,
+      unsupportedFiles: old.unsupportedFiles,
+      truncated: walked.truncated,
+      warnings,
+      languages,
+      ...(tsconfigPaths ? { tsconfigPaths } : {}),
+      ...(files.some((f) => f.lang === 'python')
+        ? { moduleFiles: buildPythonModuleMap(files) }
+        : {}),
+    };
+    const freshPaths = new Set(freshFiles.keys());
+    finalizeSymbols(index, freshPaths);
+    buildExportMaps(index, freshPaths);
+    resolveImportsAndExports(index, freshPaths);
+    indexRefsWithCallers(index, freshPaths);
+    resolveReferences(index, freshPaths);
+    evaluateValues(index, freshPaths);
+    // New write refs may target a still-unaffected file's binding. Include
+    // those target files (and their dependents) and redo the sparse layer.
+    const newWriteTargets: string[] = [];
+    for (const path of freshPaths) {
+      const file = fileByPath.get(path);
+      if (!file) continue;
+      for (const ref of file.refs) {
+        if (!ref.isWrite || ref.member || !ref.targetId) continue;
+        const target = symbolById.get(ref.targetId);
+        if (target && !currentAffected.has(target.file) && fileByPath.has(target.file)) {
+          newWriteTargets.push(target.file);
+        }
+      }
+    }
+    if (newWriteTargets.length && attempt < 3) {
+      addWithDependents(newWriteTargets);
+      currentAffected = new Set(affected);
+      continue;
+    }
+    annotateAssignments(index, freshPaths);
+    return { index, fileStamps: newStamps };
+  }
+  return null;
+}
+
 function buildPythonModuleMap(files: IndexedFile[]): Map<string, string> {
   const map = new Map<string, string>();
   for (const f of files) {
@@ -581,9 +908,42 @@ function buildPythonModuleMap(files: IndexedFile[]): Map<string, string> {
   return map;
 }
 
-function finalizeSymbols(index: CodeIndex): void {
+function buildContainerParentMap(symbols: readonly IndexedSymbol[]): Map<string, IndexedSymbol> {
+  const parents = new Map<string, IndexedSymbol>();
+  const original = new Map<string, number>();
+  symbols.forEach((s, i) => original.set(s.id, i));
+  const ordered = symbols.map((s) => ({ s, i: original.get(s.id)! }))
+    .sort((a, b) => a.s.start - b.s.start || b.s.end - a.s.end || a.i - b.i);
+  const stack: IndexedSymbol[] = [];
+  for (const { s: sym } of ordered) {
+    while (stack.length && stack[stack.length - 1]!.end < sym.end) stack.pop();
+    let best: IndexedSymbol | undefined;
+    let bestSpan = Infinity;
+    let bestIndex = Infinity;
+    for (let k = stack.length - 1; k >= 0; k -= 1) {
+      const c = stack[k]!;
+      if (c.id === sym.id || !CONTAINER_KINDS.has(c.kind)) continue;
+      if (c.start > sym.start || c.end < sym.end) continue;
+      if (c.start === sym.start && c.end === sym.end) continue;
+      const span = c.end - c.start;
+      const idx = original.get(c.id) ?? Infinity;
+      if (span < bestSpan || (span === bestSpan && idx < bestIndex)) {
+        bestSpan = span;
+        bestIndex = idx;
+        best = c;
+      }
+    }
+    if (best) parents.set(sym.id, best);
+    if (CONTAINER_KINDS.has(sym.kind)) stack.push(sym);
+  }
+  return parents;
+}
+
+function finalizeSymbols(index: CodeIndex, only?: ReadonlySet<string>): void {
   for (const file of index.files) {
-    // Parents: owner hints first, then span containment.
+    if (only && !only.has(file.path)) continue;
+    const parentMap = buildContainerParentMap(file.symbols);
+    // Parents: owner hints first, then the precomputed smallest containing span.
     for (const sym of file.symbols) {
       let container: IndexedSymbol | undefined;
       const hint = sym.ownerClassId ?? sym.ownerEnumId ?? sym.ownerNamespaceId;
@@ -591,16 +951,7 @@ function finalizeSymbols(index: CodeIndex): void {
         container = index.symbolById.get(hint);
       }
       if (!container && sym.kind !== 'import') {
-        let bestSpan = Infinity;
-        for (const c of file.symbols) {
-          if (c.id === sym.id || !CONTAINER_KINDS.has(c.kind)) continue;
-          if (c.start > sym.start || c.end < sym.end) continue;
-          if (c.start === sym.start && c.end === sym.end) continue;
-          // A function/class declaration's own name is inside its own span, but
-          // `c.id === sym.id` already excluded that case; nested items only.
-          const span = c.end - c.start;
-          if (span < bestSpan) { bestSpan = span; container = c; }
-        }
+        container = parentMap.get(sym.id);
       }
       if (container) {
         sym.parentId = container.id;
@@ -847,8 +1198,9 @@ function groupDeclarations(group: IndexedSymbol[]): void {
 
   /* ------------------------------- export maps ------------------------------- */
 
-  function buildExportMaps(index: CodeIndex): void {
+  function buildExportMaps(index: CodeIndex, only?: ReadonlySet<string>): void {
     for (const file of index.files) {
+      if (only && !only.has(file.path)) continue;
       const add = (entry: ExportEntry): void => {
         if (entry.isStar) {
           (file.starExports ??= []).push(entry);
@@ -1069,8 +1421,9 @@ function groupDeclarations(group: IndexedSymbol[]): void {
     return result;
   }
 
-function resolveImportsAndExports(index: CodeIndex): void {
+function resolveImportsAndExports(index: CodeIndex, only?: ReadonlySet<string>): void {
   for (const file of index.files) {
+    if (only && !only.has(file.path)) continue;
     for (const sym of file.symbols) {
       if (sym.kind === 'import') resolveImportBinding(index, file, sym);
     }
@@ -1143,8 +1496,9 @@ function enclosingClassForOffset(file: IndexedFile, offset: number): IndexedSymb
   return best;
 }
 
-function indexRefsWithCallers(index: CodeIndex): void {
+function indexRefsWithCallers(index: CodeIndex, only?: ReadonlySet<string>): void {
   for (const file of index.files) {
+    if (only && !only.has(file.path)) continue;
     for (const ref of file.refs) {
       const caller = enclosingCallableForOffset(file, ref.start);
       ref.callerId = caller?.id;
@@ -1640,8 +1994,9 @@ function resolveMember(index: CodeIndex, file: IndexedFile, ref: IndexedRef): vo
   ref.reason = res.reason ?? `member "${property}" could not be resolved`;
 }
 
-function resolveReferences(index: CodeIndex): void {
+function resolveReferences(index: CodeIndex, only?: ReadonlySet<string>): void {
   for (const file of index.files) {
+    if (only && !only.has(file.path)) continue;
     for (const ref of file.refs) {
       if (ref.kind === 'property' || (ref.kind === 'call' && ref.member) || (ref.kind === 'type' && ref.member)) {
         resolveMember(index, file, ref);
@@ -2152,8 +2507,9 @@ function valueForSymbol(index: CodeIndex, file: IndexedFile, sym: IndexedSymbol,
   return out;
 }
 
-function evaluateValues(index: CodeIndex): void {
+function evaluateValues(index: CodeIndex, only?: ReadonlySet<string>): void {
   for (const file of index.files) {
+    if (only && !only.has(file.path)) continue;
     // Enum members without explicit initializers take previous + 1.
     const enumMembers = file.symbols.filter((s) => s.kind === 'enum-member');
     for (const sym of file.symbols) {
@@ -2190,7 +2546,7 @@ function evaluateValues(index: CodeIndex): void {
 
 /* --------------------------- assignment annotations ------------------------ */
 
-function annotateAssignments(index: CodeIndex): void {
+function annotateAssignments(index: CodeIndex, only?: ReadonlySet<string>): void {
   for (const file of index.files) {
     const assignByNameOffset = new Map<string, AssignmentRecord[]>();
     for (const a of (file as unknown as { assignments?: AssignmentRecord[] }).assignments ?? []) {
@@ -2213,6 +2569,7 @@ function annotateAssignments(index: CodeIndex): void {
     }
   }
   for (const sym of index.symbols) {
+    if (only && !only.has(sym.file)) continue;
     const list = reassignmentsBySymbol.get(sym.id) ?? [];
     sym.assignmentCount = 1 + list.length;
     if (list.length) {
@@ -5423,6 +5780,13 @@ export function answerCodeQuestion(question: string, opts: Opts = {}): CodeAnswe
     String(opts.line ?? ''),
     String(opts.column ?? ''),
     String(opts.symbol ?? ''),
+    String((opts as unknown as Record<string, unknown>).variant ?? ''),
+    String((opts as unknown as Record<string, unknown>).root ?? ''),
+    String((opts as unknown as Record<string, unknown>).projectRoot ?? ''),
+    String((opts as unknown as Record<string, unknown>).maxResults ?? ''),
+    String((opts as unknown as Record<string, unknown>).maxCallDepth ?? ''),
+    String((opts as unknown as Record<string, unknown>).lang ?? ''),
+    String((opts as unknown as Record<string, unknown>).format ?? ''),
   ].join('\u0000');
   const cachedAnswer = ANSWER_CACHE.get(index)?.get(cacheKey);
   if (cachedAnswer) {
@@ -5495,6 +5859,25 @@ export interface CallSiteHit {
   isNew?: boolean;
 }
 
+const CALLSITE_REF_INDEX = new WeakMap<object, Map<string, IndexedRef[]>>();
+
+function callRefsByTarget(index: CodeIndex): Map<string, IndexedRef[]> {
+  const key = index as unknown as object;
+  const cached = CALLSITE_REF_INDEX.get(key);
+  if (cached) return cached;
+  const map = new Map<string, IndexedRef[]>();
+  for (const f of index.files) {
+    for (const ref of f.refs) {
+      if (!ref.isCall || !ref.targetId) continue;
+      const bucket = map.get(ref.targetId);
+      if (bucket) bucket.push(ref);
+      else map.set(ref.targetId, [ref]);
+    }
+  }
+  CALLSITE_REF_INDEX.set(key, map);
+  return map;
+}
+
 /**
  * Call sites that resolve to a declaration in `filePath`. Used by edit-time
  * API-impact checks to warn/ask before a signature change leaves callers stale.
@@ -5521,15 +5904,15 @@ export function findCallSitesForDeclaration(
   }
   const targetSym = matches.find((s) => !s.implementationId) ?? matches[0]!;
   const out: CallSiteHit[] = [];
-  for (const f of index.files) {
-    for (const ref of f.refs) {
-      if (!ref.isCall || !ref.targetId || !targetIds.has(ref.targetId)) continue;
+  const refsByTarget = callRefsByTarget(index);
+  for (const targetId of targetIds) {
+    for (const ref of refsByTarget.get(targetId) ?? []) {
       const caller = ref.callerId ? index.symbolById.get(ref.callerId) : undefined;
       out.push({
         file: ref.file,
         line: ref.line,
         column: ref.column,
-        targetId: ref.targetId,
+        targetId: ref.targetId!,
         targetName: targetSym.name,
         ...(targetSym.qualifiedName ? { targetQualifiedName: targetSym.qualifiedName } : {}),
         targetFile: targetSym.file,

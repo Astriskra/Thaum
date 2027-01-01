@@ -1,4 +1,4 @@
-// Regression coverage for the vcs.ts review (F1-F19): failure taxonomy,
+// Regression coverage for vcs.ts: failure taxonomy,
 // broken markers, jj/git fallbacks, porcelain v2 parsing, hermetic probes,
 // side-effect-free status flags, async locate/inspect cache and diagnostics.
 

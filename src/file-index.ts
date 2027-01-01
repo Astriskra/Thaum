@@ -61,13 +61,105 @@ const MAX_PLACEMENTS = 512;
 /** How far the header's line number may drift before we stop trusting it. */
 export const DRIFT_WINDOW = 200;
 
-/** One tier's view of a file: a key per line, plus key -> line numbers. */
+/** One tier's view of a file: CSR buckets over interned keys. */
 export interface TierKeys {
   fn: KeyFn;
-  /** The tier key of every line, parallel to `index.lines`. */
+  /** Compatibility views, materialized lazily; hot paths use the CSR arrays. */
   keys: string[];
-  /** key -> ascending 0-based line numbers that carry it. */
   byKey: Map<string, number[]>;
+  readonly lineCount: number;
+  /** Interned key id per line, parallel to `index.lines`. */
+  readonly keyIds: Uint32Array;
+  readonly distinctKeys: readonly string[];
+  /** Offsets into `bucketItems` for each distinct key id (length distinct + 1). */
+  readonly bucketStart: Uint32Array;
+  /** Line numbers grouped by key id; each bucket is ascending. */
+  readonly bucketItems: Uint32Array;
+  readonly keyToId: ReadonlyMap<string, number>;
+  /** CSR candidates for key id `id`, a zero-copy subarray view. */
+  bucketRange(id: number): Uint32Array;
+}
+
+class CsrTierKeys implements TierKeys {
+  readonly fn: KeyFn;
+  readonly lineCount: number;
+  readonly keyIds: Uint32Array;
+  readonly distinctKeys: readonly string[];
+  readonly bucketStart: Uint32Array;
+  readonly bucketItems: Uint32Array;
+  readonly keyToId: ReadonlyMap<string, number>;
+  private cachedKeys?: string[];
+  private cachedByKey?: Map<string, number[]>;
+
+  constructor(fn: KeyFn, lines: readonly string[]) {
+    this.fn = fn;
+    this.lineCount = lines.length;
+    const keyIds = new Uint32Array(lines.length);
+    const distinct: string[] = [];
+    const keyToId = new Map<string, number>();
+    const counts: number[] = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      const key = fn(lines[i]!);
+      let id = keyToId.get(key);
+      if (id === undefined) {
+        id = distinct.length;
+        keyToId.set(key, id);
+        distinct.push(key);
+        counts.push(0);
+      }
+      keyIds[i] = id;
+      counts[id] = counts[id]! + 1;
+    }
+    const bucketStart = new Uint32Array(distinct.length + 1);
+    let offset = 0;
+    for (let id = 0; id < distinct.length; id += 1) {
+      bucketStart[id] = offset;
+      offset += counts[id]!;
+    }
+    bucketStart[distinct.length] = offset;
+    const cursor = bucketStart.slice(0, distinct.length);
+    const bucketItems = new Uint32Array(lines.length);
+    for (let i = 0; i < lines.length; i += 1) {
+      const id = keyIds[i]!;
+      const pos = cursor[id]!;
+      bucketItems[pos] = i;
+      cursor[id] = pos + 1;
+    }
+    this.keyIds = keyIds;
+    this.distinctKeys = distinct;
+    this.bucketStart = bucketStart;
+    this.bucketItems = bucketItems;
+    this.keyToId = keyToId;
+  }
+
+  get keys(): string[] {
+    if (!this.cachedKeys) {
+      const keys = new Array<string>(this.lineCount);
+      for (let i = 0; i < this.lineCount; i += 1) keys[i] = this.distinctKeys[this.keyIds[i]!]!;
+      this.cachedKeys = keys;
+    }
+    return this.cachedKeys;
+  }
+
+  get byKey(): Map<string, number[]> {
+    if (!this.cachedByKey) {
+      const map = new Map<string, number[]>();
+      for (let id = 0; id < this.distinctKeys.length; id += 1) {
+        const from = this.bucketStart[id]!;
+        const to = this.bucketStart[id + 1]!;
+        const list = new Array<number>(to - from);
+        for (let k = from; k < to; k += 1) list[k - from] = this.bucketItems[k]!;
+        map.set(this.distinctKeys[id]!, list);
+      }
+      this.cachedByKey = map;
+    }
+    return this.cachedByKey;
+  }
+
+  bucketRange(id: number): Uint32Array {
+    if (id < 0 || id >= this.distinctKeys.length) return EMPTY;
+    return this.bucketItems.subarray(this.bucketStart[id]!, this.bucketStart[id + 1]!);
+  }
 }
 
 /** A file text, indexed once. */
@@ -120,16 +212,7 @@ class IndexedFile implements FileIndex {
   tier(name: string, fn: KeyFn): TierKeys {
     const hit = this.tiers.get(name);
     if (hit && hit.fn === fn) return hit;
-    const keys = new Array<string>(this.lines.length);
-    const byKey = new Map<string, number[]>();
-    for (let i = 0; i < this.lines.length; i += 1) {
-      const key = fn(this.lines[i]);
-      keys[i] = key;
-      const bucket = byKey.get(key);
-      if (bucket) bucket.push(i);
-      else byKey.set(key, [i]);
-    }
-    const built: TierKeys = { fn, keys, byKey };
+    const built = new CsrTierKeys(fn, this.lines);
     this.tiers.set(name, built);
     return built;
   }
@@ -204,25 +287,49 @@ export function indexOf(text: unknown): FileIndex {
   return new IndexedFile(String(text ?? ''));
 }
 
+function tierMatchStarts(tier: TierKeys, want: readonly string[]): number[] {
+  const n = want.length;
+  let anchor = -1;
+  let anchorId = -1;
+  let anchorLen = Infinity;
+  const wantIds = new Int32Array(n);
+  for (let j = 0; j < n; j += 1) {
+    const id = tier.keyToId.get(want[j]!);
+    if (id === undefined) return [];
+    wantIds[j] = id;
+    const len = tier.bucketStart[id + 1]! - tier.bucketStart[id]!;
+    if (len < anchorLen) {
+      anchor = j;
+      anchorId = id;
+      anchorLen = len;
+    }
+  }
+  if (anchor < 0 || anchorId < 0) return [];
+  const out: number[] = [];
+  const items = tier.bucketItems;
+  const from = tier.bucketStart[anchorId]!;
+  const to = tier.bucketStart[anchorId + 1]!;
+  for (let k = from; k < to; k += 1) {
+    const candidate = items[k]!;
+    const start = candidate - anchor;
+    if (start < 0 || start + n > tier.lineCount) continue;
+    let ok = true;
+    for (let j = 0; j < n; j += 1) {
+      if (tier.keyIds[start + j] !== wantIds[j]) { ok = false; break; }
+    }
+    if (ok) out.push(start);
+  }
+  out.sort((a, b) => a - b);
+  return out;
+}
+
 /** Indices in `index` where `targetLines` matches under `fn`. */
 export function tierIndicesOf(index: FileIndex, name: string, fn: KeyFn, targetLines: readonly string[]): number[] {
   const n = targetLines.length;
   if (!n || n > index.lines.length) return [];
   const tier = index.tier(name, fn);
   const want = targetLines.map((l) => fn(l));
-  const first = want[0];
-  const candidates = tier.byKey.get(first);
-  if (!candidates) return [];
-  const out: number[] = [];
-  for (const start of candidates) {
-    if (start + n > tier.keys.length) continue;
-    let ok = true;
-    for (let j = 1; j < n; j += 1) {
-      if (tier.keys[start + j] !== want[j]) { ok = false; break; }
-    }
-    if (ok) out.push(start);
-  }
-  return out;
+  return tierMatchStarts(tier, want);
 }
 
 /** How many placements there are, stopping at `cap`. */
@@ -237,20 +344,8 @@ export function tierCount(
   if (!n || n > index.lines.length) return 0;
   const tier = index.tier(name, fn);
   const want = targetLines.map((l) => fn(l));
-  const candidates = tier.byKey.get(want[0]);
-  if (!candidates) return 0;
-  let count = 0;
-  for (const start of candidates) {
-    if (start + n > tier.keys.length) continue;
-    let ok = true;
-    for (let j = 1; j < n; j += 1) {
-      if (tier.keys[start + j] !== want[j]) { ok = false; break; }
-    }
-    if (!ok) continue;
-    count += 1;
-    if (count >= cap) return count;
-  }
-  return count;
+  const starts = tierMatchStarts(tier, want);
+  return Math.min(starts.length, cap);
 }
 
 /**
@@ -272,18 +367,7 @@ export function tokenIndicesOf(
   // build so the indexed path can never drift from it, then reuse the keys.
   const tier = index.tier(name, fn);
   const want = targetLines.map((l) => fn(l));
-  const candidates = tier.byKey.get(want[0]);
-  if (!candidates) return [];
-  const out: number[] = [];
-  for (const start of candidates) {
-    if (start + n > tier.keys.length) continue;
-    let ok = true;
-    for (let j = 1; j < n; j += 1) {
-      if (tier.keys[start + j] !== want[j]) { ok = false; break; }
-    }
-    if (ok) out.push(start);
-  }
-  return out;
+  return tierMatchStarts(tier, want);
 }
 
 /** Reference (unindexed) token search, kept for callers that hold no index. */

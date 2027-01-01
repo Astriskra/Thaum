@@ -19,6 +19,7 @@ import {
   rat, cmpR, formatRational, type Rational,
 } from './posterior.js';
 import type { Opts } from './types.js';
+import type { LedgerView } from './ledger-view.js';
 
 const COLLECTION = 'behavior';
 const POLICY_ID = 'policy';
@@ -76,8 +77,8 @@ const behaviorCache = new Map<string, BehaviorCacheEntry>();
 
 function behaviorFileSig(file: string): string {
   try {
-    const st = statSync(file);
-    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+    const st = statSync(file, { bigint: true });
+    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
   } catch {
     return 'absent';
   }
@@ -114,6 +115,11 @@ function behaviorValueExpired(entry: { at: string; ttlMs?: number }, now: number
 
 /** Load the latest persisted behavior snapshot; corrupt entries fail closed. */
 export function loadBehavior(root: string, opts: Opts = {}, now = Date.now()): BehaviorState {
+  const view = opts.ledgerView as LedgerView | undefined;
+  if (view && view.root === root) {
+    if (view.behavior) return view.behavior;
+    return emptyBehaviorState(false, view.behaviorError || 'behavior store unavailable');
+  }
   try {
     const file = learningFile(root, opts);
     const sigBefore = behaviorFileSig(file);

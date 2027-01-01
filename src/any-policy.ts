@@ -8,7 +8,7 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 
-export const EXPLICIT_ANY_BASELINE = 50;
+export const EXPLICIT_ANY_BASELINE = 94;
 
 export interface ExplicitAnyOccurrence {
   file: string;
@@ -25,13 +25,14 @@ function walkTypeScript(dir: string, out: string[]): void {
   }
 }
 
-/** Deterministic per-line `as any` occurrences under src/. */
+/** Deterministic per-line explicit-any occurrences (`as any`, `: any`, `<any>`, `any[]`) under src/. */
 export function findExplicitAny(root: string): ExplicitAnyOccurrence[] {
   const src = resolve(root, 'src');
   const files: string[] = [];
   walkTypeScript(src, files);
   files.sort((a, b) => a.localeCompare(b));
   const out: ExplicitAnyOccurrence[] = [];
+  const ANY_RE = /(?:\bas\s+any\b|:\s*any\b|<any>|\bany\s*\[\s*\]|\bArray\s*<\s*any\s*>)/g;
   for (const full of files) {
     const rel = relative(root, full).replace(/\\/g, '/');
     // This module's comments and regex describe the policy itself; it is not
@@ -40,7 +41,7 @@ export function findExplicitAny(root: string): ExplicitAnyOccurrence[] {
     const lines = readFileSync(full, 'utf8').split(/\r?\n/);
     for (let i = 0; i < lines.length; i += 1) {
       const text = lines[i]!;
-      const matches = text.match(/\bas\s+any\b/g);
+      const matches = text.match(ANY_RE);
       if (!matches?.length) continue;
       out.push({
         file: rel,

@@ -156,6 +156,114 @@ function ambiguityTail(ctx: FeedbackContext, count: number | null): { action: Re
   };
 }
 
+export type FeedbackSignal =
+  | 'silent' | 'identical' | 'permission' | 'directory' | 'read-first'
+  | 'modified' | 'ambiguous' | 'missing-file' | 'invalid' | 'not-found' | 'other';
+
+export interface SignalDecision {
+  action: RecoveryAction;
+  rationale: string;
+  count?: number | null;
+  suggestedPath?: string | null;
+}
+
+export interface SignalRule {
+  signal: FeedbackSignal;
+  matches: (said: string) => boolean;
+  decide: (said: string, ctx: FeedbackContext) => SignalDecision;
+}
+
+/** Ordered signal classification table; first match wins. */
+export const SIGNAL_RULES: readonly SignalRule[] = [
+  {
+    signal: 'identical',
+    matches: (said) => IDENTICAL_RE.test(said),
+    decide: () => ({
+      action: 'skip',
+      rationale: 'the old and new text are the same, so there is nothing to write and resending the edit would be rejected the same way.',
+    }),
+  },
+  {
+    signal: 'permission',
+    matches: (said) => PERMISSION_RE.test(said),
+    decide: () => ({
+      action: 'none',
+      rationale: 'that is the filesystem refusing the write, not a problem with the hunk, so resending the edit would fail the same way.',
+    }),
+  },
+  {
+    signal: 'directory',
+    matches: (said) => DIRECTORY_RE.test(said),
+    decide: () => ({
+      action: 'none',
+      rationale: 'the path is a directory, and an edit tool can only change a file.',
+    }),
+  },
+  {
+    signal: 'read-first',
+    matches: (said) => READ_FIRST_RE.test(said),
+    decide: () => ({
+      action: 'reread',
+      rationale: 'the harness wants a fresh read of the file before the edit, so I read it again and re-anchor the hunk against the current bytes.',
+    }),
+  },
+  {
+    signal: 'modified',
+    matches: (said) => MODIFIED_RE.test(said),
+    decide: () => ({
+      action: 'reread',
+      rationale: 'the harness says the file changed since it was read, so I re-read it and re-anchor the hunk against what is there now.',
+    }),
+  },
+  {
+    signal: 'ambiguous',
+    matches: (said) => AMBIGUOUS_RE.test(said),
+    decide: (said, ctx) => {
+      const count = occurrenceCount(said);
+      const picked = ambiguityTail(ctx, count);
+      return { action: picked.action, rationale: picked.rationale, count };
+    },
+  },
+  {
+    signal: 'missing-file',
+    matches: (said) => MISSING_FILE_RE.test(said),
+    decide: (said) => {
+      const suggestedPath = suggestedPathOf(said);
+      if (suggestedPath) {
+        return {
+          action: 'fix-path',
+          rationale: `the harness named ${suggestedPath} as the file it meant, so I read that path and retry the edit there.`,
+          suggestedPath,
+        };
+      }
+      return {
+        action: 'none',
+        rationale: 'the path does not exist and the error names no alternative, so retrying would hit the same missing path.',
+        suggestedPath: null,
+      };
+    },
+  },
+  {
+    signal: 'invalid',
+    matches: (said) => INVALID_RE.test(said),
+    decide: () => ({
+      action: 'none',
+      rationale: 'the harness rejected the call\'s own arguments or shape, and resending the same arguments would be rejected the same way.',
+    }),
+  },
+  {
+    signal: 'not-found',
+    matches: (said) => NOT_FOUND_RE.test(said),
+    decide: () => ({
+      action: 'reread',
+      rationale: 'the removed lines are not in the file as that call presented them, so I re-read the file and re-anchor the edit against its real bytes.',
+    }),
+  },
+];
+
+/** Ordered capability/attempt gates applied after signal classification. */
+export const FEEDBACK_GATES = ['canRead', 'attempted'] as const;
+
 /**
  * Reason about one harness rejection.
  *
@@ -181,9 +289,6 @@ export function analyzeFailure(failure: FeedbackFailure, ctx: FeedbackContext = 
   let rationale: string;
   let count: number | null = null;
   let suggestedPath: string | null = null;
-
-  // Probabilistic diagnosis is advisory evidence attached after the symbolic
-  // action is fixed; it never changes the deterministic recovery choice.
   const finish = (out: FailureInsight): FailureInsight => {
     const abc = abcRecord(
       `${out.reason}${out.guidance ? `: ${out.guidance}` : ''}`,
@@ -227,39 +332,17 @@ export function analyzeFailure(failure: FeedbackFailure, ctx: FeedbackContext = 
 
   if (!said) {
     rationale = 'the harness rejected the call without saying why, so there is nothing specific to act on; I report it rather than retrying blindly.';
-  } else if (IDENTICAL_RE.test(said)) {
-    action = 'skip';
-    rationale = 'the old and new text are the same, so there is nothing to write and resending the edit would be rejected the same way.';
-  } else if (PERMISSION_RE.test(said)) {
-    rationale = 'that is the filesystem refusing the write, not a problem with the hunk, so resending the edit would fail the same way.';
-  } else if (DIRECTORY_RE.test(said)) {
-    rationale = 'the path is a directory, and an edit tool can only change a file.';
-  } else if (READ_FIRST_RE.test(said)) {
-    action = 'reread';
-    rationale = 'the harness wants a fresh read of the file before the edit, so I read it again and re-anchor the hunk against the current bytes.';
-  } else if (MODIFIED_RE.test(said)) {
-    action = 'reread';
-    rationale = 'the harness says the file changed since it was read, so I re-read it and re-anchor the hunk against what is there now.';
-  } else if (AMBIGUOUS_RE.test(said)) {
-    count = occurrenceCount(said);
-    const picked = ambiguityTail(ctx, count);
-    action = picked.action;
-    rationale = picked.rationale;
-  } else if (MISSING_FILE_RE.test(said)) {
-    suggestedPath = suggestedPathOf(said);
-    if (suggestedPath) {
-      action = 'fix-path';
-      rationale = `the harness named ${suggestedPath} as the file it meant, so I read that path and retry the edit there.`;
-    } else {
-      rationale = 'the path does not exist and the error names no alternative, so retrying would hit the same missing path.';
-    }
-  } else if (INVALID_RE.test(said)) {
-    rationale = 'the harness rejected the call\'s own arguments or shape, and resending the same arguments would be rejected the same way.';
-  } else if (NOT_FOUND_RE.test(said)) {
-    action = 'reread';
-    rationale = 'the removed lines are not in the file as that call presented them, so I re-read the file and re-anchor the edit against its real bytes.';
   } else {
-    rationale = 'the message does not name anything specific the engine can act on, so I report it rather than retrying blindly.';
+    const rule = SIGNAL_RULES.find((candidate) => candidate.matches(said));
+    if (rule) {
+      const picked = rule.decide(said, ctx);
+      action = picked.action;
+      rationale = picked.rationale;
+      count = picked.count ?? null;
+      suggestedPath = picked.suggestedPath ?? null;
+    } else {
+      rationale = 'the message does not name anything specific the engine can act on, so I report it rather than retrying blindly.';
+    }
   }
 
   const reason = base.reason;

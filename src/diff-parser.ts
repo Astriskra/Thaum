@@ -453,6 +453,21 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
     return Number.isFinite(wantOld) && Number.isFinite(wantNew)
       && usedOld >= wantOld && usedNew >= wantNew;
   };
+  const SECTION_AFTER_HEADER = /^(?:@@ |diff --git |new file mode |deleted file mode |old mode |new mode |similarity index |dissimilarity index |index |Binary files |GIT binary patch|rename (?:from|to) |--- )/;
+  const isUnifiedHeaderBoundary = (at: number, oldSide: boolean): boolean => {
+    if (oldSide) {
+      const next = lines[at + 1];
+      if (!next || !/^\+\+\+ /.test(next)) return false;
+      const after = lines[at + 2];
+      return !after || SECTION_AFTER_HEADER.test(after);
+    }
+    const prev = lines[at - 1];
+    if (prev && /^--- /.test(prev)) {
+      const after = lines[at + 1];
+      return !after || SECTION_AFTER_HEADER.test(after);
+    }
+    return false;
+  };
   const flushFile = (): void => {
     flushHunk();
     if (!cur) return;
@@ -550,9 +565,14 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
       continue;
     }
     // A removed "-- comment" or added "++ count" looks like a file header.
-    // While the corresponding side of a counted hunk still needs a line,
-    // let the body parser consume it without changing the target path.
-    if (/^--- /.test(line) && usedOld >= (hunk?.oldCount ?? 0)) {
+    // While a hunk is active, accept ---/+++ only after the counted body is
+    // complete and the pair actually starts a new section; otherwise the body
+    // parser owns the line and the deletion/addition is preserved. An empty
+    // hunk left by an ellipsis marker is not active.
+    const hasActiveHunk = !!hunk && (hunk.changes.length > 0 || hunk.header !== null);
+    const oldHeaderBoundary = hasActiveHunk && hunkComplete(hunk!)
+      && isUnifiedHeaderBoundary(i, true);
+    if (/^--- /.test(line) && (!hasActiveHunk || oldHeaderBoundary)) {
       const p = pathFromHeader(line);
       const c = current();
       if (c && (c.hunks.length || (hunk ? hunk.changes.length : 0) > 0) && c.path && p && c.path !== p) flushFile();
@@ -561,7 +581,9 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
       sawHeader = true;
       continue;
     }
-    if (/^\+\+\+ /.test(line) && usedNew >= (hunk?.newCount ?? 0)) {
+    const newHeaderBoundary = hasActiveHunk && hunkComplete(hunk!)
+      && isUnifiedHeaderBoundary(i, false);
+    if (/^\+\+\+ /.test(line) && (!hasActiveHunk || newHeaderBoundary)) {
       const p = pathFromHeader(line);
       if (p === '/dev/null') ensureCur().isDeleted = true;
       else if (p) ensureCur().path = p;

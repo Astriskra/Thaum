@@ -49,12 +49,24 @@ export function exactBinomial(n: number | bigint, k: number | bigint): bigint {
  * likelihood used to compare experts on the same observation sequence (the
  * count marginal likelihood is 1/(n+1)).
  */
+const BETA_BINOMIAL_MEMO = new Map<string, Rational>();
+const BETA_BINOMIAL_MEMO_LIMIT = 4096;
+
 export function betaBinomialMarginal(successes: number | bigint, failures: number | bigint): Rational {
   const s = cleanCount(successes);
   const f = cleanCount(failures);
   const n = s + f;
   if (n > 4000n) throw new Error('betaBinomialMarginal is bounded to 4000 observations');
-  return rat(factorial(s) * factorial(f), factorial(n + 1n));
+  const key = `${s}/${f}`;
+  const hit = BETA_BINOMIAL_MEMO.get(key);
+  if (hit) return hit;
+  const value = rat(factorial(s) * factorial(f), factorial(n + 1n));
+  if (BETA_BINOMIAL_MEMO.size >= BETA_BINOMIAL_MEMO_LIMIT) {
+    const oldest = BETA_BINOMIAL_MEMO.keys().next().value;
+    if (oldest !== undefined) BETA_BINOMIAL_MEMO.delete(oldest);
+  }
+  BETA_BINOMIAL_MEMO.set(key, value);
+  return value;
 }
 
 /** Normalize non-negative rational weights to sum to 1; empty/zero stays zero. */

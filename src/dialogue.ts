@@ -55,6 +55,30 @@ export function dialoguePhaseOf(decision: DialogueDecisionFacts): DialoguePhase 
   return 'editing';
 }
 
+/** Validate that the declarative transition table still matches dialoguePhaseOf. */
+export function validateDialogueTransitions(): boolean {
+  const samples: DialogueDecisionFacts[] = [
+    { mode: 'text', ops: 0, outcome: 'ask' },
+    { mode: 'text', ops: 0, outcome: 'blocked' },
+    { mode: 'text', ops: 0, outcome: 'error' },
+    { mode: 'text', ops: 0, outcome: 'ok' },
+    { mode: 'tools', ops: 0, outcome: 'unknown' },
+    { mode: 'text', ops: 0, outcome: 'unknown' },
+  ];
+  const tableTo = (d: DialogueDecisionFacts): DialoguePhase => {
+    for (const rule of DIALOGUE_TRANSITIONS) {
+      const ev = rule.event;
+      if (ev === 'outcome=ask' && d.outcome === 'ask') return rule.to;
+      if (ev === 'outcome=blocked' && d.outcome === 'blocked') return rule.to;
+      if (ev === 'outcome=error' && d.outcome === 'error') return rule.to;
+      if (ev === 'mode=tools|ops>0|outcome=ok' && (d.mode === 'tools' || d.ops > 0 || d.outcome === 'ok')) return rule.to;
+      if (ev === 'otherwise') return rule.to;
+    }
+    return 'idle';
+  };
+  return samples.every((sample) => dialoguePhaseOf(sample) === tableTo(sample));
+}
+
 /** One immutable turn recorded in the dialogue log. */
 export interface DialogueEvent {
   seq: number;

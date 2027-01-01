@@ -47,6 +47,117 @@ export type FileHashState =
   | { status: 'unreadable'; code: string; message: string };
 
 /**
+ * Discriminated image of one filesystem path, used for the before/after sides
+ * of a staged plan. Keeping absent, regular file and symlink as separate
+ * variants prevents impossible field combinations (e.g. deleted + symlink).
+ */
+export type FileImage =
+  | { kind: 'absent'; abs: string }
+  | {
+      kind: 'file'; abs: string; bytes: Buffer | null; text: string | null;
+      mode: number | null; bom: boolean; eol: string; binary: boolean; invalidUtf8: boolean;
+    }
+  | {
+      kind: 'symlink'; abs: string; target: string; bytes: Buffer | null;
+      mode: number | null; dangling: boolean;
+    };
+
+/** Explicit apply transaction lifecycle; transitions are checked in one table. */
+export type TxnPhase =
+  | 'idle' | 'locked' | 'checked' | 'prepared' | 'begun' | 'staging' | 'staged'
+  | 'journaled' | 'committing' | 'verifying' | 'committed'
+  | 'rolling-back' | 'aborted' | 'failed';
+
+export const TXN_PHASE_TRANSITIONS: Readonly<Record<TxnPhase, readonly TxnPhase[]>> = {
+  idle: ['locked', 'aborted', 'failed'],
+  locked: ['checked', 'prepared', 'aborted', 'failed'],
+  checked: ['prepared', 'aborted', 'failed'],
+  prepared: ['begun', 'aborted', 'failed'],
+  begun: ['staging', 'aborted', 'failed'],
+  staging: ['staged', 'aborted', 'failed'],
+  staged: ['journaled', 'aborted', 'failed'],
+  journaled: ['committing', 'aborted', 'failed'],
+  committing: ['verifying', 'rolling-back', 'failed'],
+  verifying: ['committed', 'rolling-back', 'failed'],
+  committed: [],
+  'rolling-back': ['aborted', 'failed'],
+  aborted: [],
+  failed: [],
+};
+
+export function legalTxnTransition(from: TxnPhase, to: TxnPhase): boolean {
+  return TXN_PHASE_TRANSITIONS[from].includes(to);
+}
+
+export class TxnPhaseMachine {
+  phase: TxnPhase = 'idle';
+  readonly trail: TxnPhase[] = ['idle'];
+  transition(to: TxnPhase): void {
+    if (!legalTxnTransition(this.phase, to)) {
+      throw new Error(`illegal transaction phase transition ${this.phase} -> ${to}`);
+    }
+    this.phase = to;
+    this.trail.push(to);
+    const scoped = globalThis as unknown as { __thaumTxnTrail?: string[] };
+    if (Array.isArray(scoped.__thaumTxnTrail)) scoped.__thaumTxnTrail.push(to);
+  }
+}
+
+/** Snapshot the canonical pre-image of a FileState. */
+function beforeImageOf(st: FileState): FileImage {
+  if (st.isSymlink) {
+    return {
+      kind: 'symlink',
+      abs: st.abs,
+      target: st.originalSymlink ?? st.symlinkTarget ?? '',
+      bytes: st.original,
+      mode: st.mode,
+      dangling: st.dangling,
+    };
+  }
+  if (st.original != null || st.originalKind === 'file') {
+    return {
+      kind: 'file',
+      abs: st.abs,
+      bytes: st.original,
+      text: st.original != null ? st.text : null,
+      mode: st.originalMode,
+      bom: st.bom,
+      eol: st.eol,
+      binary: st.binary,
+      invalidUtf8: st.invalidUtf8,
+    };
+  }
+  return { kind: 'absent', abs: st.abs };
+}
+
+/** Snapshot the intended post-image (null nextBuf means delete/absent). */
+function afterImageOf(st: FileState, nextBuf: Buffer | null, symlinkTarget?: string): FileImage {
+  if (symlinkTarget !== undefined) {
+    return {
+      kind: 'symlink',
+      abs: st.abs,
+      target: symlinkTarget,
+      bytes: null,
+      mode: st.mode,
+      dangling: false,
+    };
+  }
+  if (nextBuf == null) return { kind: 'absent', abs: st.abs };
+  return {
+    kind: 'file',
+    abs: st.abs,
+    bytes: nextBuf,
+    text: st.text,
+    mode: st.mode,
+    bom: st.bom,
+    eol: st.eol,
+    binary: false,
+    invalidUtf8: false,
+  };
+}
+
+/**
  * Read a file's hash without conflating absence with permission/IO errors.
  * `ENOENT`/`ENOTDIR` means absent; EACCES/EISDIR/other errors are unreadable.
  */
@@ -531,13 +642,29 @@ function verifiedBackupPath(root: string, name: string): { file: string; ok: boo
   }
 }
 
-type TxnState = 'begun' | 'committed' | 'aborted';
+export type TxnState = 'begun' | 'committed' | 'aborted';
+
+const TXN_STATE_TRANSITIONS: Readonly<Record<TxnState, readonly TxnState[]>> = {
+  begun: ['committed', 'aborted'],
+  committed: [],
+  aborted: [],
+};
+
+/** Legal sidecar lifecycle transitions; legacy journals without begun rows skip this check. */
+export function legalTxnStateTransition(from: TxnState | undefined, to: TxnState): boolean {
+  if (from === undefined) return to === 'begun';
+  return TXN_STATE_TRANSITIONS[from].includes(to);
+}
 
 function txnStateFile(root: string): string {
   return join(journalDir(root), 'txns.jsonl');
 }
 
 function appendTxnState(root: string, txn: string, state: TxnState): void {
+  const previous = readTxnStates(root).get(txn);
+  if (!legalTxnStateTransition(previous, state)) {
+    throw new Error(`illegal transaction state transition for ${txn}: ${previous ?? 'none'} -> ${state}`);
+  }
   const dir = journalDir(root);
   mkdirSync(dir, { recursive: true });
   const fd = openSync(txnStateFile(root), 'a');
@@ -574,6 +701,7 @@ interface PreImageCacheEntry {
 }
 const preImagesCache = new Map<string, PreImageCacheEntry>();
 const PREIMAGES_CACHE_LIMIT = 16;
+const PREIMAGES_CACHE_MAX_CHARS = 16 * 1024 * 1024;
 
 function fileStamp(file: string): string {
   try {
@@ -622,9 +750,15 @@ export function preImages(root: string, opts: Opts = {}): Map<string, string> {
     }
     if (out.size >= limit) return false;
   });
-  if (!preImagesCache.has(cacheKey) && preImagesCache.size >= PREIMAGES_CACHE_LIMIT) {
+  const entryChars = entriesOut.reduce((sum, e) => sum + e.text.length, 0);
+  const totalChars = () => [...preImagesCache.values()].reduce(
+    (sum, e) => sum + e.entries.reduce((inner, row) => inner + row.text.length, 0), 0,
+  );
+  while (preImagesCache.size && (preImagesCache.size >= PREIMAGES_CACHE_LIMIT
+    || totalChars() + entryChars > PREIMAGES_CACHE_MAX_CHARS)) {
     const oldest = preImagesCache.keys().next().value as string | undefined;
-    if (oldest != null) preImagesCache.delete(oldest);
+    if (oldest == null) break;
+    preImagesCache.delete(oldest);
   }
   preImagesCache.set(cacheKey, { sig, limit, entries: entriesOut });
   return out;
@@ -1790,21 +1924,25 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     };
   };
 
-  for (const [rel, expected] of expectationMap(opts.expectHashes)) {
-    const abs = containedPath(rootAbs, rel);
-    if (!abs) {
-      conflicts.push({ path: rel, expected, actual: null, reason: 'unreadable', unreadable: 'path is outside root or root is unavailable' });
-      continue;
+  const checkExpectHashes = (): void => {
+    if (conflicts.length) return;
+    for (const [rel, expected] of expectationMap(opts.expectHashes)) {
+      const abs = containedPath(rootAbs, rel);
+      if (!abs) {
+        conflicts.push({ path: rel, expected, actual: null, reason: 'unreadable', unreadable: 'path is outside root or root is unavailable' });
+        continue;
+      }
+      const state = fileHashState(abs);
+      if (state.status === 'unreadable') {
+        conflicts.push({ path: rel, expected, actual: null, reason: 'unreadable', unreadable: state.message || state.code });
+        continue;
+      }
+      const actual = state.status === 'present' ? state.hash : null;
+      const stale = expected === 'absent' ? actual != null : actual !== expected;
+      if (stale) conflicts.push({ path: rel, expected, actual, reason: 'changed-since-plan' });
     }
-    const state = fileHashState(abs);
-    if (state.status === 'unreadable') {
-      conflicts.push({ path: rel, expected, actual: null, reason: 'unreadable', unreadable: state.message || state.code });
-      continue;
-    }
-    const actual = state.status === 'present' ? state.hash : null;
-    const stale = expected === 'absent' ? actual != null : actual !== expected;
-    if (stale) conflicts.push({ path: rel, expected, actual, reason: 'changed-since-plan' });
-  }
+  };
+  checkExpectHashes();
   if (conflicts.length) return blocked(conflicts);
 
   if (review) {
@@ -2128,8 +2266,16 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   let lockError: string | null = null;
   let postCommitVerification: { checked: number; mismatches: number } | null = null;
 
+  const txnPhase = new TxnPhaseMachine();
   try {
     withLock(rootAbs, () => {
+    txnPhase.transition('locked');
+    // The pre-lock check is only an early rejection: bytes can move between
+    // planning and lock acquisition, so the authoritative expectation check
+    // happens here, before the transaction is begun.
+    checkExpectHashes();
+    if (conflicts.length) { txnPhase.transition('aborted'); return; }
+    txnPhase.transition('checked');
     // One read of the journal per transaction, not four: the rows are needed for
     // the replay check, for the chain head, and for nothing else. A read error is
     // fatal here — a journal we cannot parse is not a journal that says "nothing
@@ -2138,6 +2284,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     if (read.errors.length) {
       const first = read.errors[0];
       journalBlocked = `the journal at ${journalPath} could not be read (${first.file}:${first.line}: ${first.reason}); refusing to apply on top of a journal that does not verify. Run \`thaum audit\` and repair or archive it first`;
+      txnPhase.transition('aborted');
       return;
     }
     // The replay check happens under the lock: two concurrent retries of the
@@ -2147,6 +2294,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       replayed = {
         applied: NO_LANDED, dryRun: false, results: replay, errors: [], idempotent: true, journal: journalPath,
       };
+      txnPhase.transition('aborted');
       return;
     }
     nearDuplicateHints = findNearDuplicate(rootAbs, String(idem), idemBands);
@@ -2165,6 +2313,8 @@ interface PlanRow {
   target: string;
   rel: string;
   st: FileState;
+  before: FileImage;
+  after: FileImage;
   nextBuf: Buffer | null;
   symlinkTarget?: string;
   modeChanged?: boolean;
@@ -2176,21 +2326,29 @@ interface PlanRow {
       const st = state.get(abs);
       if (!st) continue;
       const rel = relative(rootAbs, abs).replace(/\\/g, '/');
+      const before = beforeImageOf(st);
       if (st.deleted) {
         // Delete/move of a symlink acts on the link itself, not its target.
         const target = st.isSymlink ? abs : (st.original ? resolveWriteTarget(abs) : abs);
-        plan.push({ abs, target, rel, st, nextBuf: null });
+        plan.push({ abs, target, rel, st, before, after: afterImageOf(st, null), nextBuf: null });
         continue;
       }
       if (st.isSymlink && st.symlinkTarget !== undefined && st.text == null) {
-        plan.push({ abs, target: abs, rel, st, nextBuf: null, symlinkTarget: st.symlinkTarget });
+        plan.push({
+          abs, target: abs, rel, st, before,
+          after: afterImageOf(st, null, st.symlinkTarget),
+          nextBuf: null, symlinkTarget: st.symlinkTarget,
+        });
         continue;
       }
       const target = st.original ? resolveWriteTarget(abs) : abs;
       const nextBuf = Buffer.from(encodeText(st.text ?? '', { bom: st.bom, eol: st.eol }), 'utf8');
       const modeChanged = st.mode != null && st.originalMode != null && st.mode !== st.originalMode;
       if (st.original && st.original.equals(nextBuf) && !modeChanged) continue;
-      plan.push({ abs, target, rel, st, nextBuf, ...(modeChanged ? { modeChanged: true } : {}) });
+      plan.push({
+        abs, target, rel, st, before, after: afterImageOf(st, nextBuf), nextBuf,
+        ...(modeChanged ? { modeChanged: true } : {}),
+      });
     }
 
     // The read that produced the plan happened before this lock was taken; that
@@ -2215,13 +2373,16 @@ interface PlanRow {
         conflicts.push({ path: p.rel, expected: recorded ?? 'absent', actual: current, reason: 'changed-since-read' });
       }
     }
-    if (conflicts.length) return;
+    if (conflicts.length) { txnPhase.transition('aborted'); return; }
+    txnPhase.transition('prepared');
+    txnPhase.transition('begun');
     appendTxnState(rootAbs, txn, 'begun');
 
     // Phase 1: stage every new body next to its target. Nothing in the worktree
     // changes until all of them are staged, so a failure here (disk full, a
     // permission, a name collision) leaves the tree exactly as it was instead of
     // half-applied.
+    txnPhase.transition('staging');
     const staged = [];
     const ensuredDirs = new Set<string>();
     try {
@@ -2253,8 +2414,10 @@ interface PlanRow {
         if (p.tmp) { try { rmSync(p.tmp, { force: true }); } catch { /* temp already gone */ } }
       }
       appendTxnState(rootAbs, txn, 'aborted');
+      txnPhase.transition('aborted');
       throw err;
     }
+    txnPhase.transition('staged');
 
     // Phase 2: journal the whole transaction, then move everything into place.
     // Every row of one transaction shares a timestamp, an actor and a request,
@@ -2265,27 +2428,32 @@ interface PlanRow {
     let firstRow = true;
     for (const p of plan) {
       const backup = p.st.original ? backupBuffer(rootAbs, p.st.original) : null;
-      const symlinkHash = p.symlinkTarget !== undefined ? sha1(Buffer.from(`symlink:${p.symlinkTarget}`, 'utf8')) : null;
-      const after = p.symlinkTarget !== undefined ? symlinkHash : p.nextBuf ? sha1(p.nextBuf) : null;
-      const beforeSymlink = p.st.originalSymlink;
-      const beforeKind: JournalBeforeKind = p.st.originalKind;
-      const afterKind: JournalAfterKind = p.symlinkTarget !== undefined || (beforeKind === 'symlink' && !p.st.deleted)
-        ? 'symlink'
-        : p.st.deleted || !p.nextBuf
-          ? 'absent'
-          : 'file';
+      const afterSymlink = p.after.kind === 'symlink' ? p.after.target : undefined;
+      const symlinkHash = afterSymlink !== undefined ? sha1(Buffer.from(`symlink:${afterSymlink}`, 'utf8')) : null;
+      const after = afterSymlink !== undefined
+        ? symlinkHash
+        : p.after.kind === 'file' && p.after.bytes ? sha1(p.after.bytes) : null;
+      const beforeSymlink = p.before.kind === 'symlink' ? p.before.target : undefined;
+      const beforeKind: JournalBeforeKind = p.before.kind;
+      const afterKind: JournalAfterKind = p.after.kind;
       const rowModeChanged = afterKind !== 'symlink' && p.st.mode != null && p.st.originalMode != null && p.st.mode !== p.st.originalMode;
+      const imageEol = p.after.kind === 'file' ? p.after.eol : '\n';
+      const imageBom = p.after.kind === 'file' ? p.after.bom : false;
       prevHash = appendJournal(rootAbs, {
         schema: JOURNAL_SCHEMA_VERSION,
         contentEncoding: 'utf8',
-        eol: afterKind === 'symlink' ? '\n' : p.st.eol,
-        bom: afterKind === 'symlink' ? false : p.st.bom,
+        eol: imageEol,
+        bom: imageBom,
         beforeKind,
         afterKind,
         txn,
         idem,
         at,
-        op: p.symlinkTarget !== undefined ? 'symlink' : p.nextBuf ? (p.st.original ? 'write' : 'create') : 'delete',
+        op: p.after.kind === 'symlink'
+          ? 'symlink'
+          : p.after.kind === 'file'
+            ? (p.before.kind === 'absent' ? 'create' : 'write')
+            : 'delete',
         path: p.rel,
         before: backup,
         after,
@@ -2294,7 +2462,7 @@ interface PlanRow {
         beforeMode: p.st.originalMode,
         ...(rowModeChanged ? { modeChanged: true } : {}),
         ...(beforeSymlink !== undefined ? { beforeSymlink } : {}),
-        ...(p.symlinkTarget !== undefined ? { symlink: p.symlinkTarget } : {}),
+        ...(afterSymlink !== undefined ? { symlink: afterSymlink } : {}),
         actor,
         request,
         inputHash: backup ?? 'absent',
@@ -2311,6 +2479,8 @@ interface PlanRow {
     // names, so a crash between the two only costs a fallback scan.
     recordIdem(rootAbs, String(idem), txn);
     recordIdemSignature(rootAbs, String(idem), txn, idemBands);
+    txnPhase.transition('journaled');
+    txnPhase.transition('committing');
     // The moves themselves are all-or-nothing: if one fails, the ones already
     // done go back to their pre-image. The journal has been written by now, so
     // `thaum recover` can finish any file this could not restore.
@@ -2347,19 +2517,20 @@ interface PlanRow {
       }
       // Read back every landed target before recording the transaction as
       // committed. A short/torn rename must not be reported as success.
+      txnPhase.transition('verifying');
       let checked = 0;
       let mismatches = 0;
       for (const p of plan) {
         checked += 1;
         let ok = true;
-        if (p.symlinkTarget !== undefined) {
-          try { ok = lstatSync(p.abs).isSymbolicLink() && readlinkSync(p.abs) === p.symlinkTarget; } catch { ok = false; }
-        } else if (!p.nextBuf) {
+        if (p.after.kind === 'symlink') {
+          try { ok = lstatSync(p.abs).isSymbolicLink() && readlinkSync(p.abs) === p.after.target; } catch { ok = false; }
+        } else if (p.after.kind === 'absent') {
           let present = false;
           try { lstatSync(p.target); present = true; } catch { present = false; }
           ok = !present;
         } else {
-          try { ok = readFileSync(p.target).equals(p.nextBuf); } catch { ok = false; }
+          try { ok = p.after.bytes != null && readFileSync(p.target).equals(p.after.bytes); } catch { ok = false; }
         }
         if (!ok) {
           mismatches += 1;
@@ -2369,18 +2540,28 @@ interface PlanRow {
       }
       postCommitVerification = { checked, mismatches: 0 };
       appendTxnState(rootAbs, txn, 'committed');
+      txnPhase.transition('committed');
     } catch (err) {
+      if (txnPhase.phase === 'committing' || txnPhase.phase === 'verifying') txnPhase.transition('rolling-back');
       const unrestored = restorePreImages(
         [...committed].reverse().map((p) => ({
-          abs: p.abs, rel: p.rel, original: p.st.original, mode: p.st.originalMode,
-          beforeSymlink: p.st.originalSymlink,
-          beforeKind: p.st.originalKind,
+          abs: p.abs,
+          rel: p.rel,
+          original: p.before.kind === 'file' || p.before.kind === 'symlink' ? p.before.bytes : null,
+          mode: p.st.originalMode,
+          beforeSymlink: p.before.kind === 'symlink' ? p.before.target : undefined,
+          beforeKind: p.before.kind,
         })),
       );
       for (const p of plan) {
         if (p.tmp && !committed.includes(p)) { try { rmSync(p.tmp, { force: true }); } catch { /* already gone */ } }
       }
-      if (!unrestored.length) appendTxnState(rootAbs, txn, 'aborted');
+      if (!unrestored.length) {
+        appendTxnState(rootAbs, txn, 'aborted');
+        txnPhase.transition('aborted');
+      } else {
+        txnPhase.transition('failed');
+      }
       commitFailure = unrestored.length
         ? `${(err as Error).message}; could not restore ${unrestored.join(', ')} — run \`thaum recover\` to restore from the journal`
         : `${(err as Error).message}; rolled back ${committed.length} file(s), nothing was left half-applied`;

@@ -446,13 +446,15 @@ function tokenizeJsRange(
   from: number,
   to: number,
   initialRegexAllowed: boolean,
+  initialPrev?: JsToken | null,
 ): { tokens: JsToken[]; warnings: string[] } {
   const tokens: JsToken[] = [];
   const warnings: string[] = [];
   const n = Math.min(to, text.length);
   let i = Math.max(0, from);
-  let prev: JsToken | null = null;
-  if (!initialRegexAllowed) prev = { kind: 'punct', raw: '', text: '', start: from, end: from, line: 1, column: 1 };
+  let prev: JsToken | null = initialPrev !== undefined
+    ? initialPrev
+    : (initialRegexAllowed ? null : { kind: 'punct', raw: '', text: '', start: from, end: from, line: 1, column: 1 });
 
   const regexAllowed = (): boolean => {
     if (!prev) return true;
@@ -641,6 +643,184 @@ function tokenizeJsRange(
 
 function tokenizeJs(text: string, starts: readonly number[]): { tokens: JsToken[]; warnings: string[] } {
   return tokenizeJsRange(text, starts, 0, text.length, false);
+}
+
+/* ------------------------- incremental token reuse ------------------------- */
+
+interface JsTokenCacheEntry {
+  text: string;
+  tokens: JsToken[];
+  warnings: string[];
+  chars: number;
+}
+const JS_TOKEN_CACHE = new Map<string, JsTokenCacheEntry>();
+const JS_TOKEN_CACHE_LIMIT = 64;
+const JS_TOKEN_CACHE_MAX_CHARS = 8 * 1024 * 1024;
+let JS_TOKEN_REUSE_STATS = { full: 0, incremental: 0 };
+
+/** Observability for incremental lexing (H3); deterministic counters only. */
+export function incrementalLexStats(): { full: number; incremental: number; cached: number } {
+  return { ...JS_TOKEN_REUSE_STATS, cached: JS_TOKEN_CACHE.size };
+}
+
+export function resetIncrementalLexStats(): void {
+  JS_TOKEN_REUSE_STATS = { full: 0, incremental: 0 };
+  JS_TOKEN_CACHE.clear();
+}
+
+function rememberJsTokens(path: string, text: string, result: { tokens: JsToken[]; warnings: string[] }): void {
+  const chars = text.length;
+  const key = `${path}`;
+  JS_TOKEN_CACHE.delete(key);
+  JS_TOKEN_CACHE.set(key, { text, tokens: result.tokens, warnings: result.warnings, chars });
+  let total = 0;
+  for (const entry of JS_TOKEN_CACHE.values()) total += entry.chars;
+  while (JS_TOKEN_CACHE.size > JS_TOKEN_CACHE_LIMIT || (JS_TOKEN_CACHE.size > 1 && total > JS_TOKEN_CACHE_MAX_CHARS)) {
+    const oldest = JS_TOKEN_CACHE.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    const removed = JS_TOKEN_CACHE.get(oldest);
+    JS_TOKEN_CACHE.delete(oldest);
+    total -= removed?.chars ?? 0;
+  }
+}
+
+function regexAllowedForToken(prev: JsToken | null | undefined): boolean {
+  if (!prev) return true;
+  if (prev.kind === 'punct') return REGEX_PREFIX_PUNCT.has(prev.text);
+  if (prev.kind === 'ident') return REGEX_PREFIX_WORDS.has(prev.text);
+  return false;
+}
+
+function shiftToken(tok: JsToken, delta: number, starts: readonly number[]): JsToken {
+  const start = tok.start + delta;
+  const end = tok.end + delta;
+  const lc = lineColAt(starts, start);
+  const shifted: JsToken = {
+    ...tok,
+    start,
+    end,
+    line: lc.line,
+    column: lc.column,
+  };
+  if (tok.templateExprs) {
+    shifted.templateExprs = tok.templateExprs.map((group) => group.map((inner) => shiftToken(inner, delta, starts)));
+  }
+  return shifted;
+}
+
+function tokenizeJsIncremental(
+  path: string,
+  text: string,
+  starts: readonly number[],
+): { tokens: JsToken[]; warnings: string[] } {
+  const previous = JS_TOKEN_CACHE.get(path);
+  if (!previous || previous.text === text) {
+    if (!previous) {
+      JS_TOKEN_REUSE_STATS.full += 1;
+      const result = tokenizeJs(text, starts);
+      rememberJsTokens(path, text, result);
+      return result;
+    }
+    // Same path and same text: refresh LRU.
+    JS_TOKEN_CACHE.delete(path);
+    JS_TOKEN_CACHE.set(path, previous);
+    return { tokens: previous.tokens, warnings: previous.warnings };
+  }
+  const oldText = previous.text;
+  const oldTokens = previous.tokens;
+  // Longest common char prefix, then aligned to a line start. Keep suffix
+  // aligned to a line start as well so both retained token runs have stable
+  // line/column coordinates.
+  let cp = 0;
+  const maxCp = Math.min(oldText.length, text.length);
+  while (cp < maxCp && oldText.charCodeAt(cp) === text.charCodeAt(cp)) cp += 1;
+  let prefixEnd = cp;
+  if (prefixEnd > 0) {
+    const nl = oldText.lastIndexOf('\n', prefixEnd - 1);
+    prefixEnd = nl < 0 ? 0 : nl + 1;
+  }
+  let cs = 0;
+  const maxCs = Math.min(oldText.length - prefixEnd, text.length - prefixEnd);
+  while (cs < maxCs
+    && oldText.charCodeAt(oldText.length - 1 - cs) === text.charCodeAt(text.length - 1 - cs)) cs += 1;
+  let suffixStartOld = oldText.length - cs;
+  if (suffixStartOld < prefixEnd) suffixStartOld = prefixEnd;
+  if (suffixStartOld < oldText.length) {
+    const nl = oldText.indexOf('\n', suffixStartOld);
+    suffixStartOld = nl < 0 ? oldText.length : nl + 1;
+  }
+  const suffixLen = oldText.length - suffixStartOld;
+  const suffixStartNew = text.length - suffixLen;
+  if (suffixStartOld < prefixEnd || suffixStartNew < prefixEnd
+    || oldText.slice(suffixStartOld) !== text.slice(suffixStartNew)) {
+    JS_TOKEN_REUSE_STATS.full += 1;
+    const result = tokenizeJs(text, starts);
+    rememberJsTokens(path, text, result);
+    return result;
+  }
+  // Locate token boundaries at both retained regions. A token spanning a
+  // boundary means that region is context-sensitive; fall back to a full lex.
+  let prefixCount = 0;
+  while (prefixCount < oldTokens.length && oldTokens[prefixCount]!.end <= prefixEnd) prefixCount += 1;
+  if (prefixCount < oldTokens.length) {
+    const crossing = oldTokens[prefixCount]!;
+    if (crossing.start < prefixEnd) {
+      JS_TOKEN_REUSE_STATS.full += 1;
+      const result = tokenizeJs(text, starts);
+      rememberJsTokens(path, text, result);
+      return result;
+    }
+  }
+  let suffixStartIdx = oldTokens.length;
+  for (let i = 0; i < oldTokens.length; i += 1) {
+    const tok = oldTokens[i]!;
+    if (tok.end <= suffixStartOld) continue;
+    if (tok.start < suffixStartOld) {
+      // Token spans the suffix boundary: re-lexing is required.
+      JS_TOKEN_REUSE_STATS.full += 1;
+      const result = tokenizeJs(text, starts);
+      rememberJsTokens(path, text, result);
+      return result;
+    }
+    suffixStartIdx = i;
+    break;
+  }
+  if (suffixStartIdx < prefixCount) suffixStartIdx = prefixCount;
+  // State at the suffix boundary: only the regex-allowed bit depends on the
+  // preceding token, so equality is sufficient to reuse suffix tokens safely.
+  const oldPrevBeforeSuffix = suffixStartIdx > 0 ? oldTokens[suffixStartIdx - 1]! : null;
+  const prefixPrev = prefixCount > 0 ? oldTokens[prefixCount - 1]! : null;
+  const middle = tokenizeJsRange(text, starts, prefixEnd, suffixStartNew, false, prefixPrev);
+  if (middle.warnings.some((w) => /unterminated/.test(w))) {
+    JS_TOKEN_REUSE_STATS.full += 1;
+    const result = tokenizeJs(text, starts);
+    rememberJsTokens(path, text, result);
+    return result;
+  }
+  const newPrevBeforeSuffix = middle.tokens.length ? middle.tokens[middle.tokens.length - 1]! : prefixPrev;
+  if (regexAllowedForToken(oldPrevBeforeSuffix) !== regexAllowedForToken(newPrevBeforeSuffix)) {
+    JS_TOKEN_REUSE_STATS.full += 1;
+    const result = tokenizeJs(text, starts);
+    rememberJsTokens(path, text, result);
+    return result;
+  }
+  if (suffixStartIdx < oldTokens.length && previous.warnings.length > 0) {
+    JS_TOKEN_REUSE_STATS.full += 1;
+    const result = tokenizeJs(text, starts);
+    rememberJsTokens(path, text, result);
+    return result;
+  }
+  const delta = suffixStartNew - suffixStartOld;
+  const suffixTokens = delta === 0
+    ? oldTokens.slice(suffixStartIdx)
+    : oldTokens.slice(suffixStartIdx).map((tok) => shiftToken(tok, delta, starts));
+  const result = {
+    tokens: [...oldTokens.slice(0, prefixCount), ...middle.tokens, ...suffixTokens],
+    warnings: middle.warnings,
+  };
+  JS_TOKEN_REUSE_STATS.incremental += 1;
+  rememberJsTokens(path, text, result);
+  return result;
 }
 
 /* ---------------------------- value expression AST ------------------------- */
@@ -3950,7 +4130,7 @@ class TsParser {
 
 function parseTsFile(path: string, lang: LanguageId, text: string): FileAnalysis {
   const starts = computeLineStarts(text);
-  const tokenized = tokenizeJs(text, starts);
+  const tokenized = tokenizeJsIncremental(path, text, starts);
   const parser = new TsParser(path, lang, text, starts, tokenized.tokens);
   parser.precomputeBrackets();
   parser.warnings.push(...tokenized.warnings);

@@ -17,6 +17,7 @@ import { dialogueState, discourseContext } from './dialogue.js';
 import { planCalls, canonicalPatch } from './tool-adapter.js';
 import { config, MODELS, mergeRequestConfig } from './config.js';
 import { answerCodeQuestion, codeAnswerCacheStats, codeAnswerJson, codeIndexCacheStats } from './code-intel.js';
+import { answerCodeQuestionOffloaded } from './worker-pool.js';
 import { runCausalQuery } from './causal.js';
 import { workingChangesJson } from './changes.js';
 import { reviewWorkingChangesJson } from './change-review.js';
@@ -1112,14 +1113,23 @@ async function handle(
       const rel = relative(baseRoot, requested);
       askRoot = rel.startsWith('..') || isAbsolute(rel) ? baseRoot : requested;
     }
-    const answer = answerCodeQuestion(question, {
+    const askOpts = {
       ...reqCfg,
       root: askRoot,
       ...(body.file != null && body.file !== '' ? { file: String(body.file) } : {}),
       ...(body.line != null ? { line: Number(body.line) } : {}),
       ...(body.column != null ? { column: Number(body.column) } : {}),
       ...(body.symbol != null && body.symbol !== '' ? { symbol: String(body.symbol) } : {}),
-    });
+    };
+    const useOffload = body.workerOffload === true || reqCfg.workerOffload === true;
+    const answer = useOffload
+      ? await answerCodeQuestionOffloaded(question, askOpts, {
+          workerOffload: true,
+          workerThreads: Number.isFinite(Number(body.workerThreads))
+            ? Number(body.workerThreads)
+            : (Number.isFinite(Number(reqCfg.workerThreads)) ? Number(reqCfg.workerThreads) : 1),
+        })
+      : answerCodeQuestion(question, askOpts);
     if (!answer) {
       return sendError(res, 400, 'not a recognized codebase fact question — try: where is <symbol> defined? · what is the value of <CONST>? · who calls <fn>? · what does <file> export?', 'invalid_request_error', 'question');
     }

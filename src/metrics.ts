@@ -19,6 +19,7 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { Decision, Opts } from './types.js';
+import type { LedgerView } from './ledger-view.js';
 import { languageInfoForPath } from './lang-profile.js';
 
 const BUCKETS = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000];
@@ -390,9 +391,33 @@ export function flush(root: string, opts: Opts = {}): { written: number; file: s
 }
 
 /** Read the persisted ledger (empty when nothing was flushed yet). */
+const METRICS_READ_CACHE = new Map<string, { sig: string; rows: Array<Record<string, any>> }>();
+const METRICS_READ_CACHE_LIMIT = 8;
+
+function metricsFileSig(file: string): string {
+  try {
+    const s = statSync(file, { bigint: true });
+    return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+  } catch {
+    return 'absent';
+  }
+}
+
 export function readMetrics(root: string, opts: Opts = {}): Array<Record<string, any>> {
+  const view = opts.ledgerView as LedgerView | undefined;
+  if (view && view.root === root) {
+    if (view.metricsRows === null) throw new Error(view.metricsError || 'metrics ledger unreadable');
+    return view.metricsRows as Array<Record<string, any>>;
+  }
   const file = metricsPath(root, opts);
   if (!existsSync(file)) return [];
+  const sig = metricsFileSig(file);
+  const cached = METRICS_READ_CACHE.get(file);
+  if (cached && cached.sig === sig) {
+    METRICS_READ_CACHE.delete(file);
+    METRICS_READ_CACHE.set(file, cached);
+    return cached.rows;
+  }
   const rows: Array<Record<string, any>> = [];
   for (const line of readFileSync(file, 'utf8').split('\n')) {
     if (!line.trim()) continue;
@@ -401,6 +426,13 @@ export function readMetrics(root: string, opts: Opts = {}): Array<Record<string,
     } catch {
       // A malformed line is left out; audit reports the break as a missing link.
     }
+  }
+  METRICS_READ_CACHE.delete(file);
+  METRICS_READ_CACHE.set(file, { sig, rows });
+  while (METRICS_READ_CACHE.size > METRICS_READ_CACHE_LIMIT) {
+    const oldest = METRICS_READ_CACHE.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    METRICS_READ_CACHE.delete(oldest);
   }
   return rows;
 }

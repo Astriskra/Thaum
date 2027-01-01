@@ -91,10 +91,15 @@ export function configFingerprint(opts: Opts = {}): string {
   return hashText(parts.join('\u0000')).slice(0, 16);
 }
 
-const CM_WIDTH = 65536;
 const CM_DEPTH = 4;
 
-function cmIndices(key: string): [number, number, number, number] {
+function nextPow2(value: number): number {
+  let n = 1;
+  while (n < value) n <<= 1;
+  return n;
+}
+
+function cmIndices(key: string, width: number): [number, number, number, number] {
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
   for (let i = 0; i < key.length; i += 1) {
@@ -104,19 +109,21 @@ function cmIndices(key: string): [number, number, number, number] {
   }
   const h3 = Math.imul(h1 ^ h2, 0xc2b2ae35) >>> 0;
   const h4 = Math.imul(h2 ^ (h1 >>> 1), 0x27d4eb2f) >>> 0;
-  return [h1 % CM_WIDTH, h2 % CM_WIDTH, h3 % CM_WIDTH, h4 % CM_WIDTH];
+  return [h1 % width, h2 % width, h3 % width, h4 % width];
 }
 
 class CountMinSketch {
   private readonly rows: Uint16Array[];
+  private readonly width: number;
   private total = 0;
 
-  constructor() {
-    this.rows = Array.from({ length: CM_DEPTH }, () => new Uint16Array(CM_WIDTH));
+  constructor(width: number) {
+    this.width = Math.max(64, nextPow2(width));
+    this.rows = Array.from({ length: CM_DEPTH }, () => new Uint16Array(this.width));
   }
 
   inc(key: string): void {
-    const indices = cmIndices(key);
+    const indices = cmIndices(key, this.width);
     for (let d = 0; d < CM_DEPTH; d += 1) {
       const idx = indices[d]!;
       const row = this.rows[d]!;
@@ -132,7 +139,7 @@ class CountMinSketch {
   }
 
   estimate(key: string): number {
-    const indices = cmIndices(key);
+    const indices = cmIndices(key, this.width);
     let min = 0xffff;
     for (let d = 0; d < CM_DEPTH; d += 1) {
       const value = this.rows[d]![indices[d]!]!;
@@ -157,8 +164,8 @@ class CountMinSketch {
  */
 export function createLru<T = any>(max = 64): Lru<T> {
   const limit = Math.max(0, Number(max) || 0);
-  const map = new Map<string, { value: T; order: number }>();
-  const freq = new CountMinSketch();
+  const map = new Map<string, { value: T; order: number; freq: number }>();
+  const freq = new CountMinSketch(Math.max(64, limit * 4));
   const liveKeys: string[] = [];
   const livePos = new Map<string, number>();
   const SAMPLE = 16;
@@ -191,7 +198,10 @@ export function createLru<T = any>(max = 64): Lru<T> {
   const touch = (key: string): void => {
     tick += 1;
     const hit = map.get(key);
-    if (hit) hit.order = tick;
+    if (hit) {
+      hit.order = tick;
+      hit.freq += 1;
+    }
     bump(key);
   };
 
@@ -207,7 +217,7 @@ export function createLru<T = any>(max = 64): Lru<T> {
       const key = liveKeys[idx]!;
       const entry = map.get(key);
       if (!entry) continue;
-      const score = freq.estimate(key);
+      const score = entry.freq;
       if (score < worstScore || (score === worstScore && entry.order < worstOrder)) {
         chosen = key;
         worstScore = score;
@@ -235,22 +245,24 @@ export function createLru<T = any>(max = 64): Lru<T> {
       if (existing) {
         existing.value = value;
         existing.order = tick;
+        existing.freq += 1;
         bump(key);
         return value;
       }
       if (map.size < limit) {
-        map.set(key, { value, order: tick });
+        map.set(key, { value, order: tick, freq: 1 });
         addLive(key);
         bump(key);
         return value;
       }
       const cold = victim();
+      const coldEntry = cold != null ? map.get(cold) : undefined;
       const candidateFreq = freq.estimate(key) + 1;
-      if (cold != null && candidateFreq >= freq.estimate(cold)) {
+      if (cold != null && coldEntry && candidateFreq >= coldEntry.freq) {
         map.delete(cold);
         removeLive(cold);
         evictions += 1;
-        map.set(key, { value, order: tick });
+        map.set(key, { value, order: tick, freq: 1 });
         addLive(key);
         bump(key);
       }

@@ -188,30 +188,50 @@ function resolveOldStartLine(oldText: string, h: Hunk): number | null {
   return lineNumberAt(oldText, at);
 }
 
-function findContainer(symbols: SymbolDef[], sym: SymbolDef): SymbolDef | undefined {
-  const hint = sym.ownerClassId ?? sym.ownerEnumId ?? sym.ownerNamespaceId;
-  if (hint) {
-    const hit = symbols.find((s) => s.id === hint);
-    if (hit) return hit;
+const CONTAINER_KINDS = new Set<SymbolKind>(['class', 'interface', 'namespace', 'enum', 'function', 'method', 'constructor', 'type']);
+
+function buildContainerMap(symbols: SymbolDef[]): Map<string, SymbolDef> {
+  const byId = new Map(symbols.map((s) => [s.id, s]));
+  const original = new Map<string, number>();
+  symbols.forEach((s, i) => original.set(s.id, i));
+  const ordered = symbols.map((s) => ({ s, i: original.get(s.id)! }))
+    .sort((a, b) => a.s.start - b.s.start || b.s.end - a.s.end || a.i - b.i);
+  const stack: SymbolDef[] = [];
+  const out = new Map<string, SymbolDef>();
+  for (const { s: sym } of ordered) {
+    while (stack.length && stack[stack.length - 1]!.end < sym.end) stack.pop();
+    const hint = sym.ownerClassId ?? sym.ownerEnumId ?? sym.ownerNamespaceId;
+    let best: SymbolDef | undefined = hint ? byId.get(hint) : undefined;
+    if (!best) {
+      let bestSpan = Infinity;
+      let bestIndex = Infinity;
+      for (let k = stack.length - 1; k >= 0; k -= 1) {
+        const c = stack[k]!;
+        if (c.id === sym.id || !CONTAINER_KINDS.has(c.kind)) continue;
+        if (c.start > sym.start || c.end < sym.end) continue;
+        if (c.start === sym.start && c.end === sym.end) continue;
+        const span = c.end - c.start;
+        const idx = original.get(c.id) ?? Infinity;
+        if (span < bestSpan || (span === bestSpan && idx < bestIndex)) {
+          bestSpan = span;
+          bestIndex = idx;
+          best = c;
+        }
+      }
+    }
+    if (best) out.set(sym.id, best);
+    if (CONTAINER_KINDS.has(sym.kind)) stack.push(sym);
   }
-  let best: SymbolDef | undefined;
-  let bestSpan = Infinity;
-  const containers = new Set<SymbolKind>(['class', 'interface', 'namespace', 'enum', 'function', 'method', 'constructor', 'type']);
-  for (const c of symbols) {
-    if (c.id === sym.id || !containers.has(c.kind)) continue;
-    if (c.start > sym.start || c.end < sym.end) continue;
-    if (c.start === sym.start && c.end === sym.end) continue;
-    const span = c.end - c.start;
-    if (span < bestSpan) { bestSpan = span; best = c; }
-  }
-  return best;
+  return out;
 }
 
 function qualifiedSymbolKey(
   symbols: SymbolDef[],
   sym: SymbolDef,
   memo: Map<string, SymbolDef | undefined> = new Map(),
+  parentMap?: Map<string, SymbolDef>,
 ): { key: string; parent?: string } {
+  const containers = parentMap ?? buildContainerMap(symbols);
   const chain: string[] = [sym.name];
   const visited = new Set<string>([sym.id]);
   let cur: SymbolDef | undefined = sym;
@@ -219,7 +239,7 @@ function qualifiedSymbolKey(
     let parent: SymbolDef | undefined;
     if (memo.has(cur.id)) parent = memo.get(cur.id);
     else {
-      parent = findContainer(symbols, cur);
+      parent = containers.get(cur.id);
       memo.set(cur.id, parent);
     }
     if (!parent || visited.has(parent.id)) break;
@@ -250,12 +270,13 @@ function pickPrimary(symbols: SymbolDef[]): SymbolDef {
 function apiGroups(analysis: FileAnalysis): Map<string, ApiGroup> {
   const out = new Map<string, ApiGroup>();
   const containerMemo = new Map<string, SymbolDef | undefined>();
+  const parentMap = buildContainerMap(analysis.symbols);
   for (const sym of analysis.symbols) {
     if (!API_KINDS.has(sym.kind)) continue;
     if (sym.kind === 'class' && sym.ownerClassId) {
       // nested classes are still API-shaped; keep them.
     }
-    const { key, parent } = qualifiedSymbolKey(analysis.symbols, sym, containerMemo);
+    const { key, parent } = qualifiedSymbolKey(analysis.symbols, sym, containerMemo, parentMap);
     const existing = out.get(key);
     if (existing) {
       existing.symbols.push(sym);
@@ -648,14 +669,24 @@ export function analyzeApiImpact(ops: readonly Op[], opts: Opts = {}): ApiImpact
     // Conservative rename detection: one removed callable/class and one added
     // callable/class with the same kind and containing parent in this file.
     const usedNew = new Set<string>();
+    const renamedOld = new Set<string>();
+    const newOnlyByParent = new Map<string, Array<[string, ApiGroup]>>();
+    for (const entry of newOnly) {
+      const [, group] = entry;
+      const pkey = `${group.kind}\u0000${group.parent ?? ''}`;
+      const bucket = newOnlyByParent.get(pkey);
+      if (bucket) bucket.push(entry);
+      else newOnlyByParent.set(pkey, [entry]);
+    }
     for (const [oldKey, oldGroup] of oldOnly) {
       if (!CALLABLE_KINDS.has(oldGroup.kind) && oldGroup.kind !== 'class') continue;
-      const renameCandidates = newOnly.filter(([newKey, g]) =>
-        !usedNew.has(newKey) && g.kind === oldGroup.kind && (g.parent ?? '') === (oldGroup.parent ?? '')
-        && Math.abs(g.primary.line - oldGroup.primary.line) <= 5);
+      const pool = newOnlyByParent.get(`${oldGroup.kind}\u0000${oldGroup.parent ?? ''}`) ?? [];
+      const renameCandidates = pool.filter(([newKey, g]) =>
+        !usedNew.has(newKey) && Math.abs(g.primary.line - oldGroup.primary.line) <= 5);
       if (renameCandidates.length === 1) {
         const [newKey, newGroup] = renameCandidates[0]!;
         usedNew.add(newKey);
+        renamedOld.add(oldKey);
         pushChange({
           kind: 'api-renamed', file: ed.path, symbol: oldKey, newSymbol: newKey,
           line: newGroup.primary.line, column: newGroup.primary.column,
@@ -667,7 +698,7 @@ export function analyzeApiImpact(ops: readonly Op[], opts: Opts = {}): ApiImpact
     }
     for (const [oldKey, oldGroup] of oldOnly) {
       if (!CALLABLE_KINDS.has(oldGroup.kind) && oldGroup.kind !== 'class') continue;
-      if (changes.some((c) => c.kind === 'api-renamed' && c.symbol === oldKey && c.file === ed.path)) continue;
+      if (renamedOld.has(oldKey)) continue;
       pushChange({
         kind: 'api-removed', file: ed.path, symbol: oldKey, line: oldGroup.primary.line, column: oldGroup.primary.column,
         oldSignatureText: signatureText(oldGroup.primary),

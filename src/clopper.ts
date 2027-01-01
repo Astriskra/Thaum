@@ -43,7 +43,10 @@ function parseAlpha(alpha: Rational | number | string | undefined): Rational {
     }
     return rat(1n, 20n);
   }
-  if (typeof alpha === 'object' && alpha && typeof alpha.num === 'bigint') return alpha;
+  if (typeof alpha === 'object' && alpha && typeof alpha.num === 'bigint' && typeof alpha.den === 'bigint') {
+    if (alpha.den > 0n && alpha.num > 0n && alpha.num < alpha.den) return rat(alpha.num, alpha.den);
+    return rat(1n, 20n);
+  }
   const n = Number(alpha);
   if (!Number.isFinite(n) || n <= 0 || n >= 1) return rat(1n, 20n);
   for (const den of [20n, 100n, 1000n, 10000n, 1000000n]) {
@@ -80,11 +83,17 @@ function powBig(base: bigint, exp: number): bigint {
 function binomTailGe(n: number, k: number, p: Rational): Rational {
   if (k <= 0) return rat(1n, 1n);
   if (k > n) return rat(0n, 1n);
-  const q = rat(p.den - p.num, p.den);
-  let sum = 0n;
+  const pNum = p.num;
+  const qNum = p.den - p.num;
   const denPow = powBig(p.den, n);
-  for (let i = k; i <= n; i += 1) {
-    sum += comb(n, i) * powBig(p.num, i) * powBig(q.num, n - i);
+  if (pNum <= 0n) return rat(0n, 1n);
+  if (qNum <= 0n) return rat(denPow, denPow);
+  let term = comb(n, k) * powBig(pNum, k) * powBig(qNum, n - k);
+  let sum = term;
+  for (let i = k; i < n; i += 1) {
+    // term_{i+1} = term_i / qNum * (n-i) * pNum / (i+1), each division exact.
+    term = (term / qNum) * BigInt(n - i) * pNum / BigInt(i + 1);
+    sum += term;
   }
   return rat(sum, denPow);
 }

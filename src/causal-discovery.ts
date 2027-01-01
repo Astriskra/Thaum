@@ -55,16 +55,105 @@ export function jointFromCounts(
   return { ok: true, joint: { vars, domains, p } };
 }
 
+interface DenseJoint {
+  lcm: bigint;
+  counts: bigint[];
+  sizes: number[];
+  strides: number[];
+}
+
+interface JointCaches {
+  marginals: Map<string, Map<string, Rational>>;
+  ci: Map<string, CiVerdict>;
+  dense?: DenseJoint;
+}
+const JOINT_CACHES = new WeakMap<object, JointCaches>();
+function jointCaches(joint: JointTable): JointCaches {
+  const key = joint as unknown as object;
+  let caches = JOINT_CACHES.get(key);
+  if (!caches) {
+    caches = { marginals: new Map(), ci: new Map() };
+    JOINT_CACHES.set(key, caches);
+  }
+  return caches;
+}
+
+function denseJoint(joint: JointTable): DenseJoint {
+  const caches = jointCaches(joint);
+  if (caches.dense) return caches.dense;
+  const vars = joint.vars;
+  const sizes = vars.map((name) => joint.domains[name]?.length ?? 0);
+  const cellCount = sizes.reduce((p, n) => p * n, 1);
+  const strides = new Array<number>(vars.length);
+  let stride = 1;
+  for (let i = vars.length - 1; i >= 0; i -= 1) {
+    strides[i] = stride;
+    stride *= sizes[i]!;
+  }
+  const indexByVar = vars.map((name) => {
+    const map = new Map<string, number>();
+    (joint.domains[name] ?? []).forEach((v, i) => map.set(v, i));
+    return map;
+  });
+  const entries = Object.entries(joint.p);
+  let lcm = 1n;
+  for (const [, prob] of entries) {
+    const d = prob.den;
+    if (d <= 0n) continue;
+    const a = lcm < 0n ? -lcm : lcm;
+    const b = d;
+    let x = a;
+    let y = b;
+    while (y) { [x, y] = [y, x % y]; }
+    lcm = (lcm / x) * d;
+  }
+  if (lcm <= 0n) lcm = 1n;
+  const counts = new Array<bigint>(cellCount).fill(0n);
+  for (const [key, prob] of entries) {
+    if (prob.num === 0n) continue;
+    const vals = key ? key.split(EQ_SEP) : [];
+    let idx = 0;
+    let valid = true;
+    for (let i = 0; i < vars.length; i += 1) {
+      const pos = indexByVar[i]!.get(vals[i] ?? '');
+      if (pos === undefined) { valid = false; break; }
+      idx += pos * strides[i]!;
+    }
+    if (!valid || idx < 0 || idx >= cellCount) continue;
+    counts[idx]! += prob.num * (lcm / prob.den);
+  }
+  const dense: DenseJoint = { lcm, counts, sizes, strides };
+  caches.dense = dense;
+  return dense;
+}
+
 /** Marginal over `names`, keyed by their values in `names` order. */
 export function marginalMap(joint: JointTable, names: readonly string[]): Map<string, Rational> {
-  const out = new Map<string, Rational>();
+  const cache = jointCaches(joint).marginals;
+  const cacheKey = names.join(EQ_SEP);
+  const hit = cache.get(cacheKey);
+  if (hit) return hit;
+  const out = new Map<string, bigint>();
+  const dense = denseJoint(joint);
   const idx = names.map((n) => joint.vars.indexOf(n));
-  for (const [key, prob] of Object.entries(joint.p)) {
-    const vals = key.split(EQ_SEP);
-    const sub = idx.map((i) => vals[i]!).join(EQ_SEP);
-    out.set(sub, addR(out.get(sub) ?? rat(0n, 1n), prob));
+  const doms = names.map((n) => joint.domains[n] ?? []);
+  if (idx.some((i) => i < 0)) return new Map();
+  for (let cell = 0; cell < dense.counts.length; cell += 1) {
+    const count = dense.counts[cell]!;
+    if (count === 0n) continue;
+    const parts: string[] = [];
+    for (let k = 0; k < names.length; k += 1) {
+      const varIndex = idx[k]!;
+      const pos = Math.floor(cell / dense.strides[varIndex]!) % dense.sizes[varIndex]!;
+      parts.push(doms[k]![pos] ?? '');
+    }
+    const sub = parts.join(EQ_SEP);
+    out.set(sub, (out.get(sub) ?? 0n) + count);
   }
-  return out;
+  const rationals = new Map<string, Rational>();
+  for (const [key, count] of out) rationals.set(key, rat(count, dense.lcm));
+  cache.set(cacheKey, rationals);
+  return rationals;
 }
 
 export interface CiVerdict {
@@ -75,9 +164,17 @@ export interface CiVerdict {
 /** Exact conditional independence: X ⟂ Y | Z iff every positive stratum factorizes. */
 export function ciTest(joint: JointTable, x: string, y: string, z: readonly string[]): CiVerdict {
   const zs = [...new Set(z)].sort();
+  const ciKey = `${[x, y].sort().join(EQ_SEP)}|${zs.join(EQ_SEP)}`;
+  const cache = jointCaches(joint).ci;
+  const cached = cache.get(ciKey);
+  if (cached) return cached;
+  const store = (verdict: CiVerdict): CiVerdict => {
+    cache.set(ciKey, verdict);
+    return verdict;
+  };
   const dom = joint.domains;
-  if (!dom[x] || !dom[y]) return { independent: false, reason: 'unknown variable' };
-  if (x === y) return { independent: false, reason: 'a variable is not independent of itself' };
+  if (!dom[x] || !dom[y]) return store({ independent: false, reason: 'unknown variable' });
+  if (x === y) return store({ independent: false, reason: 'a variable is not independent of itself' });
   const mZ = marginalMap(joint, zs);
   const mXZ = marginalMap(joint, [x, ...zs]);
   const mYZ = marginalMap(joint, [y, ...zs]);
@@ -93,17 +190,17 @@ export function ciTest(joint: JointTable, x: string, y: string, z: readonly stri
         const pxz = divR(mXZ.get([xv, ...za].join(EQ_SEP)) ?? rat(0n, 1n), pz);
         const pyz = divR(mYZ.get([yv, ...za].join(EQ_SEP)) ?? rat(0n, 1n), pz);
         if (cmpR(pxyz, mulR(pxz, pyz)) !== 0) {
-          return {
+          return store({
             independent: false,
             reason:
               `P(${x}=${xv}, ${y}=${yv} | ${zs.length ? zs.map((n, i) => `${n}=${za[i]}`).join(', ') : '∅'}) = ` +
               `${formatRational(pxyz)} but P(x|z)P(y|z) = ${formatRational(mulR(pxz, pyz))}`,
-          };
+          });
         }
       }
     }
   }
-  return { independent: true, reason: `${x} ⟂ ${y} | {${zs.join(', ')}} holds exactly in the joint` };
+  return store({ independent: true, reason: `${x} ⟂ ${y} | {${zs.join(', ')}} holds exactly in the joint` });
 }
 
 export interface SkeletonResult {
@@ -186,65 +283,109 @@ export function orientVStructures(
   return { directed, reason: `${directed.size} arrow(s) oriented from v-structures` };
 }
 
-/** Meek's R1-R3, applied to a fixed point, deterministically. */
+/** Meek's R1-R3, applied to a fixed point, deterministically using bitsets. */
 export function meekRules(
   adjacency: Readonly<Record<string, readonly string[]>>,
   initial: ReadonlySet<string>,
 ): Set<string> {
-  const directed = new Set(initial);
   const nodes = Object.keys(adjacency).sort();
-  const adj = (n: string): readonly string[] => adjacency[n] ?? [];
-  const has = (a: string, b: string): boolean => adj(a).includes(b);
-  const arrow = (a: string, b: string): boolean => directed.has(`${a}->${b}`);
-  const undirected = (a: string, b: string): boolean => has(a, b) && !arrow(a, b) && !arrow(b, a);
+  const n = nodes.length;
+  const index = new Map<string, number>();
+  nodes.forEach((name, i) => index.set(name, i));
+  const bit = (i: number): bigint => 1n << BigInt(i);
+  const allMask = (1n << BigInt(n)) - 1n;
+  const adjMask: bigint[] = nodes.map((name) => {
+    let mask = 0n;
+    for (const other of adjacency[name] ?? []) {
+      const j = index.get(other);
+      if (j !== undefined) mask |= bit(j);
+    }
+    return mask;
+  });
+  const outMask: bigint[] = new Array<bigint>(n).fill(0n);
+  const inMask: bigint[] = new Array<bigint>(n).fill(0n);
+  const addArrow = (from: number, to: number): boolean => {
+    if (from === to) return false;
+    const b = bit(to);
+    if ((outMask[from]! & b) !== 0n) return false;
+    outMask[from] = outMask[from]! | b;
+    inMask[to] = inMask[to]! | bit(from);
+    return true;
+  };
+  for (const edge of initial) {
+    const at = edge.indexOf('->');
+    if (at <= 0) continue;
+    const a = index.get(edge.slice(0, at));
+    const b = index.get(edge.slice(at + 2));
+    if (a !== undefined && b !== undefined) addArrow(a, b);
+  }
+  const undirectedMask = (i: number): bigint =>
+    adjMask[i]! & ~outMask[i]! & ~inMask[i]!;
   let changed = true;
   while (changed) {
     changed = false;
-    for (const a of nodes) {
-      for (const b of nodes) {
-        if (a === b) continue;
-        // R1: a -> b, b - c, a and c non-adjacent => b -> c
-        if (arrow(a, b)) {
-          for (const c of nodes) {
-            if (c === a || c === b) continue;
-            if (undirected(b, c) && !has(a, c) && !has(c, a) && !arrow(c, b) && !arrow(b, c)) {
-              directed.add(`${b}->${c}`);
-              changed = true;
-            }
-          }
-        }
-        // R2: a -> c -> b and a - b => a -> b
-        if (undirected(a, b)) {
-          for (const c of nodes) {
-            if (c === a || c === b) continue;
-            if (arrow(a, c) && arrow(c, b)) {
-              directed.add(`${a}->${b}`);
-              changed = true;
-              break;
-            }
-          }
-        }
-        // R3: a - b, a - c, a - d, c -> b, d -> b, c and d non-adjacent => a -> b
-        if (undirected(a, b)) {
-          const intoB = nodes.filter((c) => c !== a && c !== b && arrow(c, b) && undirected(a, c));
-          let done = false;
-          for (let i = 0; i < intoB.length && !done; i += 1) {
-            for (let j = i + 1; j < intoB.length; j += 1) {
-              const c = intoB[i]!;
-              const d = intoB[j]!;
-              if (!has(c, d) && !has(d, c)) {
-                directed.add(`${a}->${b}`);
-                changed = true;
-                done = true;
-                break;
-              }
-            }
-          }
+    // R1: a -> b, b - c, a and c non-adjacent => b -> c
+    for (let b = 0; b < n; b += 1) {
+      if (!inMask[b]) continue;
+      let sources = inMask[b]!;
+      while (sources) {
+        const low = sources & -sources;
+        const a = low.toString(2).length - 1;
+        sources &= sources - 1n;
+        let cand = undirectedMask(b) & ~adjMask[a]! & ~bit(a) & ~bit(b);
+        while (cand) {
+          const cbit = cand & -cand;
+          const c = cbit.toString(2).length - 1;
+          cand &= cand - 1n;
+          if (addArrow(b, c)) changed = true;
         }
       }
     }
+    // R2: a -> c -> b and a - b => a -> b
+    for (let a = 0; a < n; a += 1) {
+      let targets = undirectedMask(a);
+      while (targets) {
+        const bbit = targets & -targets;
+        const b = bbit.toString(2).length - 1;
+        targets &= targets - 1n;
+        if ((outMask[a]! & inMask[b]!) !== 0n) {
+          if (addArrow(a, b)) changed = true;
+        }
+      }
+    }
+    // R3: a - b, a - c, a - d, c -> b, d -> b, c and d non-adjacent => a -> b
+    for (let a = 0; a < n; a += 1) {
+      let targets = undirectedMask(a);
+      while (targets) {
+        const bbit = targets & -targets;
+        const b = bbit.toString(2).length - 1;
+        targets &= targets - 1n;
+        const candidates = allMask & ~bit(a) & ~bit(b) & inMask[b]! & undirectedMask(a);
+        if (!candidates) continue;
+        let hasPair = false;
+        let cset = candidates;
+        while (cset && !hasPair) {
+          const cbit = cset & -cset;
+          const c = cbit.toString(2).length - 1;
+          cset &= cset - 1n;
+          const nonAdjacent = candidates & ~adjMask[c]! & ~bit(c);
+          if (nonAdjacent) { hasPair = true; break; }
+        }
+        if (hasPair && addArrow(a, b)) changed = true;
+      }
+    }
   }
-  return directed;
+  const result = new Set<string>(initial);
+  for (let a = 0; a < n; a += 1) {
+    let targets = outMask[a]!;
+    while (targets) {
+      const bbit = targets & -targets;
+      const b = bbit.toString(2).length - 1;
+      targets &= targets - 1n;
+      result.add(`${nodes[a]}->${nodes[b]}`);
+    }
+  }
+  return result;
 }
 
 export interface DiscoveryResult {

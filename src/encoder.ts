@@ -139,12 +139,14 @@ export interface Cl100kEncodeInfo {
 
 const CHUNK_CACHE_LIMIT = 65_536;
 const CHUNK_CACHE_MAX_CHARS = 1024;
+const CHUNK_CACHE_MAX_TOTAL_CHARS = 8 * 1024 * 1024;
 
 class Cl100kEncoder {
   b2i: Int32Array;
   rank: Map<string, number>;
   pat: RegExp;
   chunkCache: Map<string, number>;
+  chunkCacheChars = 0;
 
   constructor(data: Cl100kData) {
     // Byte -> base token id as a flat 256-entry table; ids are 0..255.
@@ -223,14 +225,25 @@ class Cl100kEncoder {
    */
   chunkTokens(chunk: string): number {
     const cached = this.chunkCache.get(chunk);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      // Delete+set makes the Map's insertion order approximate LRU.
+      this.chunkCache.delete(chunk);
+      this.chunkCache.set(chunk, cached);
+      return cached;
+    }
     const n = this._chunkCount(chunk);
     if (chunk.length <= CHUNK_CACHE_MAX_CHARS) {
-      if (this.chunkCache.size >= CHUNK_CACHE_LIMIT) {
+      while (this.chunkCache.size && (
+        this.chunkCache.size >= CHUNK_CACHE_LIMIT
+        || this.chunkCacheChars + chunk.length > CHUNK_CACHE_MAX_TOTAL_CHARS
+      )) {
         const oldest = this.chunkCache.keys().next();
-        if (!oldest.done) this.chunkCache.delete(oldest.value);
+        if (oldest.done) break;
+        this.chunkCache.delete(oldest.value);
+        this.chunkCacheChars = Math.max(0, this.chunkCacheChars - oldest.value.length);
       }
       this.chunkCache.set(chunk, n);
+      this.chunkCacheChars += chunk.length;
     }
     return n;
   }

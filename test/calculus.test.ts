@@ -1,4 +1,4 @@
-// Tests for the Phase I-A foundation: claim lattice, PatchPlan IR and the
+// Tests for the foundation: claim lattice, PatchPlan IR and the
 // patch calculus. Every property asserts the core rule: unproven is unknown,
 // and unknown is never reported as a pass.
 

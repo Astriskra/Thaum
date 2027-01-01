@@ -40,9 +40,30 @@ const CONFIG_FILE = env.SYMBOLIC_CONFIG || resolve(process.cwd(), 'thaum.json');
 const file = loadConfigFile(CONFIG_FILE);
 
 /** env wins over thaum.json, which wins over the built-in default. */
+type ConfigOrigin = 'env' | 'file' | 'default';
+
+function configKey(key: string): string {
+  return key.replace(/^SYMBOLIC_/, '').toLowerCase().replace(/_([a-z])/g, (_: string, c: string) => c.toUpperCase());
+}
+
+function originOf(key: string): ConfigOrigin {
+  if (env[key] !== undefined && String(env[key]).trim() !== '') return 'env';
+  const camel = configKey(key);
+  if (file[camel] !== undefined && file[camel] !== null) return 'file';
+  return 'default';
+}
+
+/** Origin of a configuration key (accepts camelCase or SYMBOLIC_* spelling). */
+export function configOrigin(key: string): ConfigOrigin {
+  const envKey = /^SYMBOLIC_/.test(key)
+    ? key
+    : `SYMBOLIC_${key.replace(/[A-Z]/g, (c) => `_${c}`).toUpperCase()}`;
+  return originOf(envKey);
+}
+
 function pick<T>(key: string, fallback: T): T {
   if (env[key] !== undefined && env[key] !== '') return env[key] as unknown as T;
-  const camel = key.replace(/^SYMBOLIC_/, '').toLowerCase().replace(/_([a-z])/g, (_: string, c: string) => c.toUpperCase());
+  const camel = configKey(key);
   if (file[camel] !== undefined) return file[camel] as T;
   return fallback;
 }
@@ -141,7 +162,7 @@ export const config: Opts = {
   // Whether that number was actually chosen (env var, thaum.json, or a header)
   // rather than inherited from the default above. Context reports use it so a
   // fallback budget is never reported as if the user had picked it.
-  contextWindowExplicit: pick('SYMBOLIC_CONTEXT_WINDOW', '') !== '',
+  contextWindowExplicit: originOf('SYMBOLIC_CONTEXT_WINDOW') !== 'default',
   // The provider's own advertised input budget, when a harness tells us about
   // it. Zero means "not advertised" and leaves the config/default in charge.
   advertisedContext: num(pick('SYMBOLIC_ADVERTISED_CONTEXT', 0), 0),
@@ -155,6 +176,7 @@ export const config: Opts = {
   // stdout/stderr of the detached server; empty means .thaum/serve.log
   logFile: pick('SYMBOLIC_LOG_FILE', ''),
   journalDir: pick('SYMBOLIC_JOURNAL_DIR', ''),
+  journalSegmentRows: num(pick('SYMBOLIC_JOURNAL_SEGMENT_ROWS', 500), 500),
   // Token accounting: cl100k_base (default) | off (chars/4 estimate).
   tokenizer: String(pick('SYMBOLIC_TOKENIZER', 'cl100k_base')),
   // Where the apply journal and backups live.
@@ -244,6 +266,36 @@ for (const [key, allowed] of Object.entries(ENUMS)) {
   config[key] = fallback;
 }
 
+/** Declarative numeric constraints; invalid values reset to the documented default. */
+export const NUMERIC_CONFIG_SCHEMA: ReadonlyArray<{
+  key: string; env: string; fallback: number; min: number; max: number; integer: boolean;
+}> = [
+  { key: 'port', env: 'SYMBOLIC_PORT', fallback: 44088, min: 1, max: 65535, integer: true },
+  { key: 'maxBody', env: 'SYMBOLIC_MAX_BODY', fallback: 4 * 1024 * 1024, min: 1, max: Number.MAX_SAFE_INTEGER, integer: true },
+  { key: 'cacheSize', env: 'SYMBOLIC_CACHE_SIZE', fallback: 64, min: 0, max: 100000, integer: true },
+  { key: 'maxCalls', env: 'SYMBOLIC_MAX_CALLS', fallback: 0, min: 0, max: 10000, integer: true },
+  { key: 'repoSearchMaxFiles', env: 'SYMBOLIC_REPO_SEARCH_MAX_FILES', fallback: 2000, min: 1, max: 100000, integer: true },
+  { key: 'repoSearchMaxFileBytes', env: 'SYMBOLIC_REPO_SEARCH_MAX_FILE_BYTES', fallback: 512 * 1024, min: 1, max: Number.MAX_SAFE_INTEGER, integer: true },
+  { key: 'repoSearchMaxBytes', env: 'SYMBOLIC_REPO_SEARCH_MAX_BYTES', fallback: 32 * 1024 * 1024, min: 1, max: Number.MAX_SAFE_INTEGER, integer: true },
+  { key: 'repoSearchMaxDepth', env: 'SYMBOLIC_REPO_SEARCH_MAX_DEPTH', fallback: 16, min: 0, max: 1024, integer: true },
+  { key: 'repoSearchMaxOptions', env: 'SYMBOLIC_REPO_SEARCH_MAX_OPTIONS', fallback: 12, min: 1, max: 10000, integer: true },
+  { key: 'replaceAllConfirmAbove', env: 'SYMBOLIC_REPLACE_ALL_CONFIRM_ABOVE', fallback: 10, min: 0, max: 100000, integer: true },
+  { key: 'contextWindow', env: 'SYMBOLIC_CONTEXT_WINDOW', fallback: 120115099, min: 1, max: Number.MAX_SAFE_INTEGER, integer: true },
+  { key: 'advertisedContext', env: 'SYMBOLIC_ADVERTISED_CONTEXT', fallback: 0, min: 0, max: Number.MAX_SAFE_INTEGER, integer: true },
+  { key: 'maxOutput', env: 'SYMBOLIC_MAX_OUTPUT', fallback: 8192, min: 1, max: Number.MAX_SAFE_INTEGER, integer: true },
+  { key: 'journalSegmentRows', env: 'SYMBOLIC_JOURNAL_SEGMENT_ROWS', fallback: 500, min: 1, max: 100000, integer: true },
+];
+
+for (const field of NUMERIC_CONFIG_SCHEMA) {
+  const current = Number((config as unknown as Record<string, unknown>)[field.key]);
+  const valid = Number.isFinite(current) && current >= field.min && current <= field.max
+    && (!field.integer || Number.isInteger(current));
+  if (valid) continue;
+  if (!QUIET) writeLog('warn', `The setting ${field.key} is invalid; I'll use ${field.fallback} instead.`);
+  (config as unknown as Record<string, unknown>)[field.key] = field.fallback;
+  if (field.key === 'contextWindow') config.contextWindowExplicit = false;
+}
+
 export const MODELS = [
   { id: 'symbolic-edit', name: 'Symbolic Edit (tool calls)' },
   { id: 'symbolic-echo', name: 'Symbolic Echo (text only)' },
@@ -304,10 +356,16 @@ export function mergeRequestConfig(base: Opts, headers: Record<string, unknown> 
   if (variant) out.variant = String(variant);
   const contextWindow = headers['x-symbolic-context-window'];
   if (contextWindow !== undefined) {
-    out.contextWindow = Number(contextWindow);
-    out.contextWindowExplicit = true;
+    const parsed = Number(contextWindow);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      out.contextWindow = Math.floor(parsed);
+      out.contextWindowExplicit = true;
+    }
   }
   const advertised = headers['x-symbolic-advertised-context'];
-  if (advertised !== undefined) out.advertisedContext = Number(advertised);
+  if (advertised !== undefined) {
+    const parsed = Number(advertised);
+    if (Number.isFinite(parsed) && parsed > 0) out.advertisedContext = Math.floor(parsed);
+  }
   return out;
 }

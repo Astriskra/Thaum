@@ -353,7 +353,7 @@ export function anchorOps(ops: readonly Op[], fileTexts: FileTexts, opts: Opts =
           // so the already-applied / repair / stale decision is made once, in
           // the one place that makes it.
           const res = resolveHunk(primary, h, basePolicy);
-          projectResolution(res, h, op, warnings, hunks, primary.text, opts);
+          projectResolution(res, h, op, warnings, hunks, primary.text, opts, primary);
           continue;
         }
         if (picked.text !== texts[0]) {
@@ -363,7 +363,7 @@ export function anchorOps(ops: readonly Op[], fileTexts: FileTexts, opts: Opts =
       }
 
       const res = resolveHunk(index, h, policy);
-      projectResolution(res, h, op, warnings, hunks, index.text, opts);
+      projectResolution(res, h, op, warnings, hunks, index.text, opts, index);
     }
 
     if (!hunks.length) continue; // every hunk was already applied
@@ -381,6 +381,7 @@ function projectResolution(
   hunks: Hunk[],
   text: string,
   opts: Opts = {},
+  fileIndex?: FileIndex,
 ): void {
   const path = op.path ?? '';
   const old = hunkOld(h);
@@ -389,6 +390,7 @@ function projectResolution(
     ...(opts.rankerArtifact !== undefined ? { rankerArtifact: opts.rankerArtifact } : {}),
     ...(opts.rankerModelSha ? { rankerModelSha: String(opts.rankerModelSha) } : {}),
     ...(h.startOld != null ? { startOld: h.startOld } : {}),
+    ...(fileIndex ? { index: fileIndex } : {}),
   };
   const alignment = old ? alignmentPosterior(text, old, alignOpts) : null;
   const rankerScore = alignment?.ranker?.status === 'complete' && alignment.ranker.modelSha && alignment.best
@@ -402,11 +404,17 @@ function projectResolution(
   let location: { offset?: number; length?: number } = {};
   if (res.kind === 'exact' && res.loc.count === 1 && res.loc.indices.length === 1) {
     const line = res.loc.indices[0]!;
-    const idx = indexOf(text);
+    const idx = fileIndex ?? indexOf(text);
     const charStart = idx.lineStarts[line] ?? 0;
     const oldText = res.rewrite?.old || old;
+    // locateIn reports the line of a substring occurrence; a unique anchor may
+    // start mid-line, so compute the byte offset of the actual occurrence rather
+    // than claiming the line start.
+    const lineEnd = line + 1 < idx.lineStarts.length ? idx.lineStarts[line + 1]! : text.length;
+    const found = text.indexOf(oldText, charStart);
+    const matchAt = found >= 0 && found < lineEnd ? found : charStart;
     location = {
-      offset: Buffer.byteLength(text.slice(0, charStart), 'utf8'),
+      offset: Buffer.byteLength(text.slice(0, matchAt), 'utf8'),
       length: Buffer.byteLength(oldText, 'utf8'),
     };
   }
@@ -476,7 +484,18 @@ function projectResolution(
         const lines = (res.conflictWitnesses || []).flatMap((w) => w.lines);
         warnings.push(`stale hunk on ${path}: the three-way merge against the pre-image conflicted in ${res.conflict} region(s)${lines.length ? ` (base line(s) ${lines.join(', ')})` : ''} — the paste and the file changed the same lines. Re-read ${path} and re-paste that region`);
       }
-      const drift = old ? explainDrift(old, text, path) : null;
+      let drift: ReturnType<typeof explainDrift> | null = null;
+      if (old) {
+        const oldLineCount = Math.max(1, old.split('\n').length);
+        const start = alignment?.best?.start
+          ?? (h.startOld != null && Number.isFinite(h.startOld) ? Math.max(0, Number(h.startOld) - 1) : null);
+        if (start != null) {
+          const textLines = text.split('\n');
+          const from = Math.max(0, start - 3);
+          const to = Math.min(textLines.length, start + oldLineCount + 3);
+          drift = explainDrift(old, textLines.slice(from, to).join('\n'), path);
+        }
+      }
       const usefulDrift = drift && drift.edits.length > 0 && drift.summary !== 'no token drift'
         && drift.summary !== 'drift too large to explain token-by-token' ? drift : null;
       const driftNote = usefulDrift
