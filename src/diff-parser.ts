@@ -6,6 +6,12 @@
 //   * Aider-style <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks
 //   * A bare path header + fenced whole-file payload
 //
+// Whole-line omission markers (`...`, `…`, `// ... existing code ...`,
+// `// existing code`, `# rest of file`, `<!-- ... -->`) are placeholders, never
+// file content: they are stripped and split a hunk into independently anchored
+// segments. An ellipsis-separated insertion with no real context line is
+// refused with a warning. Literal `+...`/`-// existing code` lines are code.
+//
 // Internal ops:
 //   {kind:'add',    path, content}
 //   {kind:'write',  path, content}   // full overwrite
@@ -19,6 +25,92 @@ import type {
 } from './types.js';
 
 const PATH_HINT = /^(?:file|path|filename|target|write|create|update|edit)\s*[:=]\s*(.+)$/i;
+
+const EXPLICIT_OMISSION_PHRASES = new Set([
+  'existing code', 'existing lines', 'existing context',
+  'rest of code', 'rest of the code', 'rest of file', 'rest of the file',
+  'rest of function', 'rest of the function', 'rest of class', 'rest of the class',
+  'rest of method', 'rest of the method', 'rest of implementation', 'rest of the implementation',
+  'other code', 'other lines', 'remaining code', 'remaining lines',
+  'unchanged code', 'unchanged lines', 'unchanged content', 'unmodified code',
+  'omitted code', 'omitted lines', 'code omitted', 'lines omitted',
+  'more code', 'more lines', 'surrounding code', 'surrounding lines',
+]);
+
+// Single ambiguous words are markers only when the comment itself contains an
+// ellipsis (`// ... context ...`), never for an ordinary `// context` comment.
+const ELLIPSIS_ONLY_PHRASES = new Set([
+  'unchanged', 'omitted', 'more', 'context', 'same as before',
+  'etc', 'etc.', 'and so on', 'rest',
+]);
+
+function stripCommentMarker(text: string): string | null {
+  const s = text.trim();
+  if (!s) return null;
+  if (/^\/\//.test(s)) return s.replace(/^\/\/+/, '');
+  if (/^\/\*/.test(s)) {
+    return s.replace(/^\/\*+/, '').replace(/\*+\/$/, '').replace(/^\*+\s?/, '');
+  }
+  if (/^<!--/.test(s)) return s.replace(/^<!--/, '').replace(/-->$/, '');
+  if (/^#/.test(s)) return s.replace(/^#+/, '');
+  if (/^--/.test(s)) return s.replace(/^--+/, '');
+  if (/^;/.test(s)) return s.replace(/^;+/, '');
+  if (/^\*/.test(s)) return s.replace(/^\*+\s?/, '');
+  return null;
+}
+
+function normalizePlaceholderBody(body: string): string {
+  return body.toLowerCase()
+    .replace(/\.{3,}|…+/g, ' ')
+    .replace(/[()[\]{}:;,*_~<>=\-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isPlaceholderPhrase(normalized: string, hasEllipsis: boolean): boolean {
+  if (!normalized) return false;
+  if (EXPLICIT_OMISSION_PHRASES.has(normalized)) return true;
+  if (hasEllipsis && ELLIPSIS_ONLY_PHRASES.has(normalized)) return true;
+  const words = normalized.split(' ');
+  if (words.length > 6) return false;
+  return /^(?:(?:existing|rest|other|remaining|unchanged|omitted|surrounding|more)\b.*\b(?:code|lines?|file|function|class|method|block|context|body|implementation|content)s?|(?:code|lines?|file|function|class|method|block|context|body|implementation|content)s?\s+(?:omitted|unchanged|existing|remaining))$/.test(normalized);
+}
+
+/**
+ * True only for a whole-line omission placeholder: bare ellipsis (`...`, `…`)
+ * or a comment whose body is ellipsis/placeholder wording (`// ... existing
+ * code ...`, `// existing code`, `# rest of file`, `<!-- ... -->`). A real
+ * added/removed line (`+...`, `-// comment`) is never a marker, and ordinary
+ * comments (`// TODO`) are never markers.
+ */
+export function isOmissionMarker(line: unknown): boolean {
+  const raw = String(line ?? '').trim();
+  if (!raw) return false;
+  if (/^(?:\.{3,}|…+)$/.test(raw)) return true;
+  // Tolerate a leading ellipsis before a placeholder comment/body.
+  let candidate = raw;
+  let hadLeadingEllipsis = false;
+  const lead = /^(?:\.{3,}|…+)\s*/.exec(raw);
+  if (lead) {
+    hadLeadingEllipsis = true;
+    candidate = raw.slice(lead[0].length).trim();
+    if (!candidate) return true;
+  }
+  const commentBody = stripCommentMarker(candidate);
+  if (commentBody !== null) {
+    const hasEllipsis = /\.{3,}|…+/.test(commentBody);
+    const normalized = normalizePlaceholderBody(commentBody);
+    if (!normalized) return hasEllipsis;
+    return isPlaceholderPhrase(normalized, hasEllipsis);
+  }
+  if (hadLeadingEllipsis) return isPlaceholderPhrase(normalizePlaceholderBody(candidate), true);
+  return false;
+}
+
+function warnOmissionMarker(warnings: string[], line: string): void {
+  const shown = line.trim().slice(0, 80);
+  warnings.push(`ignored ellipsis/omission marker "${shown}": placeholder lines are never written or anchored as file content`);
+}
 
 export function extractPathHint(line: unknown): string | null {
   const s = String(line || '').trim();
@@ -217,6 +309,11 @@ function isUnified(lines: readonly string[]): boolean {
   // A deletion-only body is accepted too, but only when the payload is nothing
   // but body lines: prose that happens to start with " - " stays prose.
   if (dels >= 2 && lines.every((l) => !l.trim() || /^[+\- ]/.test(l))) return true;
+  // A pathless body that marks omitted regions with ellipsis placeholders is a
+  // patch body even when it only adds lines; placeholders are not prose.
+  const marked = lines.some((l) => isOmissionMarker(l));
+  if (marked && body.length >= 1
+    && lines.every((l) => !l.trim() || /^[+\- ]/.test(l) || isOmissionMarker(l))) return true;
   return body.length >= 2 && lines.some((l) => PATH_HINT.test(l) || /:\s*$/.test(l));
 }
 
@@ -332,8 +429,19 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
   };
   let usedOld = 0;
   let usedNew = 0;
+  let markedFile = false;
+  const hasAnchor = (h: Hunk): boolean => (h.changes || []).some((c) => c.type === 'ctx' || c.type === 'del');
+  const hasEdit = (h: Hunk): boolean => (h.changes || []).some((c) => c.type === 'add' || c.type === 'del');
   const flushHunk = (): void => {
-    if (hunk && hunk.changes.length) ensureCur().hunks.push(hunk);
+    if (hunk && hunk.changes.length) {
+      if (markedFile && !hasEdit(hunk)) {
+        // Context-only slice between placeholders: nothing to edit.
+      } else if (markedFile && !hunk.atEof && !hasAnchor(hunk)) {
+        warnings.push('skipped an ellipsis-separated insertion with no real context line; add an existing line above or below the insertion so it can be anchored');
+      } else {
+        ensureCur().hunks.push(hunk);
+      }
+    }
     hunk = null;
     usedOld = usedNew = 0;
   };
@@ -366,6 +474,7 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
         warnings.push('diff file section has no path; skipped');
       }
       cur = null;
+      markedFile = false;
       return;
     }
     if (cur.isDeleted) {
@@ -384,10 +493,29 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
       }
     }
     cur = null;
+    markedFile = false;
   };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+
+    // Whole-line ellipsis/placeholder markers are segment boundaries, not
+    // context lines. Push the preceding segment as its own hunk (so its anchor
+    // must still be proved independently) and continue with a fresh segment.
+    if (!/^[+\-]/.test(line) && isOmissionMarker(line)) {
+      warnOmissionMarker(warnings, line);
+      markedFile = true;
+      if (hunk) {
+        if (hunk.changes.length) {
+          if (!hasEdit(hunk)) {
+            // Context-only slice before a placeholder: no operation.
+          } else if (hunk.atEof || hasAnchor(hunk)) ensureCur().hunks.push(hunk);
+          else warnings.push('skipped an ellipsis-separated insertion with no real context line; add an existing line above or below the insertion so it can be anchored');
+        }
+        hunk = { changes: [], header: null, startOld: null, startNew: null };
+      }
+      continue;
+    }
 
     if (/^diff --git /.test(line)) {
       flushFile();
@@ -441,6 +569,7 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
     }
     if (/^@@ /.test(line)) {
       flushHunk();
+      markedFile = false;
       const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
       hunk = {
         changes: [],
@@ -533,9 +662,20 @@ function parseBeginPatch(lines: readonly string[], warnings: string[]): ParseOut
   const ops: Op[] = [];
   let cur: PatchSection | null = null;
   let hunk: Hunk | null = null;
+  let markedUpdate = false;
+  const hasAnchor = (h: Hunk): boolean => (h.changes || []).some((c) => c.type === 'ctx' || c.type === 'del');
+  const hasEdit = (h: Hunk): boolean => (h.changes || []).some((c) => c.type === 'add' || c.type === 'del');
 
   const flushHunk = (): void => {
-    if (hunk && hunk.changes.length && cur && cur.kind === 'update') cur.hunks.push(hunk);
+    if (hunk && hunk.changes.length && cur && cur.kind === 'update') {
+      if (markedUpdate && !hasEdit(hunk)) {
+        // Context-only slice between placeholders: no operation.
+      } else if (markedUpdate && !hunk.atEof && !hasAnchor(hunk)) {
+        warnings.push('skipped an ellipsis-separated insertion with no real context line; add an existing line above or below the insertion so it can be anchored');
+      } else {
+        cur.hunks.push(hunk);
+      }
+    }
     hunk = null;
   };
   const flush = (): void => {
@@ -550,6 +690,7 @@ function parseBeginPatch(lines: readonly string[], warnings: string[]): ParseOut
       if (cur.hunks.length) ops.push({ kind: 'update', path: cur.moveTo || cur.path, hunks: cur.hunks });
     }
     cur = null;
+    markedUpdate = false;
   };
 
   for (const line of lines) {
@@ -569,6 +710,7 @@ function parseBeginPatch(lines: readonly string[], warnings: string[]): ParseOut
       flush();
       cur = { kind: 'update', path: m[1].trim(), hunks: [], moveTo: null };
       hunk = { changes: [], header: null, startOld: null, startNew: null };
+      markedUpdate = false;
       continue;
     }
     if ((m = /^\*\*\* Move to:\s*(.+)$/.exec(line))) {
@@ -579,8 +721,9 @@ function parseBeginPatch(lines: readonly string[], warnings: string[]): ParseOut
 
     if (/^@@/.test(line)) {
       if (cur.kind === 'update') {
-        if (hunk && hunk.changes.length) cur.hunks.push(hunk);
+        flushHunk();
         hunk = { changes: [], header: line, startOld: null, startNew: null };
+        markedUpdate = false;
       }
       continue;
     }
@@ -598,6 +741,18 @@ function parseBeginPatch(lines: readonly string[], warnings: string[]): ParseOut
       continue;
     }
     if (cur.kind === 'delete') continue;
+    if (!line.startsWith('+') && !line.startsWith('-') && isOmissionMarker(line)) {
+      warnOmissionMarker(warnings, line);
+      markedUpdate = true;
+      if (hunk && hunk.changes.length) {
+        if (!hasEdit(hunk)) {
+          // Context-only slice before a placeholder: no operation.
+        } else if (hunk.atEof || hasAnchor(hunk)) cur.hunks.push(hunk);
+        else warnings.push('skipped an ellipsis-separated insertion with no real context line; add an existing line above or below the insertion so it can be anchored');
+      }
+      hunk = { changes: [], header: null, startOld: null, startNew: null };
+      continue;
+    }
 
     if (!hunk) hunk = { changes: [], header: null, startOld: null, startNew: null };
     if (line.startsWith('+')) hunk.changes.push({ type: 'add', text: line.slice(1) });
@@ -628,24 +783,75 @@ function parseSearchReplace(lines: readonly string[], warnings: string[], opts: 
     }
     const inline = /^<<<<<<<\s*(?:SEARCH|OLD|ORIGINAL)\s+(.+)$/i.exec(line);
     const path = inline ? unquote(inline[1].trim()) : pendingPath;
-    const oldLines: string[] = [];
+    const oldSegments: string[][] = [[]];
+    const newSegments: string[][] = [[]];
+    let oldMarked = false;
+    let newMarked = false;
     i++;
-    while (i < lines.length && !/^=======/.test(lines[i])) { oldLines.push(lines[i]); i++; }
+    while (i < lines.length && !/^=======/.test(lines[i])) {
+      const oldLine = lines[i]!;
+      if (isOmissionMarker(oldLine)) {
+        warnOmissionMarker(warnings, oldLine);
+        oldMarked = true;
+        oldSegments.push([]);
+      } else {
+        oldSegments[oldSegments.length - 1]!.push(oldLine);
+      }
+      i++;
+    }
     if (i >= lines.length) { warnings.push('unterminated SEARCH block'); break; }
     i++; // =======
-    const newLines: string[] = [];
-    while (i < lines.length && !/^>>>>>>>/.test(lines[i])) { newLines.push(lines[i]); i++; }
+    while (i < lines.length && !/^>>>>>>>/.test(lines[i])) {
+      const newLine = lines[i]!;
+      if (isOmissionMarker(newLine)) {
+        warnOmissionMarker(warnings, newLine);
+        newMarked = true;
+        newSegments.push([]);
+      } else {
+        newSegments[newSegments.length - 1]!.push(newLine);
+      }
+      i++;
+    }
     i++; // >>>>>>>
-    const changes: Change[] = [
-      ...oldLines.map((text) => ({ type: 'del', text } as Change)),
-      ...newLines.map((text) => ({ type: 'add', text } as Change)),
-    ];
-    ops.push({
-      kind: 'update',
-      path: path || opts.defaultPath || null,
-      hunks: [{ changes, header: null, startOld: null, startNew: null }],
-      ...(path || opts.defaultPath ? {} : { unresolved: true }),
-    });
+    const oldLines = oldSegments.flat();
+    const newLines = newSegments.flat();
+    let hunks: Hunk[];
+    if (!oldMarked && !newMarked) {
+      const changes: Change[] = [
+        ...oldLines.map((text) => ({ type: 'del', text } as Change)),
+        ...newLines.map((text) => ({ type: 'add', text } as Change)),
+      ];
+      hunks = [{ changes, header: null, startOld: null, startNew: null }];
+    } else {
+      if (oldSegments.length !== newSegments.length) {
+        warnings.push('omission markers differ between SEARCH and REPLACE; segments were paired by position');
+      }
+      hunks = [];
+      const count = Math.max(oldSegments.length, newSegments.length);
+      for (let s = 0; s < count; s += 1) {
+        const oldSeg = oldSegments[s] ?? [];
+        const newSeg = newSegments[s] ?? [];
+        if (!oldSeg.length && !newSeg.length) continue;
+        if (oldSeg.length === newSeg.length && oldSeg.every((lineText, i) => lineText === newSeg[i])) continue;
+        if (!oldSeg.length && newSeg.length) {
+          warnings.push('skipped an ellipsis-separated insertion with no real context line; add an existing line above or below the insertion so it can be anchored');
+          continue;
+        }
+        const changes: Change[] = [
+          ...oldSeg.map((text) => ({ type: 'del', text } as Change)),
+          ...newSeg.map((text) => ({ type: 'add', text } as Change)),
+        ];
+        hunks.push({ changes, header: null, startOld: null, startNew: null });
+      }
+    }
+    if (hunks.length) {
+      ops.push({
+        kind: 'update',
+        path: path || opts.defaultPath || null,
+        hunks,
+        ...(path || opts.defaultPath ? {} : { unresolved: true }),
+      });
+    }
   }
   return { ops, format: 'search-replace' };
 }

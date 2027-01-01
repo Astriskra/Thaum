@@ -369,6 +369,13 @@ Also handled: `/dev/null` add/delete, `new file mode`, `deleted file mode`,
 and surfaced by the reviewer), and multiple hunks. Exactly adjacent hunks are
 merged into a single `edit` call.
 
+Whole-line omission markers such as `...`, `…`, `// ... existing code ...`,
+`// existing code`, `# rest of file` or `<!-- ... -->` are recognized as
+placeholders, not file content: they are stripped before anchoring and split a
+hunk into independently anchored segments. A marker-separated insertion with no
+real context line is refused with a warning rather than guessed; literal
+`+...` and `-// existing code` lines remain code.
+
 ### Messy whitespace
 
 Chat/email pastes are noisy. The normalizer removes:
