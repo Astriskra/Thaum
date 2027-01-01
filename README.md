@@ -6,9 +6,21 @@ with **harness tool calls** — exactly the shape a real LLM would emit — inst
 of generated prose. The harness executes those calls.
 
 Built for `opencode v2` (`@opencode/ai/providers/openai-compatible`), and also
-speaks the OpenAI **Responses** API (`/v1/responses`, used by Codex CLI and newer
-SDKs), the Anthropic **Messages** API (`/v1/messages`), and **MCP** over stdio.
-The tool layer adapts to whatever tools the harness actually sends.
+speaks the OpenAI **Responses** API (`/v1/responses`, including Codex CLI
+custom `apply_patch` tools), the Anthropic **Messages** API (`/v1/messages`,
+including Claude Code token counting and compaction), the native Gemini
+**generateContent** API (`/v1beta/models/{model}:generateContent` for Gemini CLI
+and Qwen Code) and **MCP** over stdio. OpenAI-chat harnesses such as Cline,
+Aider, Continue and Goose work through `/v1/chat/completions`.
+The tool layer adapts to whatever tools the harness actually sends, and harness
+identity is read from headers (for example Codex `originator`) or system prompts.
+Harness profiles and config discovery also cover Oh My Pi (`omp`), CodeArts
+Agent CLI, Muse Code, Kimi Code and ZCode, at their model-config paths
+(`~/.omp/agent/models.yml`, `~/.codeartsdoer/codearts_cli.json`,
+`~/.config/muse/settings.json`, `~/.kimi-code/config.toml`,
+`~/.zcode/v2/provider_config.json`), and map their built-in tool spellings
+(`StrReplaceFile`, `WriteFile`, `FetchURL`, `WebSearch`, `AskUserQuestion`, etc.)
+into the same internal tool calls.
 
 ---
 
@@ -245,6 +257,8 @@ works from Claude Desktop, opencode, or any other MCP client.
 | `POST` | `/v1/chat/completions` (also `/chat/completions`) | main chat-shaped endpoint |
 | `POST` | `/v1/responses` (also `/responses`) | OpenAI Responses API dialect |
 | `POST` | `/v1/messages` (also `/messages`) | Anthropic Messages dialect |
+| `POST` | `/v1/messages/count_tokens` (also `/messages/count_tokens`) | Anthropic token counting for Claude Code |
+| `POST` | `/v1beta/models/{model}:generateContent` / `:streamGenerateContent` / `:countTokens` | native Gemini API dialect for Gemini CLI / Qwen Code |
 | `POST` | `/parse` (also `/v1/parse`) | debug: `{text, tools?, explain?}` → normalized text, ops, planned calls, warnings, decisions |
 | `POST` | `/semantic` (also `/v1/semantic`) | debug: `{text, session_id?}` → unified `SemanticFrame` plus the session's folded dialogue state |
 | `POST` | `/causal` (also `/v1/causal`) | exact causal query over a structural causal model: observation, intervention, counterfactual, identification or do-calculus (read-only) |

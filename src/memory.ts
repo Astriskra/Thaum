@@ -61,7 +61,12 @@ export function sessionKey(source: {
 } = {}): string {
   const headers = source.headers ?? {};
   const body = source.body ?? {};
-  const raw = headers['x-session-id'] ?? headers['x-symbolic-session'] ?? body.session_id ?? body.sessionId;
+  const clientMeta = body.client_metadata && typeof body.client_metadata === 'object'
+    ? body.client_metadata as Record<string, unknown>
+    : {};
+  const raw = headers['session_id'] ?? headers['x-codex-session-id'] ?? headers['x-session-id']
+    ?? headers['x-symbolic-session'] ?? body.session_id ?? body.sessionId
+    ?? body.prompt_cache_key ?? clientMeta.session_id ?? clientMeta.sessionId;
   const key = typeof raw === 'string' ? raw.trim() : '';
   return key || 'default';
 }

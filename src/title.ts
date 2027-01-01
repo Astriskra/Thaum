@@ -16,6 +16,8 @@ export interface TitleMessage {
 
 export interface TitleRequest {
   source: 'system' | 'user' | 'both';
+  /** Some harnesses (Claude Code) expect a JSON object with a title field. */
+  format?: 'plain' | 'json';
 }
 
 function partText(value: unknown): string {
@@ -38,7 +40,8 @@ function messageText(message: TitleMessage | null | undefined): string {
 // Verified OpenCode title-agent system prompt signatures (v1 title.txt and
 // the newer v2 prompt). These are intentionally strict: a normal coding-agent
 // system prompt must never be mistaken for a title request.
-const TITLE_AGENT_SYSTEM_RE = /(?:You are a title generator|You output ONLY a thread title|You name conversations so the user can find them later|The message is something to name, not something to answer|NEVER respond to questions, just generate a title for the conversation|Reply with a title for it and nothing else)/i;
+const TITLE_AGENT_SYSTEM_RE = /(?:You are a title generator|You output ONLY a thread title|You name conversations so the user can find them later|The message is something to name, not something to answer|NEVER respond to questions, just generate a title for the conversation|Reply with a title for it and nothing else|Generate a concise, sentence-case title|Return JSON with a single "title" field)/i;
+const TITLE_JSON_SYSTEM_RE = /Return JSON with a single "title" field|"title"\s*:\s*string|output (?:a |the )?JSON.*title/i;
 
 function isTitleAgentSystemPrompt(text: string): boolean {
   const t = text.trim();
@@ -49,6 +52,9 @@ function isTitleAgentSystemPrompt(text: string): boolean {
   if (t.length > 6000) return false;
   if (/\b(?:software engineering tasks|coding agent|interactive CLI tool|tools? available to you|use the [\w-]+ tool)\b/i.test(t)) return false;
   const opening = t.split(/\r?\n/).slice(0, 8).join('\n');
+  if (/^(?:you are|you're|you will|you generate|your (?:task|role|job) is|generate|create|write)\b/i.test(opening)
+    && /\b(?:title|name)\b/i.test(opening)
+    && /\b(?:title|single line|3-7 words|sentence-case|conversation|session)\b/i.test(t)) return true;
   if (!/^(?:you are|you're|you will|you generate|your (?:task|role|job) is)\b/i.test(opening)) return false;
   return /\b(?:title\s+(?:generator|writer|agent|creator)|(?:generat(?:e|es|ing)|writ(?:e|es|ing)|creat(?:e|es|ing))\s+(?:a\s+|an\s+|the\s+|concise\s+|short\s+|brief\s+)*(?:conversation\s+|session\s+|chat\s+)?titles?)\b/i.test(opening);
 }
@@ -95,12 +101,14 @@ export function detectTitleRequest(messages: readonly TitleMessage[]): TitleRequ
   if (!Array.isArray(messages) || !messages.length) return null;
   const userIdx = userMessageIndices(messages);
   let systemHit = false;
+  let jsonFormat = false;
   for (const message of messages) {
     const role = String(message?.role ?? '').toLowerCase();
     if (role !== 'system' && role !== 'developer') continue;
-    if (isTitleAgentSystemPrompt(messageText(message))) {
+    const text = messageText(message);
+    if (isTitleAgentSystemPrompt(text)) {
       systemHit = true;
-      break;
+      if (TITLE_JSON_SYSTEM_RE.test(text)) jsonFormat = true;
     }
   }
   let userHit = false;
@@ -114,7 +122,10 @@ export function detectTitleRequest(messages: readonly TitleMessage[]): TitleRequ
   if (!systemHit && !userHit) return null;
   // System prompts alone are enough only when they are the verified title-agent
   // prompt (covers the v2 bare first-user-message request shape).
-  return { source: systemHit && userHit ? 'both' : systemHit ? 'system' : 'user' };
+  return {
+    source: systemHit && userHit ? 'both' : systemHit ? 'system' : 'user',
+    ...(jsonFormat ? { format: 'json' as const } : {}),
+  };
 }
 
 function oneLine(text: string): string {

@@ -44,7 +44,7 @@ function contentText(content: unknown): string {
       if (typeof part === 'string') return part;
       if (!part || typeof part !== 'object') return '';
       const p = part as Record<string, unknown>;
-      return String(p.text ?? p.content ?? p.output_text ?? '');
+      return String(p.text ?? p.content ?? p.output_text ?? p.refusal ?? '');
     })
     .filter(Boolean)
     .join('\n');
@@ -53,25 +53,74 @@ function contentText(content: unknown): string {
 /* ------------------------------ OpenAI Responses --------------------------- */
 
 function responsesTools(tools: unknown): any[] {
-  return (Array.isArray(tools) ? tools : [])
-    .filter((t: any) => t && (t.type === 'function' || t.name))
-    .filter((t: any) => !t.type || t.type === 'function')
-    .map((t: any) => ({
+  const out: any[] = [];
+  for (const t of Array.isArray(tools) ? tools : []) {
+    if (!t || typeof t !== 'object') continue;
+    const raw = t as Record<string, any>;
+    if (raw.type === 'custom' || raw.type === 'apply_patch') {
+      const name = String(raw.name || (raw.type === 'apply_patch' ? 'apply_patch' : ''));
+      if (!name) continue;
+      out.push({
+        type: 'function',
+        function: {
+          name,
+          description: raw.description ?? 'Freeform tool: send the raw tool input as a single string.',
+          parameters: {
+            type: 'object',
+            properties: { input: { type: 'string' } },
+            required: ['input'],
+          },
+        },
+      });
+      continue;
+    }
+    if (raw.type && raw.type !== 'function') continue;
+    const fn = raw.function && typeof raw.function === 'object' ? raw.function : raw;
+    const name = String(fn.name ?? raw.name ?? '');
+    if (!name) continue;
+    out.push({
       type: 'function',
       function: {
-        name: t.name || t.function?.name,
-        description: t.description ?? t.function?.description,
-        parameters: t.parameters || t.function?.parameters || { type: 'object', properties: {} },
+        name,
+        description: fn.description ?? raw.description,
+        parameters: fn.parameters || raw.parameters || { type: 'object', properties: {} },
       },
-    }))
-    .filter((t) => t.function.name);
+    });
+  }
+  return out;
+}
+
+function customToolNames(tools: unknown): Set<string> {
+  const names = new Set<string>();
+  for (const t of Array.isArray(tools) ? tools : []) {
+    if (!t || typeof t !== 'object') continue;
+    const raw = t as Record<string, any>;
+    if (raw.type === 'custom' || raw.type === 'apply_patch') {
+      const name = String(raw.name || (raw.type === 'apply_patch' ? 'apply_patch' : ''));
+      if (name) names.add(name);
+    }
+  }
+  return names;
+}
+
+function toolRawInput(args: unknown): string {
+  if (args && typeof args === 'object') {
+    const obj = args as Record<string, unknown>;
+    for (const key of ['input', 'patchText', 'patch_text', 'patch', 'diff']) {
+      if (typeof obj[key] === 'string') return obj[key] as string;
+    }
+  }
+  return typeof args === 'string' ? args : JSON.stringify(args ?? {});
 }
 
 export function responsesToolChoice(choice: unknown): unknown {
   if (!choice || typeof choice === 'string') return choice;
   const c = choice as Record<string, any>;
-  if (c.type === 'function') {
+  if (c.type === 'function' || c.type === 'custom') {
     return { type: 'function', function: { name: c.name || c.function?.name } };
+  }
+  if (c.type === 'apply_patch') {
+    return { type: 'function', function: { name: c.name || 'apply_patch' } };
   }
   if (c.type === 'allowed_tools') {
     const names = allowedToolNames(c);
@@ -96,8 +145,12 @@ export function responsesToChat(body: Record<string, any> = {}) {
     for (const item of input) {
       if (!item) continue;
       if (typeof item === 'string') { messages.push({ role: 'user', content: item }); continue; }
-      if (item.type === 'function_call') {
-        const args = typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {});
+      if (item.type === 'function_call' || item.type === 'custom_tool_call') {
+        const isCustom = item.type === 'custom_tool_call';
+        const rawInput = isCustom ? toolRawInput(item.input ?? item.arguments) : null;
+        const args = isCustom
+          ? JSON.stringify({ input: rawInput })
+          : (typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {}));
         messages.push({
           role: 'assistant',
           content: null,
@@ -105,7 +158,7 @@ export function responsesToChat(body: Record<string, any> = {}) {
         });
         continue;
       }
-      if (item.type === 'function_call_output') {
+      if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
         messages.push({
           role: 'tool',
           tool_call_id: item.call_id || item.id,
@@ -114,9 +167,61 @@ export function responsesToChat(body: Record<string, any> = {}) {
         });
         continue;
       }
-      if (item.type === 'reasoning') continue;
+      if (item.type === 'local_shell_call') {
+        const action = item.action && typeof item.action === 'object' ? item.action : {};
+        const args: Record<string, unknown> = {};
+        if (action.command !== undefined) args.command = action.command;
+        if (action.working_directory !== undefined) args.workdir = action.working_directory;
+        if (action.timeout_ms !== undefined) args.timeout_ms = action.timeout_ms;
+        messages.push({
+          role: 'assistant',
+          content: null,
+          tool_calls: [{
+            id: item.call_id || item.id,
+            type: 'function',
+            function: { name: 'shell', arguments: JSON.stringify(args) },
+          }],
+        });
+        continue;
+      }
+      if (item.type === 'local_shell_call_output') {
+        messages.push({
+          role: 'tool',
+          tool_call_id: item.call_id || item.id,
+          content: typeof item.output === 'string' ? item.output : contentText(item.output) || JSON.stringify(item.output ?? ''),
+        });
+        continue;
+      }
+      if (item.type === 'apply_patch_call') {
+        const input = toolRawInput(item.input ?? item.patch ?? item.arguments ?? '');
+        messages.push({
+          role: 'assistant',
+          content: null,
+          tool_calls: [{
+            id: item.call_id || item.id,
+            type: 'function',
+            function: { name: 'apply_patch', arguments: JSON.stringify({ input }) },
+          }],
+        });
+        continue;
+      }
+      if (item.type === 'apply_patch_call_output') {
+        messages.push({
+          role: 'tool',
+          tool_call_id: item.call_id || item.id,
+          content: typeof item.output === 'string' ? item.output : contentText(item.output) || JSON.stringify(item.output ?? ''),
+        });
+        continue;
+      }
+      if (item.type === 'reasoning' || item.type === 'item_reference' || item.type === 'compaction'
+        || item.type === 'web_search_call' || item.type === 'image_generation_call') continue;
       if (item.role || item.type === 'message') {
-        messages.push({ role: item.role || 'user', content: contentText(item.content) });
+        let role = item.role === 'developer' ? 'system' : (item.role || 'user');
+        const content = contentText(item.content);
+        if (role === 'user' && /^\s*<environment_context>[\s\S]*<\/environment_context>/i.test(content)) {
+          role = 'system';
+        }
+        messages.push({ role, content });
       }
     }
   }
@@ -156,7 +261,20 @@ export function chatToResponses(result: Decision, body: Record<string, any> = {}
     });
   }
   if (result.mode === 'tools') {
+    const customNames = customToolNames(body.tools);
     result.toolCalls.forEach((tc, i) => {
+      if (customNames.has(tc.name)) {
+        const input = toolRawInput(tc.args);
+        output.push({
+          type: 'custom_tool_call',
+          id: rid('ctc', JSON.stringify({ model, i, name: tc.name, input })),
+          call_id: tc.id,
+          name: tc.name,
+          input,
+          status: 'completed',
+        });
+        return;
+      }
       output.push({
         type: 'function_call',
         id: rid('fc', JSON.stringify({ model, i, name: tc.name, args: tc.args })),
@@ -217,7 +335,11 @@ export function responsesSseFrames(response: Record<string, any>) {
     ['response.created', { type: 'response.created', response: { ...response, status: 'in_progress', output: [] } }],
   ];
   response.output.forEach((item: any, index: number) => {
-    frames.push(['response.output_item.added', { type: 'response.output_item.added', output_index: index, item }]);
+    const isCustom = item.type === 'custom_tool_call';
+    const addedItem = isCustom
+      ? { ...item, input: '', status: 'in_progress' }
+      : item;
+    frames.push(['response.output_item.added', { type: 'response.output_item.added', output_index: index, item: addedItem }]);
     if (item.type === 'reasoning') {
       const text = String(item.summary?.[0]?.text ?? '');
       frames.push(['response.reasoning_summary_text.delta', {
@@ -233,6 +355,25 @@ export function responsesSseFrames(response: Record<string, any>) {
         output_index: index,
         summary_index: 0,
         text,
+      }]);
+    } else if (isCustom) {
+      const input = String(item.input ?? '');
+      const chunks = input.length > 256 ? input.match(/[\s\S]{1,256}/g) || [input] : [input];
+      for (const delta of chunks) {
+        frames.push(['response.custom_tool_call_input.delta', {
+          type: 'response.custom_tool_call_input.delta',
+          item_id: item.id,
+          output_index: index,
+          call_id: item.call_id,
+          delta,
+        }]);
+      }
+      frames.push(['response.custom_tool_call_input.done', {
+        type: 'response.custom_tool_call_input.done',
+        item_id: item.id,
+        output_index: index,
+        call_id: item.call_id,
+        input,
       }]);
     }
     frames.push(['response.output_item.done', { type: 'response.output_item.done', output_index: index, item }]);

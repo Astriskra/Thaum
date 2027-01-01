@@ -61,6 +61,8 @@ export interface ModelSwitchInfo {
 export interface DiscoverOptions {
   root?: string | null;
   messages?: readonly unknown[];
+  headers?: Record<string, unknown>;
+  body?: Record<string, unknown>;
   home?: string;
   env?: Record<string, string | undefined>;
 }
@@ -86,14 +88,72 @@ const FAMILY_ADVICE = 'GPT (OpenAI), Claude (Anthropic), Gemini (Google), DeepSe
 const HARNESS_LABELS: Record<string, string> = {
   opencode: 'opencode',
   pi: 'pi',
+  'oh-my-pi': 'Oh My Pi (omp)',
   'claude-code': 'Claude Code',
   codex: 'Codex CLI',
   cursor: 'Cursor',
   cline: 'Cline',
   aider: 'Aider',
   'gemini-cli': 'Gemini CLI',
+  'qwen-code': 'Qwen Code',
+  codearts: 'CodeArts Agent CLI',
+  'muse-code': 'Muse Code',
+  'kimi-code': 'Kimi Code',
+  zcode: 'ZCode',
+  continue: 'Continue',
+  goose: 'Goose',
+  amp: 'Amp',
+  kiro: 'Kiro',
+  droid: 'Droid',
+  kilo: 'Kilo Code',
   unknown: 'unknown harness',
 };
+
+/** Identify a harness from request headers (originator, user-agent, client). */
+export function detectHarnessFromHeaders(headers: Record<string, unknown> | undefined): HarnessInfo | null {
+  if (!headers || typeof headers !== 'object') return null;
+  const get = (name: string): string => {
+    const value = headers[name] ?? headers[name.toLowerCase()];
+    return Array.isArray(value) ? value.join(' ') : String(value ?? '');
+  };
+  const originator = get('originator');
+  const ua = get('user-agent');
+  const client = `${get('x-client-name')} ${get('x-app')} ${get('x-harness')} ${get('x-application')} ${get('x-ot-client-version')} ${get('x-snap-client-id')}`;
+  const all = `${originator} ${ua} ${client}`;
+  const hasCodeArtsHeaders = Object.keys(headers).some((key) => /^x-(?:ot-client-version|ot-trace-id|snap-traceid|snap-client-id)$/i.test(key));
+  const checks: Array<[string, RegExp]> = [
+    ['codex', /\bcodex(?:_exec|_cli_rs|[-_ ]?cli)?\b/i],
+    ['claude-code', /\bclaude(?:[-_ ]?code|[-_ ]?cli)?\b|claude-agent-sdk/i],
+    ['gemini-cli', /\bgemini[-_ ]?cli\b|google-genai|@google\/genai/i],
+    ['oh-my-pi', /\b(?:oh[-_ ]?my[-_ ]?pi|omp)(?:\/|\b)|@oh[-_]?my[-_]?pi\b/i],
+    ['codearts', /\bcodearts(?:\/|\b)|codeartsdoer\b/i],
+    ['muse-code', /\bmuse(?:\/|\b)/i],
+    ['kimi-code', /\bkimi(?:[-_ ]?code)?(?:\/|\b)|moonshot-ai\/kimi/i],
+    ['zcode', /\bzcode(?:\/|\b)/i],
+    ['cursor', /\bcursor(?:[-_ ]?agent)?\b/i],
+    ['cline', /\bcline\b/i],
+    ['aider', /\baider\b/i],
+    ['continue', /\bcontinue(?:\.dev)?\b/i],
+    ['goose', /\bgoose\b/i],
+    ['qwen-code', /\bqwen[-_ ]?code\b/i],
+    ['amp', /\bamp(?:code)?\b/i],
+    ['kiro', /\bkiro(?:[-_ ]?cli)?\b/i],
+    ['droid', /\bdroid\b/i],
+    ['kilo', /\bkilo(?:[-_ ]?code)?\b/i],
+    ['opencode', /\bopencode\b/i],
+    ['pi', /\bpi-coding-agent\b|@earendil-works\/pi\b/i],
+  ];
+  for (const [id, re] of checks) {
+    if (re.test(all) || (id === 'codearts' && hasCodeArtsHeaders)) {
+      return {
+        id,
+        label: HARNESS_LABELS[id] ?? id,
+        evidence: [`header ${originator ? 'originator' : id === 'codearts' && hasCodeArtsHeaders ? 'x-ot/x-snap' : 'user-agent'}`],
+      };
+    }
+  }
+  return null;
+}
 
 function contentText(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -130,21 +190,47 @@ function trustedMessageTexts(messages: readonly unknown[] | undefined): string[]
   return out;
 }
 
-function detectHarnessFromText(text: string): HarnessInfo | null {
+export function detectHarnessFromText(text: string): HarnessInfo | null {
   const checks: Array<[string, RegExp, string]> = [
     ['opencode', /\bopencode\b|@opencode\/ai/i, 'system prompt mentions opencode'],
     ['pi', /\bpi-coding-agent\b|@earendil-works\/pi\b|pi-ai\b|you are pi\b|\bpi coding agent\b/i, 'system prompt mentions pi'],
-    ['claude-code', /\bclaude\s+code\b/i, 'system prompt mentions Claude Code'],
-    ['codex', /\bcodex(?:\s+cli)?\b/i, 'system prompt mentions Codex'],
-    ['cursor', /\bcursor\b/i, 'system prompt mentions Cursor'],
-    ['cline', /\bcline\b/i, 'system prompt mentions Cline'],
-    ['aider', /\baider\b/i, 'system prompt mentions Aider'],
-    ['gemini-cli', /\bgemini\s+cli\b/i, 'system prompt mentions Gemini CLI'],
+    ['claude-code', /\byou are claude code\b|\bclaude\s+code\b|claude-agent-sdk|\bclaude\s+agent\s+sdk\b/i, 'system prompt mentions Claude Code'],
+    ['codex', /\byou are a coding agent running in the codex cli\b|\bcodex(?:[_\s-]?cli)?\b|codex_cli_rs|codex_exec/i, 'system prompt mentions Codex'],
+    ['gemini-cli', /\byou are gemini cli\b|\bgemini\s+cli\b|\bgemini-cli\b/i, 'system prompt mentions Gemini CLI'],
+    ['cursor', /\byou are cursor\b|\bcursor-agent\b|\bcursor\s+cli\b/i, 'system prompt mentions Cursor'],
+    ['cline', /\byou are cline\b|\bcline\b/i, 'system prompt mentions Cline'],
+    ['aider', /\byou are aider\b|\baider\b/i, 'system prompt mentions Aider'],
+    ['continue', /\byou are continue\b|continue\.dev\b|\bcontinue cli\b/i, 'system prompt mentions Continue'],
+    ['goose', /\byou are goose\b|\bblock\.goose\b|\bgoose\b/i, 'system prompt mentions Goose'],
+    ['qwen-code', /\bqwen code\b|\bqwen-code\b/i, 'system prompt mentions Qwen Code'],
+    ['oh-my-pi', /\byou are omp(?:'s)?\b|\boh[-_ ]my[-_ ]pi\b|\bomp\s+[—-]\s+a coding agent\b/i, 'system prompt mentions Oh My Pi'],
+    ['codearts', /\bcodearts(?:\s+agent)?(?:\s+cli)?\b|码道\s*cli\b/i, 'system prompt mentions CodeArts'],
+    ['muse-code', /\byou are muse(?: code)?\b|\bmuse code\b|\bmeta'?s coding agent\b/i, 'system prompt mentions Muse Code'],
+    ['kimi-code', /\byou are kimi code(?: cli)?\b|\bkimi code (?:cli|agent)\b|\bmoonshotai\/kimi\b/i, 'system prompt mentions Kimi Code'],
+    ['zcode', /\byou are zcode\b|\bzcode\b/i, 'system prompt mentions ZCode'],
+    ['amp', /\byou are amp\b|ampcode\.com/i, 'system prompt mentions Amp'],
+    ['kiro', /\byou are kiro\b|\bkiro-cli\b/i, 'system prompt mentions Kiro'],
+    ['droid', /\byou are droid\b|\bfactory\.ai\b/i, 'system prompt mentions Droid'],
+    ['kilo', /\bkilo code\b|\bkilocode\b/i, 'system prompt mentions Kilo Code'],
   ];
   for (const [id, re, evidence] of checks) {
     if (re.test(text)) return { id, label: HARNESS_LABELS[id] ?? id, evidence: [evidence] };
   }
   return null;
+}
+
+function bodySystemTexts(body: Record<string, unknown> | undefined): string[] {
+  if (!body || typeof body !== 'object') return [];
+  const out: string[] = [];
+  for (const key of ['instructions', 'system', 'systemInstruction', 'system_instruction']) {
+    const value = (body as Record<string, unknown>)[key];
+    if (typeof value === 'string' && value.trim()) out.push(value);
+    else if (value && typeof value === 'object') {
+      const text = contentText(value);
+      if (text) out.push(text);
+    }
+  }
+  return out;
 }
 
 function stripJsonNoise(raw: string): string {
@@ -241,6 +327,86 @@ function candidateConfigPaths(harness: string, root: string | null, home: string
     if (root) add(join(root, '.codex', 'config.toml'), 'codex');
     add(join(home, '.codex', 'config.toml'), 'codex');
   }
+  if (want('cursor')) {
+    if (root) { add(join(root, '.cursor', 'cli-config.json'), 'cursor'); add(join(root, '.cursor', 'config.json'), 'cursor'); }
+    add(join(home, '.cursor', 'cli-config.json'), 'cursor');
+    add(join(home, '.cursor', 'config.json'), 'cursor');
+  }
+  if (want('cline')) {
+    if (root) add(join(root, '.cline', 'settings.json'), 'cline');
+    add(join(home, '.cline', 'data', 'settings.json'), 'cline');
+    add(join(home, '.config', 'cline', 'config.json'), 'cline');
+  }
+  if (want('aider')) {
+    if (root) { add(join(root, '.aider.conf.yml'), 'aider'); add(join(root, '.aider.model.settings.yml'), 'aider'); }
+    add(join(home, '.aider.conf.yml'), 'aider');
+    add(join(home, '.aider.model.settings.yml'), 'aider');
+  }
+  if (want('gemini-cli')) {
+    if (root) add(join(root, '.gemini', 'settings.json'), 'gemini-cli');
+    add(join(home, '.gemini', 'settings.json'), 'gemini-cli');
+  }
+  if (want('continue')) {
+    if (root) add(join(root, '.continue', 'config.json'), 'continue');
+    add(join(home, '.continue', 'config.json'), 'continue');
+  }
+  if (want('goose')) {
+    add(join(home, '.config', 'goose', 'config.yaml'), 'goose');
+    add(join(home, '.config', 'goose', 'config.yml'), 'goose');
+  }
+  if (want('qwen-code')) {
+    if (root) add(join(root, '.qwen', 'settings.json'), 'qwen-code');
+    add(join(home, '.qwen', 'settings.json'), 'qwen-code');
+  }
+  if (want('amp')) {
+    if (root) add(join(root, '.amp', 'settings.json'), 'amp');
+    add(join(home, '.config', 'amp', 'settings.json'), 'amp');
+  }
+  if (want('kiro')) {
+    if (root) add(join(root, '.kiro', 'settings.json'), 'kiro');
+    add(join(home, '.kiro', 'settings.json'), 'kiro');
+  }
+  if (want('kilo')) {
+    if (root) add(join(root, '.kilocode', 'settings.json'), 'kilo');
+    add(join(home, '.kilocode', 'settings.json'), 'kilo');
+  }
+  if (want('oh-my-pi')) {
+    if (root) {
+      add(join(root, '.omp', 'agent', 'models.yml'), 'oh-my-pi');
+      add(join(root, '.omp', 'agent', 'models.yaml'), 'oh-my-pi');
+    }
+    add(join(home, '.omp', 'agent', 'models.yml'), 'oh-my-pi');
+    add(join(home, '.omp', 'agent', 'models.yaml'), 'oh-my-pi');
+  }
+  if (want('codearts')) {
+    if (root) {
+      add(join(root, '.codeartsdoer', 'codearts_cli.json'), 'codearts');
+      add(join(root, '.codeartsdoer', 'codearts_cli.jsonc'), 'codearts');
+    }
+    add(join(home, '.codeartsdoer', 'codearts_cli.json'), 'codearts');
+    add(join(home, '.codeartsdoer', 'codearts_cli.jsonc'), 'codearts');
+  }
+  if (want('muse-code')) {
+    if (root) add(join(root, '.muse', 'settings.json'), 'muse-code');
+    add(join(home, '.config', 'muse', 'settings.json'), 'muse-code');
+  }
+  if (want('kimi-code')) {
+    if (root) {
+      add(join(root, '.kimi-code', 'config.toml'), 'kimi-code');
+      add(join(root, '.kimi-code', 'local.toml'), 'kimi-code');
+    }
+    add(join(home, '.kimi-code', 'config.toml'), 'kimi-code');
+    add(join(home, '.kimi', 'config.toml'), 'kimi-code');
+  }
+  if (want('zcode')) {
+    if (root) {
+      add(join(root, 'zcode.json'), 'zcode');
+      add(join(root, '.zcode', 'config.json'), 'zcode');
+      add(join(root, '.zcode', 'config.toml'), 'zcode');
+    }
+    add(join(home, '.zcode', 'v2', 'provider_config.json'), 'zcode');
+    add(join(home, '.zcode', 'cli', 'config.json'), 'zcode');
+  }
   return out;
 }
 
@@ -303,23 +469,140 @@ function readModelsFromConfig(config: Record<string, any>, harness: string, sour
 
 function readModelsFromToml(text: string, harness: string, source: string): HarnessModel[] {
   const out: HarnessModel[] = [];
+  const add = (provider: string, id: string, base: string, current = true): void => {
+    if (!provider || !id) return;
+    if (out.some((m) => m.provider === provider && m.id === id)) return;
+    out.push({
+      harness, provider, providerName: provider, id, name: id, source,
+      symbolic: /symbolic/i.test(provider) || /(?:127\.0\.0\.1|localhost):(?:44088|8787)\b/.test(base),
+      ...(current ? { current: true } : {}),
+    });
+  };
   const lines = text.split(/\r?\n/);
   let section = '';
+  let modelSectionAlias = '';
+  let sectionProvider = '';
+  let sectionBase = '';
+  let sectionModels: Array<{ provider: string; id: string }> = [];
+  const isSymbolic = (provider: string, base: string): boolean =>
+    /symbolic/i.test(provider) || /(?:127\.0\.0\.1|localhost):(?:44088|8787)\b/.test(base);
+  const markSectionModelsSymbolic = (base: string): void => {
+    if (!base) return;
+    for (const sm of sectionModels) {
+      const model = out.find((m) => m.provider === sm.provider && m.id === sm.id);
+      if (model && isSymbolic(sm.provider, base)) model.symbolic = true;
+    }
+  };
   for (const raw of lines) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     const heading = /^\[(.+)\]$/.exec(line);
-    if (heading) { section = heading[1]!.trim(); continue; }
-    const kv = /^(model|model_id|default_model)\s*=\s*"([^"]+)"/.exec(line);
+    if (heading) {
+      section = heading[1]!.trim();
+      const modelHeading = /^models\.(.+)$/.exec(section);
+      modelSectionAlias = modelHeading ? modelHeading[1]!.replace(/^["']|["']$/g, '') : '';
+      sectionProvider = '';
+      sectionBase = '';
+      sectionModels = [];
+      continue;
+    }
+    const baseMatch = /^base_url\s*=\s*["']([^"']+)["']/.exec(line);
+    if (baseMatch) {
+      sectionBase = baseMatch[1]!;
+      markSectionModelsSymbolic(sectionBase);
+      continue;
+    }
+    const providerMatch = /^provider\s*=\s*["']([^"']+)["']/.exec(line);
+    if (providerMatch) { sectionProvider = providerMatch[1]!; continue; }
+    const kv = /^(model|model_id|default_model)\s*=\s*["']([^"']+)["']/.exec(line);
     if (!kv) continue;
     const ref = kv[2]!;
     const slash = ref.indexOf('/');
-    const provider = slash > 0 ? ref.slice(0, slash) : (section || 'codex');
+    if (modelSectionAlias) {
+      const id = slash > 0 ? ref.slice(slash + 1) : ref;
+      const sectionSlash = modelSectionAlias.indexOf('/');
+      const provider = sectionProvider
+        || (sectionSlash > 0 ? modelSectionAlias.slice(0, sectionSlash)
+          : (harness === 'kimi-code' ? 'kimi-code' : modelSectionAlias));
+      add(provider, id, sectionBase);
+      sectionModels.push({ provider, id });
+      continue;
+    }
+    const provider = slash > 0 ? ref.slice(0, slash) : (sectionProvider || section || harness);
     const id = slash > 0 ? ref.slice(slash + 1) : ref;
+    add(provider, id, sectionBase);
+  }
+  return out;
+}
+
+function readModelsFromYaml(text: string, harness: string, source: string): HarnessModel[] {
+  const out: HarnessModel[] = [];
+  const isSymbolic = (provider: string, base: string): boolean =>
+    /symbolic/i.test(provider) || /(?:127\.0\.0\.1|localhost):(?:44088|8787)\b/.test(base);
+  const add = (provider: string, id: string, base: string, current: boolean): void => {
+    if (!provider || !id) return;
+    const existing = out.find((m) => m.provider === provider && m.id === id);
+    if (existing) {
+      if (isSymbolic(provider, base)) existing.symbolic = true;
+      if (current) existing.current = true;
+      return;
+    }
     out.push({
       harness, provider, providerName: provider, id, name: id, source,
-      symbolic: /symbolic/i.test(provider), current: true,
+      symbolic: isSymbolic(provider, base),
+      ...(current ? { current: true } : {}),
     });
+  };
+  let inProviders = false;
+  let currentProvider = '';
+  let currentBase = '';
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.replace(/\s+#.*$/, '');
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = line.length - line.trimStart().length;
+    if (indent === 0) {
+      if (/^providers\s*:/.test(trimmed)) {
+        inProviders = true;
+        currentProvider = '';
+        currentBase = '';
+        continue;
+      }
+      inProviders = false;
+      const simple = /^(?:model|model-name|model_id|modelId|default_model)\s*:\s*["']?([^"'#\s]+)["']?/i.exec(trimmed);
+      if (simple) {
+        const ref = simple[1]!;
+        const slash = ref.indexOf('/');
+        add(slash > 0 ? ref.slice(0, slash) : harness, slash > 0 ? ref.slice(slash + 1) : ref, '', true);
+      }
+      continue;
+    }
+    if (!inProviders) continue;
+    if (trimmed === 'models:') continue;
+    if (indent <= 2) {
+      const providerMatch = /^([A-Za-z0-9_.-]+)\s*:\s*$/.exec(trimmed);
+      if (providerMatch) {
+        currentProvider = providerMatch[1]!;
+        currentBase = '';
+        continue;
+      }
+    }
+    if (!currentProvider) continue;
+    const baseMatch = /^baseUrl\s*:\s*["']?([^"'#\s]+)/i.exec(trimmed);
+    if (baseMatch) { currentBase = baseMatch[1]!; continue; }
+    const modelMatch = /^(?:model|id)\s*:\s*["']?([^"'#\s]+)/i.exec(trimmed);
+    if (modelMatch) {
+      const ref = modelMatch[1]!;
+      const slash = ref.indexOf('/');
+      add(slash > 0 ? ref.slice(0, slash) : currentProvider, slash > 0 ? ref.slice(slash + 1) : ref, currentBase, false);
+      continue;
+    }
+    const itemMatch = /^-\s*(?:id|model)\s*:\s*["']?([^"'#\s]+)/i.exec(trimmed);
+    if (itemMatch) {
+      const ref = itemMatch[1]!;
+      const slash = ref.indexOf('/');
+      add(slash > 0 ? ref.slice(0, slash) : currentProvider, slash > 0 ? ref.slice(slash + 1) : ref, currentBase, false);
+    }
   }
   return out;
 }
@@ -330,6 +613,11 @@ function readHarnessConfig(harness: string, path: string): { models: HarnessMode
     const text = readTextFile(path);
     if (text === null) return { models: [], parsed: false };
     return { models: readModelsFromToml(text, harness, path), parsed: true };
+  }
+  if (path.endsWith('.yml') || path.endsWith('.yaml')) {
+    const text = readTextFile(path);
+    if (text === null) return { models: [], parsed: false };
+    return { models: readModelsFromYaml(text, harness, path), parsed: true };
   }
   const config = readJsonFile(path);
   if (!config) return { models: [], parsed: false };
@@ -347,7 +635,108 @@ function readHarnessConfig(harness: string, path: string): { models: HarnessMode
       parsed: true,
     };
   }
-  return { models: readModelsFromConfig(config, harness, path), parsed: true };
+  if (harness === 'muse-code') {
+    const models: HarnessModel[] = [];
+    const transport = config.endpoint_transport && typeof config.endpoint_transport === 'object'
+      ? config.endpoint_transport as Record<string, unknown>
+      : {};
+    const base = String(transport.base_url ?? transport.baseUrl ?? '');
+    const provider = typeof config.provider === 'string' ? config.provider : 'meta';
+    const addMuse = (id: string): void => {
+      if (!id || models.some((m) => m.id === id)) return;
+      models.push({
+        harness, provider, providerName: provider, id, name: id, source: path,
+        symbolic: /symbolic/i.test(provider) || /(?:127\.0\.0\.1|localhost):(?:44088|8787)\b/.test(base),
+        current: true,
+      });
+    };
+    if (typeof config.model === 'string') addMuse(config.model.trim());
+    const catalog = config.model_catalog;
+    if (catalog && typeof catalog === 'object' && !Array.isArray(catalog)) {
+      for (const raw of Object.values(catalog as Record<string, unknown>)) {
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          const entry = raw as Record<string, unknown>;
+          const id = String(entry.model_id ?? entry.modelId ?? entry.id ?? '');
+          if (id) addMuse(id);
+        }
+      }
+    } else if (Array.isArray(catalog)) {
+      for (const raw of catalog) {
+        if (raw && typeof raw === 'object') addMuse(String((raw as Record<string, unknown>).model_id ?? ''));
+      }
+    }
+    return { models, parsed: true };
+  }
+  if (harness === 'zcode') {
+    const models: HarnessModel[] = [];
+    const addZ = (provider: string, id: string, base: string): void => {
+      if (!provider || !id || models.some((m) => m.provider === provider && m.id === id)) return;
+      models.push({
+        harness, provider, providerName: provider, id, name: id, source: path,
+        symbolic: /symbolic/i.test(provider) || /(?:127\.0\.0\.1|localhost):(?:44088|8787)\b/.test(base),
+        current: true,
+      });
+    };
+    const ruleRoot = config.config && typeof config.config === 'object'
+      ? config.config as Record<string, unknown>
+      : config;
+    const rules = ruleRoot.providerConfigRules && typeof ruleRoot.providerConfigRules === 'object'
+      ? ruleRoot.providerConfigRules as Record<string, unknown>
+      : {};
+    if (Array.isArray(rules.providerRules)) {
+      for (const raw of rules.providerRules) {
+        if (!raw || typeof raw !== 'object') continue;
+        const rule = raw as Record<string, unknown>;
+        const providerId = String(rule.providerId ?? rule.provider ?? '');
+        const providerConfig = rule.config && typeof rule.config === 'object'
+          ? rule.config as Record<string, unknown>
+          : {};
+        const api = providerConfig.api && typeof providerConfig.api === 'object'
+          ? providerConfig.api as Record<string, unknown>
+          : {};
+        const base = String(api.baseUrl ?? api.baseURL ?? '');
+        if (Array.isArray(providerConfig.personalModelIds)) {
+          for (const id of providerConfig.personalModelIds) addZ(providerId, String(id ?? ''), base);
+        }
+      }
+    }
+    if (!models.length) {
+      for (const m of readModelsFromConfig(config, harness, path)) models.push(m);
+    }
+    const selection = config.defaultModelSelection;
+    if (selection && typeof selection === 'object' && !Array.isArray(selection)) {
+      const sel = selection as Record<string, unknown>;
+      addZ(String(sel.providerId ?? ''), String(sel.modelId ?? ''), '');
+    }
+    return { models, parsed: true };
+  }
+  const models = readModelsFromConfig(config, harness, path);
+  if (!models.length && typeof config.model === 'string' && config.model.trim()) {
+    const ref = config.model.trim();
+    const slash = ref.indexOf('/');
+    const provider = slash > 0 ? ref.slice(0, slash) : harness;
+    const id = slash > 0 ? ref.slice(slash + 1) : ref;
+    models.push({
+      harness, provider, providerName: provider, id, name: id, source: path,
+      symbolic: /symbolic/i.test(provider), current: true,
+    });
+  }
+  if (!models.length && Array.isArray(config.models)) {
+    for (const raw of config.models) {
+      if (!raw || typeof raw !== 'object') continue;
+      const m = raw as Record<string, any>;
+      const id = String(m.model ?? m.id ?? m.title ?? '');
+      if (!id) continue;
+      const provider = String(m.provider ?? harness);
+      const base = String(m.apiBase ?? m.baseUrl ?? m.base_url ?? '');
+      models.push({
+        harness, provider, providerName: String(m.providerName ?? provider), id, name: String(m.title ?? id), source: path,
+        symbolic: /symbolic/i.test(`${provider} ${base}`) || /(?:127\.0\.0\.1|localhost):(?:44088|8787)\b/.test(base),
+        current: m.current === true || config.model === id,
+      });
+    }
+  }
+  return { models, parsed: true };
 }
 
 function harnessFromConfig(candidates: Array<{ path: string; harness: string }>): HarnessInfo | null {
@@ -380,12 +769,29 @@ export function discoverModelSwitch(options: DiscoverOptions = {}): ModelSwitchI
 
   let harness: HarnessInfo | null = null;
   const evidence: string[] = [];
-  for (const text of trustedMessageTexts(options.messages)) {
-    const hit = detectHarnessFromText(text);
-    if (hit) {
-      harness = hit;
-      evidence.push(...hit.evidence);
-      break;
+  const headerHit = detectHarnessFromHeaders(options.headers);
+  if (headerHit) {
+    harness = headerHit;
+    evidence.push(...headerHit.evidence);
+  }
+  if (!harness) {
+    for (const text of trustedMessageTexts(options.messages)) {
+      const hit = detectHarnessFromText(text);
+      if (hit) {
+        harness = hit;
+        evidence.push(...hit.evidence);
+        break;
+      }
+    }
+  }
+  if (!harness) {
+    for (const text of bodySystemTexts(options.body)) {
+      const hit = detectHarnessFromText(text);
+      if (hit) {
+        harness = hit;
+        evidence.push(...hit.evidence);
+        break;
+      }
     }
   }
   const candidates = candidateConfigPaths(harness?.id ?? 'unknown', root, home);
@@ -523,9 +929,11 @@ export function formatModelSwitchAdvice(info: ModelSwitchInfo, locale: ReplyLoca
 
 /** Convenience wrapper used by intent replies, with optional root/messages/user text. */
 export function modelSwitchAdvice(opts: Opts = {}, userText?: unknown): string {
+  const extra = opts as unknown as Record<string, unknown>;
   return formatModelSwitchAdvice(discoverModelSwitch({
     root: (opts.root ?? opts.projectRoot) ? String(opts.root ?? opts.projectRoot) : null,
     messages: Array.isArray(opts.messages) ? opts.messages : undefined,
+    ...(extra.headers && typeof extra.headers === 'object' ? { headers: extra.headers as Record<string, unknown> } : {}),
     home: opts.harnessHome ? String(opts.harnessHome) : (opts.home ? String(opts.home) : undefined),
   }), replyLocale(opts, userText));
 }

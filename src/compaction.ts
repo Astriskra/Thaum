@@ -7,7 +7,7 @@ import { stripHarnessRef } from './normalize.js';
 import { configuredLocale, isChineseProse, proseOnly, type ReplyLocale } from './i18n.js';
 import type { Opts } from './types.js';
 
-export type CompactionPromptKind = 'summary' | 'update' | 'nudge';
+export type CompactionPromptKind = 'summary' | 'update' | 'nudge' | 'claude' | 'codex';
 
 export interface CompactionMessage {
   role?: unknown;
@@ -19,6 +19,8 @@ export interface CompactionMessage {
 const SUMMARY_PROMPT_RE = /^You MUST summarize the conversation above into a structured summary\b/i;
 const UPDATE_PROMPT_RE = /^Update the existing checkpoint in the conversation above into one consolidated summary\b/i;
 const NUDGE_PROMPT_RE = /^The previous response did not fill in the required summary template\b/i;
+const CLAUDE_COMPACT_PROMPT_RE = /^Your task is to create a detailed summary of the conversation so far\b/i;
+const CODEX_COMPACT_PROMPT_RE = /^You are performing a CONTEXT CHECKPOINT COMPACTION\b/i;
 const SUMMARY_TAG_RE = /<summary>([\s\S]*?)<\/summary>/i;
 
 interface SummaryFields {
@@ -56,6 +58,8 @@ export function compactionPromptKind(input: unknown): CompactionPromptKind | nul
   if (NUDGE_PROMPT_RE.test(text)) return 'nudge';
   if (UPDATE_PROMPT_RE.test(text)) return 'update';
   if (SUMMARY_PROMPT_RE.test(text)) return 'summary';
+  if (CLAUDE_COMPACT_PROMPT_RE.test(text)) return 'claude';
+  if (CODEX_COMPACT_PROMPT_RE.test(text)) return 'codex';
   // Tolerate a prefixed instruction block as long as the template markers are
   // present; ordinary prose that merely mentions summaries is not a request.
   if (/^<template>\s*\n## Objective\b/m.test(text)
@@ -470,7 +474,7 @@ function buildSummary(fields: SummaryFields, locale: ReplyLocale = 'en'): string
  */
 export function buildCompactionSummary(
   messages: readonly CompactionMessage[] = [],
-  _kind: CompactionPromptKind = 'summary',
+  kind: CompactionPromptKind = 'summary',
   opts: Opts = {},
 ): string {
   const fields = priorCheckpoint(messages) || emptyFields();
@@ -715,5 +719,9 @@ export function buildCompactionSummary(
 
   // Keep only canonical headings in the carried-forward fields; buildSummary
   // emits the complete template regardless of the input shape.
-  return buildSummary(fields, locale);
+  const summary = buildSummary(fields, locale);
+  if (kind === 'claude') {
+    return `<analysis>\nThe conversation is summarized from its recorded messages only.\n</analysis>\n\n<summary>\n${summary}\n</summary>`;
+  }
+  return summary;
 }

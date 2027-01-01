@@ -11,17 +11,18 @@ import { grepRepo, globRepo, globToRegex } from './resolve.js';
 import { config } from './config.js';
 
 const NAME_SETS: Record<string, string[]> = {
-  patch: ['patch', 'apply_patch', 'applypatch', 'apply-patch', 'multi_patch'],
-  edit: ['edit', 'str_replace_editor', 'str_replace', 'replace_in_file', 'replace_string', 'edit_file', 'search_replace'],
-  write: ['write', 'write_file', 'create_file', 'fs_write', 'file_write'],
-  bash: ['bash', 'shell', 'execute', 'run_command', 'terminal', 'exec_command', 'powershell'],
-  read: ['read', 'read_file', 'view_file', 'cat_file'],
-  glob: ['glob', 'find', 'find_files', 'list_files'],
-  list: ['ls', 'list', 'list_dir', 'listdir'],
-  grep: ['grep', 'search', 'rg', 'search_files'],
-  webfetch: ['webfetch', 'web_fetch', 'fetch', 'fetch_url'],
-  websearch: ['websearch', 'web_search', 'search_web', 'tavily_search'],
-  todo: ['todowrite', 'todo_write', 'todoread', 'write_todos', 'update_plan', 'todo'],
+  patch: ['patch', 'apply_patch', 'applypatch', 'apply-patch', 'multi_patch', 'patch_file', 'apply_patch_freeform'],
+  edit: ['edit', 'editor', 'ast_edit', 'str_replace_editor', 'str_replace_based_edit_tool', 'str_replace', 'strreplacefile', 'replace', 'replace_in_file', 'replace_string', 'edit_file', 'search_replace'],
+  write: ['write', 'write_file', 'writefile', 'write_to_file', 'create_file', 'create', 'fs_write', 'file_write'],
+  bash: ['bash', 'shell', 'shell_command', 'run_shell_command', 'run_terminal_cmd', 'execute', 'run_command', 'execute_command', 'run_commands', 'local_shell', 'terminal', 'exec_command', 'command', 'powershell'],
+  read: ['read', 'read_file', 'readfile', 'read_files', 'read_many_files', 'view_file', 'cat_file', 'open_file'],
+  glob: ['glob', 'glob_files', 'find', 'find_files', 'list_files'],
+  list: ['ls', 'list', 'list_dir', 'listdir', 'list_directory', 'list_dir_contents'],
+  grep: ['grep', 'grep_search', 'search', 'rg', 'search_files', 'search_file_content', 'search_codebase', 'codebase_search'],
+  webfetch: ['webfetch', 'web_fetch', 'fetch', 'fetch_url', 'fetchurl', 'fetch_web_content', 'web_fetch_content'],
+  websearch: ['websearch', 'web_search', 'web_search_preview', 'search_web', 'google_web_search', 'tavily_search'],
+  todo: ['todowrite', 'todo_write', 'todoread', 'write_todos', 'update_plan', 'todo', 'todos', 'taskcreate', 'taskupdate', 'tasklist', 'taskget', 'focus_chain'],
+  delete: ['delete', 'delete_file', 'remove', 'remove_file', 'unlink', 'rm'],
   // opencode v2 ships `question`; other harnesses spell the same idea
   // differently, so the whole family is indexed by one kind.
   ask: ['question', 'ask', 'ask_user', 'askuser', 'ask_user_question', 'askuserquestion',
@@ -30,12 +31,12 @@ const NAME_SETS: Record<string, string[]> = {
 };
 
 const ALIASES: Record<string, string[]> = {
-  path: ['path', 'filePath', 'file_path', 'filepath', 'file', 'filename', 'file_name', 'target', 'uri', 'relativePath', 'relative_path', 'targetFile', 'target_file'],
+  path: ['path', 'filePath', 'file_path', 'filepath', 'file', 'filename', 'file_name', 'target', 'uri', 'relativePath', 'relative_path', 'targetFile', 'target_file', 'dir_path', 'dirPath', 'cwd', 'working_directory', 'directory'],
   oldString: ['oldString', 'old_string', 'old_str', 'oldstr', 'old', 'before', 'search', 'find', 'original', 'existing', 'oldText', 'old_text', 'searchText'],
   newString: ['newString', 'new_string', 'new_str', 'newstr', 'new', 'after', 'replacement', 'replace', 'updated', 'newText', 'new_text', 'replaceText'],
   content: ['content', 'text', 'body', 'fileContent', 'file_content', 'data', 'code', 'source', 'contents'],
   patchText: ['patchText', 'patch_text', 'patch', 'diff', 'input', 'patchContent', 'patch_content', 'patchInput'],
-  replaceAll: ['replaceAll', 'replace_all', 'all', 'global', 'everywhere'],
+  replaceAll: ['replaceAll', 'replace_all', 'all', 'global', 'everywhere', 'allow_multiple', 'allowMultiple', 'multiple'],
   command: ['command', 'cmd', 'shell', 'script', 'bash', 'input', 'commandLine', 'command_line'],
   pattern: ['pattern', 'query', 'regex', 'include', 'glob', 'search'],
   include: ['include', 'glob', 'filePattern', 'file_pattern', 'filter', 'pathPattern'],
@@ -54,11 +55,12 @@ const ALIASES: Record<string, string[]> = {
 };
 
 // Bookkeeping / planning tools never stand in for a file edit. The ask family is
-// checked first so `question` is not swallowed by this filter. `todowrite` is
-// indexed deliberately so the todo tool can be used when the user asks for a
-// plan, but it is classified as `todo` and never picked as edit/write.
+// checked first so `question` is not swallowed by this filter. Known todo/task
+// planning tools are indexed deliberately so they can be used for plan requests,
+// but they are classified as `todo` and never picked as edit/write.
 const BLOCKED = /task|invalid|batch|parallel|think/i;
 const ASKISH = /^(?:ask|question|clarify|elicit|request_?user|requestuserinput)/i;
+const TODOISH = /^(?:todowrite|todoread|todo_write|write_todos|update_plan|todo|todos|taskcreate|taskupdate|tasklist|taskget|focus_chain)$/i;
 
 // A turn calls indexTools() from planning, read-back, ask and direct-tool
 // helpers with the same `tools` array. Parsing the schemas for each call was
@@ -75,11 +77,17 @@ export function indexTools(tools: unknown[] = []): IndexedTool[] {
   const indexed = (Array.isArray(tools) ? tools : []).map((t, i) => {
     const fn = t && typeof t === 'object' ? ((t as any).function || t) : {};
     const name = String(fn.name || (t as any)?.name || `tool_${i}`);
-    const schema = fn.parameters || fn.input_schema || (t as any)?.parameters || (t as any)?.input_schema || {};
+    let schema = fn.parameters || fn.input_schema || (t as any)?.parameters || (t as any)?.input_schema || {};
+    const rawType = t && typeof t === 'object' ? String((t as Record<string, unknown>).type || '') : '';
+    const hasProps = schema && schema.properties && typeof schema.properties === 'object'
+      && Object.keys(schema.properties).length > 0;
+    if ((rawType === 'custom' || rawType === 'apply_patch') && !hasProps) {
+      schema = { type: 'object', properties: { input: { type: 'string' } }, required: ['input'] };
+    }
     const props = schema.properties && typeof schema.properties === 'object' ? Object.keys(schema.properties) : [];
     const required = Array.isArray(schema.required) ? schema.required : [];
     return { name, props, required, schema, raw: t } as IndexedTool;
-  }).filter((t) => t.name && (ASKISH.test(t.name) || !BLOCKED.test(t.name)));
+  }).filter((t) => t.name && (ASKISH.test(t.name) || TODOISH.test(t.name) || !BLOCKED.test(t.name)));
   if (cacheable) TOOL_INDEX_CACHE.set(tools as unknown as object, indexed);
   return indexed;
 }
@@ -126,6 +134,37 @@ export function findParam(tool: IndexedTool, logical: string): string | null {
   return found;
 }
 
+/** Split a simple shell command into argv; complex commands use bash -lc. */
+function shellArgv(command: string): string[] {
+  const s = String(command ?? '').trim();
+  if (!s) return [''];
+  if (/[\n\r]/.test(s)) return ['bash', '-lc', s];
+  const out: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let sawMeta = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i]!;
+    if (quote) {
+      if (ch === quote) { quote = null; continue; }
+      if (ch === '\\' && quote === '"' && i + 1 < s.length) { i += 1; cur += s[i]!; continue; }
+      cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (/\s/.test(ch)) {
+      if (cur) { out.push(cur); cur = ''; }
+      continue;
+    }
+    if ('|&;<>()`$*?[]{}~'.includes(ch)) { sawMeta = true; break; }
+    if (ch === '\\' && i + 1 < s.length) { i += 1; cur += s[i]!; continue; }
+    cur += ch;
+  }
+  if (quote !== null || sawMeta) return ['bash', '-lc', s];
+  if (cur) out.push(cur);
+  return out.length ? out : ['bash', '-lc', s];
+}
+
 export function buildArgs(
   tool: IndexedTool,
   values: Record<string, unknown>,
@@ -139,12 +178,30 @@ export function buildArgs(
       notes.push(`tool ${tool.name}: no parameter maps to ${key}`);
       continue;
     }
+    const propSchema = (tool.schema?.properties as Record<string, any> | undefined)?.[p];
+    if (key === 'command' && typeof val === 'string' && propSchema
+      && (propSchema.type === 'array' || propSchema.items)) {
+      args[p] = shellArgv(val);
+      continue;
+    }
     args[p] = val;
   }
   const missing = tool.required.filter((r) => !(r in args));
   if (missing.length) {
-    notes.push(`tool ${tool.name}: missing required parameter(s) ${missing.join(', ')}`);
-    return null;
+    const defaultValue = (param: string): unknown => {
+      if (/^expected[_]?replacements$/i.test(param)) return 1;
+      return undefined;
+    };
+    const unresolved: string[] = [];
+    for (const param of missing) {
+      const fallback = defaultValue(param);
+      if (fallback !== undefined) args[param] = fallback;
+      else unresolved.push(param);
+    }
+    if (unresolved.length) {
+      notes.push(`tool ${tool.name}: missing required parameter(s) ${unresolved.join(', ')}`);
+      return null;
+    }
   }
   return args;
 }
@@ -343,10 +400,11 @@ export function classifyToolName(name: unknown): string {
   // Before everything else: an ask tool is not a mutation, and `question` must
   // not be mistaken for one just because it ends a turn.
   if (ASKISH.test(n)) return 'ask';
-  if (/^(?:todowrite|todoread|todo_write|write_todos|update_plan|todo|todos|plan)$/i.test(n) || /todo/.test(n)) return 'todo';
-  if (/web_?fetch|fetch_?url|^fetch$|^curl$/i.test(n)) return 'webfetch';
-  if (/web_?search|search_web|websearch|tavily/i.test(n)) return 'websearch';
-  if (/^(?:ls|list|list_dir|listdir|list_dir_contents)$/i.test(n)) return 'list';
+  if (TODOISH.test(n) || /todo/.test(n)) return 'todo';
+  if (/^(?:delete|delete_file|remove|remove_file|unlink|rm)$/i.test(n)) return 'delete';
+  if (/web_?fetch|fetch_?url|fetch_web_content|web_fetch_content|^fetch$|^curl$/i.test(n)) return 'webfetch';
+  if (/web_?search|search_web|websearch|tavily|google_web_search/i.test(n)) return 'websearch';
+  if (/^(?:ls|list|list_dir|listdir|list_directory|list_dir_contents)$/i.test(n)) return 'list';
   if (/patch|apply/.test(n)) return 'patch';
   if (/edit|replace|str_replace|search_replace/.test(n)) return 'edit';
   if (/write|create|save/.test(n)) return 'write';
@@ -406,7 +464,11 @@ export function planCalls(ops: readonly Op[], tools: unknown[] = [], opts: Opts 
   const editT = pickTool(index, 'edit');
   const writeT = pickTool(index, 'write');
   const bashT = pickTool(index, 'bash');
+  const deleteT = pickTool(index, 'delete');
   const editArray = editT ? editArraySpec(editT) : null;
+  const editPatchT = editT && (!findParam(editT, 'oldString') || !findParam(editT, 'newString')) ? editT : null;
+  const searchReplaceDiff = (oldText: string, newText: string): string =>
+    `<<<<<<< SEARCH\n${oldText}\n=======\n${newText}\n>>>>>>> REPLACE`;
 
   const prefer = opts.prefer || 'auto';
   const force = ['patch', 'edit', 'write', 'bash'].includes(String(opts.force)) ? String(opts.force) : null;
@@ -490,7 +552,9 @@ export function planCalls(ops: readonly Op[], tools: unknown[] = [], opts: Opts 
             && add(patchT, { patchText: canonicalPatch([{ kind: 'update', path: op.path, hunks: [h] }], notes) }, undefined, carries)) { hunkIndex += 1; continue; }
           if (editT && editArray && (force === 'edit' || !force) && op.replaceAll !== true && h.replaceAll !== true
             && addEditArray(editT, editArray, op.path, old, nw, carries)) { hunkIndex += 1; continue; }
-          if (editT && (force === 'edit' || !force) && add(editT, editValues, undefined, carries)) { hunkIndex += 1; continue; }
+          if (editPatchT && (force === 'edit' || !force)
+            && add(editPatchT, { path: op.path, patchText: searchReplaceDiff(old, nw) }, undefined, carries)) { hunkIndex += 1; continue; }
+          if (editT && !editPatchT && (force === 'edit' || !force) && add(editT, editValues, undefined, carries)) { hunkIndex += 1; continue; }
           if (patchT && add(patchT, { patchText: canonicalPatch([{ kind: 'update', path: op.path, hunks: [h] }], notes) }, undefined, carries)) { hunkIndex += 1; continue; }
           if (scripting && bashT && add(bashT, { command: replaceBash(op.path, old, nw, driver) }, undefined, carries)) { hunkIndex += 1; continue; }
           notes.push(`cannot edit ${op.path}: no edit/patch/bash tool`);
@@ -511,6 +575,7 @@ export function planCalls(ops: readonly Op[], tools: unknown[] = [], opts: Opts 
     }
     if (op.kind === 'delete') {
       if (force === 'bash' && bashT && add(bashT, { command: rmCommand(op.path) }, undefined, [op])) return;
+      if (deleteT && add(deleteT, { path: op.path }, undefined, [op])) return;
       if (patchT && prefer !== 'edit' && add(patchT, { patchText: canonicalPatch([op], notes) }, undefined, [op])) return;
       if (bashT && add(bashT, { command: rmCommand(op.path) }, undefined, [op])) return;
       if (writeT && add(writeT, { path: op.path, content: '' }, undefined, [op])) {
@@ -648,7 +713,9 @@ export function buildAskCalls(questions: readonly Question[], tools: unknown[] =
       const optKey = pickKey(keys, ALIASES.askOptions);
       if (optKey) item[optKey] = askOptions(q, optionShape(tool, nestedProp, optKey));
       else if (!keys) item.options = askOptions(q, 'object');
-      if (!keys || keys.some((k) => k.toLowerCase() === 'multiple')) item.multiple = q.multiple === true;
+      const multiKey = (keys || []).find((k) => /^(?:multiple|multiSelect|multi_select|multi)$/i.test(k));
+      if (!keys) item.multiple = q.multiple === true;
+      else if (multiKey) item[multiKey] = q.multiple === true;
       return item;
     });
     const args = { [nestedProp]: items };
@@ -773,10 +840,16 @@ export function buildDirectToolCall(
       if (v.path != null) values.path = v.path;
       if (v.include != null) values.include = v.include;
       break;
-    case 'webfetch':
+    case 'webfetch': {
       values = { url: v.url };
       if (v.format != null) values.format = v.format;
+      const promptKey = findParam(tool, 'askPrompt')
+        || tool.props.find((p) => /^(?:prompt|question|instruction)$/i.test(p));
+      if (promptKey && tool.required.includes(promptKey) && values[promptKey] === undefined) {
+        values[promptKey] = `Fetch ${String(v.url ?? 'the URL')} and return the relevant page content.`;
+      }
       break;
+    }
     case 'websearch':
       values = { query: v.query };
       break;

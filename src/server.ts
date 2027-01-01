@@ -32,6 +32,8 @@ import {
   responsesToChat, chatToResponses, responsesSseFrames,
   anthropicToChat, chatToAnthropic, anthropicSseFrames,
 } from './interop.js';
+import { geminiToChat, chatToGemini, geminiSseChunks } from './gemini.js';
+import { detectHarnessFromHeaders, detectHarnessFromText } from './harness.js';
 import { reverseOps } from './reverse.js';
 import { reviewOps, reviewText } from './review.js';
 import { recallSession, rememberSession } from './sessions.js';
@@ -123,9 +125,9 @@ function crossOriginForbidden(req: http.IncomingMessage, cfg: Opts): boolean {
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-API-Key, X-Symbolic-Prefer, X-Symbolic-Preflight, X-Symbolic-Verify, X-Symbolic-Root, X-Symbolic-Feedback, X-Request-Id',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-API-Key, X-Goog-Api-Key, X-Symbolic-Prefer, X-Symbolic-Preflight, X-Symbolic-Verify, X-Symbolic-Root, X-Symbolic-Feedback, X-Request-Id',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Expose-Headers': 'X-Symbolic-In-Tokens, X-Symbolic-Out-Tokens, X-Symbolic-Tokens-Counted, X-Symbolic-Ops, X-Symbolic-Format, X-Symbolic-Phase, X-Symbolic-Strategy, X-Symbolic-Warnings, X-Symbolic-Warning-Details, X-Symbolic-Duration-Ms, X-Symbolic-Receipts, X-Symbolic-Certificates, X-Symbolic-Certificate-Digest, X-Symbolic-Variant, X-Symbolic-Context-Used, X-Symbolic-Context-Limit, X-Symbolic-Context-Percent, X-Symbolic-Context-Remaining, X-Symbolic-Context-Source, X-Symbolic-Context-Accuracy, X-Symbolic-Max-Output, X-Symbolic-Posterior, X-Request-Id',
+  'Access-Control-Expose-Headers': 'X-Symbolic-In-Tokens, X-Symbolic-Out-Tokens, X-Symbolic-Tokens-Counted, X-Symbolic-Ops, X-Symbolic-Format, X-Symbolic-Phase, X-Symbolic-Strategy, X-Symbolic-Warnings, X-Symbolic-Warning-Details, X-Symbolic-Duration-Ms, X-Symbolic-Receipts, X-Symbolic-Certificates, X-Symbolic-Certificate-Digest, X-Symbolic-Variant, X-Symbolic-Context-Used, X-Symbolic-Context-Limit, X-Symbolic-Context-Percent, X-Symbolic-Context-Remaining, X-Symbolic-Context-Source, X-Symbolic-Context-Accuracy, X-Symbolic-Max-Output, X-Symbolic-Posterior, X-Symbolic-Harness, X-Request-Id',
 };
 
 // Used by the /parse debugging endpoint when no tool schema is supplied.
@@ -221,6 +223,32 @@ function sendSse(
     if (doneMarker && canWrite(res)) res.write(`data: ${doneMarker}\n\n`);
   } catch {
     // Client disconnected mid-stream; nothing left to do.
+  }
+  if (canWrite(res)) res.end();
+}
+
+/** Streaming data-only SSE frames (Gemini generateContentStream). */
+function sendSseData(
+  res: http.ServerResponse,
+  headers: Record<string, string>,
+  chunks: unknown[],
+): void {
+  if (!canWrite(res)) return;
+  res.writeHead(200, safeHeaders({
+    ...CORS,
+    ...headers,
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  }));
+  try {
+    for (const chunk of chunks) {
+      if (!canWrite(res)) return;
+      res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+    }
+  } catch {
+    // Client disconnected mid-stream.
   }
   if (canWrite(res)) res.end();
 }
@@ -330,7 +358,30 @@ function withThinking(result: Decision, cfg: Opts): Decision {
   const thinking = buildThinking(result, cfg);
   result.thinking = thinking;
   if (thinking) result.meta.thinkingTokens = countTokens(thinking);
+  const harness = (cfg as unknown as Record<string, unknown>).harness;
+  if (typeof harness === 'string' && harness) result.meta.harness = harness;
   return result;
+}
+
+function harnessTextFromBody(body: Record<string, any>): string {
+  const parts: string[] = [];
+  const push = (value: unknown): void => {
+    if (typeof value === 'string' && value.trim()) parts.push(value);
+    else if (value && typeof value === 'object') parts.push(JSON.stringify(value));
+  };
+  push(body?.instructions);
+  push(body?.system);
+  push(body?.systemInstruction);
+  push(body?.system_instruction);
+  for (const message of Array.isArray(body?.messages) ? body.messages : []) {
+    const role = String(message?.role ?? '');
+    if (role === 'system' || role === 'developer') push(message?.content);
+  }
+  for (const item of Array.isArray(body?.input) ? body.input : []) {
+    const role = String(item?.role ?? '');
+    if (role === 'system' || role === 'developer') push(item?.content);
+  }
+  return parts.join('\n');
 }
 
 function completionObject(body: WireMessage, result: Decision, cfg: Opts): Record<string, any> {
@@ -638,6 +689,7 @@ function symbolicHeaders(result: Decision, requestId: string, ms: number): Recor
   headers['X-Symbolic-Variant'] = String(result.meta.variant || 'medium');
   if (result.meta.memory !== undefined) headers['X-Symbolic-Memory'] = String(result.meta.memory);
   if (result.meta.posteriorHeader) headers['X-Symbolic-Posterior'] = String(result.meta.posteriorHeader);
+  if (result.meta.harness) headers['X-Symbolic-Harness'] = String(result.meta.harness);
   return headers;
 }
 
@@ -648,6 +700,8 @@ function routeLabel(path: string): string {
   if (clean === 'v1/chat/completions' || clean === 'chat/completions') return 'chat';
   if (clean === 'v1/responses' || clean === 'responses') return 'responses';
   if (clean === 'v1/messages' || clean === 'messages') return 'messages';
+  if (clean === 'v1/messages/count_tokens' || clean === 'messages/count_tokens') return 'tokens';
+  if (clean.startsWith('v1beta/models/') || clean.startsWith('models/')) return 'gemini';
   if (clean === 'v1/models' || clean === 'models') return 'models';
   if (clean === 'v1/context' || clean === 'context') return 'context';
   return clean.replace(/^v1\//, '');
@@ -784,7 +838,9 @@ async function handle(
 
   if (cfg.apiKey) {
     const auth = String(req.headers.authorization || '');
-    const key = auth.startsWith('Bearer ') ? auth.slice(7) : String(req.headers['x-api-key'] || '');
+    const key = auth.startsWith('Bearer ')
+      ? auth.slice(7)
+      : String(req.headers['x-api-key'] || req.headers['x-goog-api-key'] || url.searchParams.get('key') || '');
     if (!keyMatches(key, cfg.apiKey)) {
       return sendError(res, 401, 'Invalid API key — check the Authorization: Bearer header or X-API-Key, then try again', 'authentication_error');
     }
@@ -860,7 +916,8 @@ async function handle(
         ui: '/ui',
         state: '/state',
         endpoints: [
-          'POST /v1/chat/completions', 'POST /v1/responses', 'POST /v1/messages',
+          'POST /v1/chat/completions', 'POST /v1/responses', 'POST /v1/messages', 'POST /v1/messages/count_tokens',
+          'POST /v1beta/models/{model}:generateContent', 'POST /v1beta/models/{model}:streamGenerateContent', 'POST /v1beta/models/{model}:countTokens',
           'POST /parse', 'POST /semantic', 'POST /ask', 'POST /causal', 'POST /reverse', 'POST /review', 'POST /review-changes', 'POST /undo', 'POST /feedback',
           'POST /v1/patch/id', 'POST /v1/patch/compose', 'POST /v1/patch/interdiff', 'POST /v1/patch/post-images',
           'POST /v1/automata/glob', 'POST /v1/stats/exact', 'POST /v1/config/policy',
@@ -890,6 +947,9 @@ async function handle(
   const applyRequestMeta = (body: Record<string, any>) => {
     reqCfg.variant = variantOf({ headers: req.headers, body, model: body?.model, configured: cfg.variant });
     reqCfg.sessionId = sessionKey({ headers: req.headers, body });
+    const detected = detectHarnessFromHeaders(req.headers as Record<string, unknown>)
+      || detectHarnessFromText(harnessTextFromBody(body));
+    if (detected) (reqCfg as unknown as Record<string, unknown>).harness = detected.id;
     return reqCfg;
   };
 
@@ -1256,6 +1316,15 @@ async function handle(
     return sendJson(res, 200, response, headers);
   }
 
+  /* -------------------------- Anthropic count_tokens --------------------- */
+  if (path === '/v1/messages/count_tokens' || path === '/messages/count_tokens') {
+    const body = await readJsonBody(req, cfg.maxBody);
+    const chat = anthropicToChat(body);
+    applyRequestMeta(body);
+    const tokens = countMessageTokens(chat.messages) + countTokens(JSON.stringify(chat.tools ?? []));
+    return sendJson(res, 200, { input_tokens: tokens }, { 'X-Request-Id': requestId });
+  }
+
   /* -------------------------- Anthropic Messages ------------------------- */
   if (path === '/v1/messages' || path === '/messages') {
     const body = await readJsonBody(req, cfg.maxBody);
@@ -1274,6 +1343,37 @@ async function handle(
     const message = chatToAnthropic(result, body, cfg);
     if (body.stream) return sendSse(res, headers, anthropicSseFrames(message));
     return sendJson(res, 200, message, headers);
+  }
+
+  /* -------------------------- Gemini native API -------------------------- */
+  const geminiRoute = /^\/(?:v1beta\/|v1\/)?models\/([^:/]+):([A-Za-z]+)$/.exec(path);
+  if (geminiRoute) {
+    const modelFromPath = decodeURIComponent(geminiRoute[1]!);
+    const operation = geminiRoute[2]!;
+    if (operation !== 'generateContent' && operation !== 'streamGenerateContent' && operation !== 'countTokens') {
+      return sendError(res, 404, `Unknown Gemini operation ${operation}`, 'not_found_error');
+    }
+    const body = await readJsonBody(req, cfg.maxBody);
+    const chat = geminiToChat(body, modelFromPath);
+    applyRequestMeta(body);
+    if (operation === 'countTokens') {
+      const tokens = countMessageTokens(chat.messages) + countTokens(JSON.stringify(chat.tools ?? []));
+      return sendJson(res, 200, { totalTokens: tokens }, { 'X-Request-Id': requestId });
+    }
+    const result = withThinking(decide(chat, reqCfg), reqCfg);
+    const ms = Date.now() - started;
+    record(stats, { result, format: result.meta.format || 'unknown', route: path, ms });
+    persistStats(cfg, stats);
+    runtime.lastWarnings = result.meta.warnings?.length || 0;
+    runtime.lastTurnId = String(result.meta.turnId || runtime.lastTurnId || '');
+    runtime.lastSessionId = reqCfg.sessionId || runtime.lastSessionId || 'default';
+    recordOutcome(result, { dialect: 'gemini', ms, root: rootOf(cfg), cfg, sessionId: reqCfg.sessionId });
+    observeFeedback(req, cfg, runtime.lastWarnings, runtime.lastTurnId, runtime.lastSessionId);
+    const headers = symbolicHeaders(result, requestId, ms);
+    const response = chatToGemini(result, body, cfg, modelFromPath);
+    const streaming = operation === 'streamGenerateContent' || body.stream === true || url.searchParams.get('alt') === 'sse';
+    if (streaming) return sendSseData(res, headers, geminiSseChunks(response));
+    return sendJson(res, 200, response, headers);
   }
 
   return sendError(res, 404, `Unknown route ${path} — check the endpoint list at GET /`, 'not_found_error');

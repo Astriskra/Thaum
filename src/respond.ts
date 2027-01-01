@@ -2766,11 +2766,13 @@ function titleDecision(
   messages: WireMessage[],
   lastUserIdx: number,
   claim: Claim<InputClassValue>,
+  format: 'plain' | 'json' = 'plain',
 ): Decision {
   const model = String(body.model || opts.modelId || 'symbolic-edit');
   const variant = normalizeVariant(opts.variant) ?? 'medium';
   const raw = lastUserIdx >= 0 ? textOf(messages[lastUserIdx]) : '';
-  const text = buildConversationTitle(messages);
+  const title = buildConversationTitle(messages);
+  const text = format === 'json' ? JSON.stringify({ title }) : title;
   const meta: DecisionMeta = {
     model,
     source: 'user',
@@ -2964,7 +2966,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   // the title prompt and copied conversation never become "I didn't understand".
   const titleRequest = detectTitleRequest(messages);
   if (titleRequest) {
-    const title = titleDecision(body, opts, messages, lastUserIdx, inputClaim);
+    const title = titleDecision(body, opts, messages, lastUserIdx, inputClaim, titleRequest.format ?? 'plain');
     title.meta.phase = requestPhaseOf(title.meta.format, title.mode);
     title.meta.titleSource = titleRequest.source;
     return title;
