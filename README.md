@@ -76,7 +76,9 @@ cd Thaum
 npm install         # shell-effects (MIT) + typescript for the build
 npm run build       # tsc -> dist/
 npm start           # build + serve on http://127.0.0.1:44088/v1
-# [symbolic] Thaum 1.9.13 listening on http://127.0.0.1:44088/v1
+# [symbolic] Thaum <version> listening on http://127.0.0.1:44088/v1
+#            ^ <version> is read from package.json at runtime; no release
+#            tag is ever printed here
 
 curl http://127.0.0.1:44088/health
 npm test            # builds, then runs the node:test suite against dist/ (the runner prints the count)
