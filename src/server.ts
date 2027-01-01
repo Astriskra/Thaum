@@ -635,17 +635,94 @@ function symbolicHeaders(result: Decision, requestId: string, ms: number): Recor
   return headers;
 }
 
+/** Short, human route label for terminal logs. */
+function routeLabel(path: string): string {
+  const clean = path.replace(/^\/+|\/+$/g, '');
+  if (!clean) return 'root';
+  if (clean === 'v1/chat/completions' || clean === 'chat/completions') return 'chat';
+  if (clean === 'v1/responses' || clean === 'responses') return 'responses';
+  if (clean === 'v1/messages' || clean === 'messages') return 'messages';
+  if (clean === 'v1/models' || clean === 'models') return 'models';
+  if (clean === 'v1/context' || clean === 'context') return 'context';
+  return clean.replace(/^v1\//, '');
+}
+
+function compactCount(n: number): string {
+  if (!Number.isFinite(n)) return '0';
+  if (Math.abs(n) >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}m`;
+  if (Math.abs(n) >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(Math.max(0, Math.round(n)));
+}
+
+function compactTokenText(entry: Record<string, any>): string {
+  const counted = entry.tokensMeaningful !== false && entry.canned !== true;
+  if (!counted) return 'skip';
+  return `${compactCount(Number(entry.inTokens) || 0)}→${compactCount(Number(entry.outTokens) || 0)}`;
+}
+
+function compactFormat(format: string): string {
+  const f = String(format || 'unknown');
+  if (f.length <= 20) return f;
+  return `${f.slice(0, 19)}…`;
+}
+
+/** Table cells for the TTY log line, laid out before ANSI styling. */
+function requestLogCells(entry: Record<string, any>, warningCount: number): {
+  route: string; format: string; tokens: string; time: string; extra: string; warnings: string[];
+} {
+  const warnings = [...new Set((Array.isArray(entry.warnings) ? entry.warnings : [])
+    .filter((w: unknown) => typeof w === 'string' && w.trim()).map((w: string) => w.trim()))];
+  const ops = Number(entry.ops) || 0;
+  const calls = Number(entry.calls) || 0;
+  const extras: string[] = [];
+  if (ops > 0) extras.push(`${ops} op${ops === 1 ? '' : 's'}`);
+  if (calls > 0) extras.push(`${calls} call${calls === 1 ? '' : 's'}`);
+  if (warningCount > 0) extras.push(`${warningCount} warning${warningCount === 1 ? '' : 's'}`);
+  return {
+    route: routeLabel(String(entry.route ?? '')),
+    format: compactFormat(String(entry.format ?? 'unknown')),
+    tokens: compactTokenText(entry),
+    time: `${Number(entry.ms) || 0}ms`,
+    extra: extras.join(' · '),
+    warnings,
+  };
+}
+
 /**
  * Format one request log entry for the terminal. Plain output keeps the stable
- * `[symbolic]` prefix and one warning per line (for pipes/tests); interactive
- * terminals get a compact styled header with indented warnings so a follow-up
- * never repeats a wall of warning lines. Warnings are deduplicated in order.
+ * `[symbolic]` prefix and one warning per line (for pipes/tests). Interactive
+ * terminals get a clean aligned row — route, format, tokens, duration, and only
+ * non-zero ops/calls/warnings — with indented warnings below it.
  */
 export function formatRequestLog(entry: Record<string, any>, color = false): string[] {
   const route = String(entry.route ?? '');
   const warnings = [...new Set((Array.isArray(entry.warnings) ? entry.warnings : [])
     .filter((w: unknown) => typeof w === 'string' && w.trim()).map((w: string) => w.trim()))];
   const warningCount = warnings.length || Number(entry.warningCount) || 0;
+  if (color) {
+    const stream = { isTTY: true };
+    const cells = requestLogCells(entry, warningCount);
+    const padPlain = (value: string, width: number, mode: 'end' | 'start' = 'end'): string =>
+      mode === 'end' ? value.padEnd(width) : value.padStart(width);
+    const routePad = padPlain(cells.route.slice(0, 8), 8);
+    const formatPad = padPlain(cells.format, 20);
+    const tokensPad = padPlain(cells.tokens, 12, 'start');
+    const timePad = padPlain(cells.time, 7, 'start');
+    const dot = paint('●', warningCount > 0 ? 'yellow' : 'green', stream);
+    const parts = [
+      paint(`[symbolic]`, 'gray', stream),
+      dot,
+      paint(routePad, 'bold', stream),
+      paint(formatPad, 'cyan', stream),
+      paint(tokensPad, 'dim', stream),
+      paint(timePad, 'gray', stream),
+    ];
+    if (cells.extra) parts.push(paint(cells.extra, 'gray', stream));
+    const line = parts.join(' ');
+    const warningLines = cells.warnings.map((w) =>
+      `  ${paint('↳', 'gray', stream)} ${paint('heads-up:', 'yellow', stream)} ${w}`);
+    return [line, ...warningLines];
+  }
   const fields = [
     `fmt=${entry.format}`,
     `ops=${entry.ops}`,
@@ -654,14 +731,6 @@ export function formatRequestLog(entry: Record<string, any>, color = false): str
     `${entry.ms}ms`,
   ];
   if (warningCount) fields.push(`warn=${warningCount}`);
-  if (color) {
-    const stream = { isTTY: true };
-    const sep = paint(' · ', 'gray', stream);
-    const line = `[symbolic] ${paint('●', 'green', stream)} ${paint(route, 'bold', stream)}${sep}${fields.join(sep)}`;
-    const warningLines = warnings.map((w) =>
-      `  ${paint('↳', 'gray', stream)} ${paint('heads-up:', 'yellow', stream)} ${w}`);
-    return [line, ...warningLines];
-  }
   const line = logText('info', `${route} · ${fields.join(' · ')}`, { isTTY: false });
   const warningLines = warnings.map((w) => logText('warn', w, { isTTY: false }));
   return [line, ...warningLines];

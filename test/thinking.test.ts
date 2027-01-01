@@ -103,7 +103,8 @@ test('high adds the dial and the budget, and says the most', () => {
   assert.match(high, /12,000 of 128,000 tokens/);
   assert.match(high, /configured window/, 'the budget names its authority');
   assert.match(high, /counted here/, 'and how the input was measured');
-  assert.match(high, /None of this is a guess/);
+  assert.doesNotMatch(high, /None of this is a guess|Progress: \[1\//);
+  assert.match(high, /I parsed 1 operation as unified/);
 });
 
 test('the narration only claims what the decision records', () => {
@@ -148,7 +149,7 @@ test('the narration names the file it is about when there is one', () => {
   assert.match(text, /The harness runs them/, 'and says who performs the edit');
 });
 
-test('thinking stays concise: no duplicate arrival section and no filler repetition', () => {
+test('thinking stays concise: no duplicate arrival section, no numbered progress dump, no filler repetition', () => {
   const result = decide({
     model: 'symbolic-edit',
     messages: [{ role: 'user', content: DIFF }],
@@ -157,17 +158,18 @@ test('thinking stays concise: no duplicate arrival section and no filler repetit
   const sections = thinkingSections(result, { variant: 'medium' });
   const kinds = sections.map((s) => s.kind);
   assert.ok(!kinds.includes('arrival'), 'arrival is folded into the lead reasoning paragraph');
+  assert.ok(!kinds.includes('progress'), 'a plain edit does not need a numbered progress report');
   assert.ok(kinds.includes('reasoning'));
-  assert.ok(kinds.includes('progress'));
   assert.ok(sections.length <= 4, `expected compact sections, got ${kinds.join(', ')}`);
   const text = buildThinking(result, { variant: 'medium' })!;
   assert.ok(text.length < 550, `medium thinking should stay compact, got ${text.length}`);
   assert.equal((text.match(/unified diff/g) || []).length, 1);
+  assert.doesNotMatch(text, /Progress: \[|I classified this|None of this is a guess/);
   assert.doesNotMatch(text, /kept the work deterministic|strategy per-op|Resolution checked/);
   assert.ok((text.match(/The harness runs them/g) || []).length === 1);
 });
 
-test('thinking exposes reasoning, numbered progress and API impact from recorded facts', () => {
+test('thinking exposes reasoning, a natural plan and API impact from recorded facts', () => {
   const result = decision({
     receipts: [{ tier: 'exact', path: 'src/app.js', pad: 0, unique: true }],
     strategy: 'edit',
@@ -179,11 +181,11 @@ test('thinking exposes reasoning, numbered progress and API impact from recorded
   const sections = thinkingSections(result, { variant: 'medium' });
   const kinds = sections.map((s) => s.kind);
   assert.ok(kinds.includes('reasoning'), 'reasoning summary section exists');
-  assert.ok(kinds.includes('progress'), 'observable progress section exists');
+  assert.ok(kinds.includes('progress'), 'a multi-step decision includes a short plan');
   assert.ok(kinds.includes('api-impact'), 'API impact section exists');
   const progress = sections.find((s) => s.kind === 'progress')!.text;
-  assert.match(progress, /^Progress: \[1\/\d+\]/);
-  assert.match(progress, /\[2\/\d+\]/);
+  assert.equal(progress, "I'll anchor the 1 hunk for src/app.js, then review the API impact.");
+  assert.doesNotMatch(progress, /\[1\//);
   const text = buildThinking(result, { variant: 'medium' })!;
   assert.match(text, /I parsed 1 operation as unified/);
   assert.match(text, /Symbolic API-impact analysis found 1 changed declaration/);

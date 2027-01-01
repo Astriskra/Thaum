@@ -143,8 +143,19 @@ test('request log formatting deduplicates warnings and keeps warning lines order
 
   const colored = formatRequestLog(entry, true);
   assert.equal(colored.length, 3);
-  assert.match(colored[0]!, /\/v1\/chat\/completions/);
-  assert.match(colored[1]!, /^\s+.*first warning/);
+  const plain0 = String(colored[0]!).replace(/\u001B\[[0-9;]*m/g, '');
+  assert.match(plain0, /^\[symbolic\] ● chat\s+unified\s+120→30\s+42ms/);
+  assert.match(plain0, /1 op · 2 calls · 2 warnings/);
+  const plain1 = String(colored[1]!).replace(/\u001B\[[0-9;]*m/g, '');
+  assert.match(plain1, /^\s+.*first warning/);
+  const quiet = formatRequestLog({
+    route: '/v1/chat/completions', format: 'title', ops: 0, calls: 0,
+    inTokens: 0, outTokens: 0, tokensMeaningful: false, canned: true, ms: 2,
+  }, true);
+  assert.equal(quiet.length, 1);
+  const quietPlain = String(quiet[0]!).replace(/\u001B\[[0-9;]*m/g, '');
+  assert.match(quietPlain, /● chat\s+title\s+skip\s+2ms$/);
+  assert.doesNotMatch(quietPlain, /ops=|calls=|0 op|0 call/);
 });
 
 test('parse warnings are deduplicated and specific ambiguity replaces the generic warning', () => {
