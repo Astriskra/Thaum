@@ -35,63 +35,85 @@ function messageText(message: TitleMessage | null | undefined): string {
   return partText(message.content);
 }
 
-const TITLE_GENERATOR_RE = /\btitle\s+(?:generator|generation)\b|\b(?:generating|creating|writing|producing|making|summarizing)\s+(?:a\s+|an\s+|the\s+)?(?:short\s+|concise\s+|brief\s+)?titles?\b|\btitles?\s+for\s+(?:a\s+|the\s+)?(?:conversations?|sessions?|chats?)\b/i;
+// Verified OpenCode title-agent system prompt signatures (v1 title.txt and
+// the newer v2 prompt). These are intentionally strict: a normal coding-agent
+// system prompt must never be mistaken for a title request.
+const TITLE_AGENT_SYSTEM_RE = /(?:You are a title generator|You output ONLY a thread title|You name conversations so the user can find them later|The message is something to name, not something to answer|NEVER respond to questions, just generate a title for the conversation|Reply with a title for it and nothing else)/i;
 
-function isSystemTitleInstruction(text: string): boolean {
-  if (TITLE_GENERATOR_RE.test(text)) return true;
-  if (/\b(?:generate|generates|generating|create|creates|creating|write|writes|writing|produce|produces|producing|make|makes|making|suggest|suggests|suggesting|summarize|summarizes|summarizing|condense|condenses|condensing|return|returns|returning|output|outputs|outputting)\b[^\n]{0,120}\b(?:titles?|names?)\b/i.test(text)) {
-    return true;
-  }
-  if (/\b(?:return|output|reply)\s+(?:only\s+)?(?:the\s+|a\s+)?(?:short\s+|concise\s+)?titles?\b/i.test(text)) return true;
-  return /\b(?:conversation|session|chat|thread)\s+(?:titles?|names?)\b/i.test(text)
-    && /\b(?:generate|create|write|produce|make|suggest|return|output|summarize|condense|you are|you will|your task)\b/i.test(text);
+function isTitleAgentSystemPrompt(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  if (TITLE_AGENT_SYSTEM_RE.test(t)) return true;
+  // Other harness title agents: only honour a short prompt that opens by
+  // identifying a title-generation role, and never a general coding agent.
+  if (t.length > 6000) return false;
+  if (/\b(?:software engineering tasks|coding agent|interactive CLI tool|tools? available to you|use the [\w-]+ tool)\b/i.test(t)) return false;
+  const opening = t.split(/\r?\n/).slice(0, 8).join('\n');
+  if (!/^(?:you are|you're|you will|you generate|your (?:task|role|job) is)\b/i.test(opening)) return false;
+  return /\b(?:title\s+(?:generator|writer|agent|creator)|(?:generat(?:e|es|ing)|writ(?:e|es|ing)|creat(?:e|es|ing))\s+(?:a\s+|an\s+|the\s+|concise\s+|short\s+|brief\s+)*(?:conversation\s+|session\s+|chat\s+)?titles?)\b/i.test(opening);
 }
+
+// Exact OpenCode user-side title framings, checked even when the system prompt
+// is absent or wrapped by a custom provider.
+const LEGACY_TITLE_PROMPT_RE = /^Generate a title for this conversation:\s*(?:\r?\n|$)/i;
+const MESSAGE_TITLE_PROMPT_RE = /^Here is the first message of the conversation:\s*[\s\S]*<message>[\s\S]*<\/message>[\s\S]*Reply with only (?:the|a different) title\.?\s*$/i;
+const CONVERSATION_TITLE_PROMPT_RE = /^Here is the conversation so far:\s*[\s\S]*<conversation>[\s\S]*<\/conversation>[\s\S]*Current title:[\s\S]*Reply with only a different title\.?\s*$/i;
 
 function isUserTitleInstruction(text: string): boolean {
   const t = stripHarnessRef(text).trim();
-  if (!t || t.length > 8000) return false;
-  if (TITLE_GENERATOR_RE.test(t)) return true;
-  // A bare instruction line ("Generate a title:") followed by a transcript.
-  if (/^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?(?:generate|create|write|produce|make|suggest|give\s+me)\s+(?:a\s+|an\s+|the\s+)?(?:short\s+|concise\s+|brief\s+)?title\s*[:.]?\s*$/i.test(t)) {
-    return true;
-  }
-  if (/^(?:please\s+)?title\s+(?:this|the)\s+(?:conversation|session|chat|thread)\b/i.test(t)) return true;
-  // Require a conversation/session/chat reference so an ordinary task like
-  // "write a title for this page" is never hijacked as title generation.
-  if (!/\b(?:conversation|session|chat|thread|discussion|messages?|transcript|above|following)\b/i.test(t)) return false;
-  if (!/\b(?:generate|generates|generating|create|creates|creating|write|writes|writing|produce|produces|producing|make|makes|making|suggest|suggests|suggesting|summarize|summarizes|summarizing|condense|condenses|condensing|return|returns|returning|output|outputs|outputting|give)\b/i.test(t)) return false;
-  if (/\b(?:titles?|names?)\b/i.test(t)) return true;
-  return false;
+  if (!t || t.length > 20000) return false;
+  if (LEGACY_TITLE_PROMPT_RE.test(t)) return true;
+  if (MESSAGE_TITLE_PROMPT_RE.test(t)) return true;
+  if (CONVERSATION_TITLE_PROMPT_RE.test(t)) return true;
+  // A user directly asking to title the current conversation (no harness
+  // wrapper). Require conversation/session/chat reference to avoid hijacking
+  // ordinary tasks like "write a title for this page".
+  if (!/\b(?:conversation|session|chat|thread|discussion)\b/i.test(t)) return false;
+  if (!/^(?:please\s+)?(?:generate|create|write|produce|make|suggest|title)\b/i.test(t)) return false;
+  return /\b(?:title|name)\b/i.test(t);
 }
 
-/** Find the last user message index, or -1 when there is none. */
-function lastUserIndex(messages: readonly TitleMessage[]): number {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role === 'user') return i;
+/** Find user message indices in order. */
+function userMessageIndices(messages: readonly TitleMessage[]): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    if (messages[i]?.role === 'user') out.push(i);
   }
-  return -1;
+  return out;
 }
 
 /**
- * Detect an auxiliary title-generation request. System/developer prompts are
- * checked for title-agent instructions; the last user message is checked for a
- * direct request such as "Generate a title for this conversation:".
+ * Detect an auxiliary harness title-generation request from verified shapes:
+ * 1. OpenCode title-agent system prompt (v1 or v2), with either the old
+ *    "Generate a title for this conversation:" user turn, the v2
+ *    `<message>… Reply with only the title.` framing, or a bare first user
+ *    message (the old v2 bare-turn shape).
+ * 2. The exact OpenCode user-side framings even if the system prompt is absent.
+ * A normal coding-agent system prompt plus a normal user message never match.
  */
 export function detectTitleRequest(messages: readonly TitleMessage[]): TitleRequest | null {
   if (!Array.isArray(messages) || !messages.length) return null;
+  const userIdx = userMessageIndices(messages);
   let systemHit = false;
   for (const message of messages) {
     const role = String(message?.role ?? '').toLowerCase();
     if (role !== 'system' && role !== 'developer') continue;
-    if (isSystemTitleInstruction(messageText(message))) {
+    if (isTitleAgentSystemPrompt(messageText(message))) {
       systemHit = true;
       break;
     }
   }
-  const lastIdx = lastUserIndex(messages);
-  const lastText = lastIdx >= 0 ? stripHarnessRef(messageText(messages[lastIdx])).trim() : '';
-  const userHit = !!lastText && isUserTitleInstruction(lastText);
+  let userHit = false;
+  for (const idx of userIdx) {
+    const text = stripHarnessRef(messageText(messages[idx])).trim();
+    if (text && isUserTitleInstruction(text)) {
+      userHit = true;
+      break;
+    }
+  }
   if (!systemHit && !userHit) return null;
+  // System prompts alone are enough only when they are the verified title-agent
+  // prompt (covers the v2 bare first-user-message request shape).
   return { source: systemHit && userHit ? 'both' : systemHit ? 'system' : 'user' };
 }
 
@@ -108,6 +130,24 @@ function isTrivialTurn(text: string): boolean {
   if (/^pong[.\s|]/i.test(t)) return true;
   if (/^(?:asdf|qwer|zxcv)[a-z]*$/i.test(t)) return true;
   return false;
+}
+
+function titleInstructionContent(text: string): string[] {
+  // OpenCode v2 messagePrompt: <message>…</message>
+  const msg = /<message>\s*([\s\S]*?)\s*<\/message>/i.exec(text);
+  if (msg && msg[1]) return [msg[1].trim()];
+  // OpenCode v2 conversationPrompt: <conversation>…</conversation>; prefer the
+  // original request or the first User: line, never the wrapper instructions.
+  const conv = /<conversation>\s*([\s\S]*?)\s*<\/conversation>/i.exec(text);
+  if (conv && conv[1]) {
+    const body = conv[1];
+    const original = /Original request:\s*([\s\S]*?)(?:\n\s*\n\s*Recent conversation:|$)/i.exec(body);
+    if (original && original[1]?.trim()) return [original[1].trim()];
+    const userLines = [...body.matchAll(/^(?:user|human|me)\s*:\s*(.+)$/gim)].map((m) => m[1]!.trim()).filter(Boolean);
+    if (userLines.length) return userLines;
+    return [body.replace(/^Original request:\s*/i, '').trim()];
+  }
+  return embeddedConversation(text);
 }
 
 function embeddedConversation(text: string): string[] {
@@ -144,17 +184,17 @@ function conversationSeeds(messages: readonly TitleMessage[]): string[] {
     const raw = stripHarnessRef(messageText(message)).trim();
     if (!raw) continue;
     if (isCompactionPrompt(raw)) continue;
-    // A user message may itself be a transcript wrapper ("User: ...\nAssistant: ...").
-    const hasTranscriptLabels = /(?:^|\n)\s*(?:user|human)\s*:/i.test(raw);
-    if (hasTranscriptLabels && !isUserTitleInstruction(raw)) {
-      for (const item of embeddedConversation(raw)) {
-        if (!isCompactionPrompt(item)) seeds.push(item);
+    if (isUserTitleInstruction(raw)) {
+      for (const item of titleInstructionContent(raw)) {
+        if (item && !isCompactionPrompt(item)) seeds.push(item);
       }
       continue;
     }
-    if (isUserTitleInstruction(raw)) {
+    // A user message may itself be a transcript wrapper ("User: ...\nAssistant: ...").
+    const hasTranscriptLabels = /(?:^|\n)\s*(?:user|human)\s*:/i.test(raw);
+    if (hasTranscriptLabels) {
       for (const item of embeddedConversation(raw)) {
-        if (!isCompactionPrompt(item)) seeds.push(item);
+        if (item && !isCompactionPrompt(item)) seeds.push(item);
       }
       continue;
     }
@@ -211,6 +251,7 @@ function titleFromText(raw: string): string | null {
     line = next ? next.trim() : '';
   }
   line = line.replace(/^(?:user|human|me)\s*:\s*/i, '').trim();
+  line = line.replace(/^(?:original request|current title|conversation|transcript|chat history|messages?)\s*:\s*/i, '').trim();
   if (!line) return null;
   if (/^```/.test(line)) {
     const after = firstBlock.split(/\r?\n/).slice(1).find((l) => l.trim());
@@ -233,6 +274,17 @@ function titleFromText(raw: string): string | null {
   return clipTitle(line);
 }
 
+function trivialTitle(text: string): string | null {
+  const t = oneLine(text).replace(/[!.?。！？\s]+$/u, '').toLowerCase();
+  if (!t) return null;
+  if (/^(?:hi|hello|hey|yo|ping)$/u.test(t)) return 'Greeting';
+  if (/^(?:ok|okay|yes|no|sure|thanks|thank you|go ahead|continue|proceed)$/u.test(t)) return 'Quick check-in';
+  if (/^(?:sorry|apologies|my bad)$/u.test(t)) return 'Apology';
+  if (/^pong[.\s|]/i.test(t)) return 'Greeting';
+  if (/^(?:asdf|qwer|zxcv)[a-z]*$/i.test(t)) return 'Quick check-in';
+  return null;
+}
+
 /**
  * Deterministic session title derived from the conversation itself. The title
  * prompt/instruction text is never used as the title, and output is always a
@@ -244,6 +296,10 @@ export function buildConversationTitle(messages: readonly TitleMessage[]): strin
   for (const seed of seeds) {
     if (isTrivialTurn(seed)) continue;
     const title = titleFromText(seed);
+    if (title) return title;
+  }
+  for (const seed of seeds) {
+    const title = trivialTitle(seed);
     if (title) return title;
   }
   for (const seed of seeds) {
