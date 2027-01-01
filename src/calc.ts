@@ -3,6 +3,8 @@
 // This is the one place the symbolic endpoint produces a *value* without a
 // reasoning model: a full-string arithmetic expression, or `calc <expr>`, is
 // parsed and evaluated exactly with BigInt rationals. No floats, no eval().
+// Supported operators include exact rational arithmetic, percentages, integer
+// powers and bounded postfix factorial (`5!`, `(2+3)!`) for non-negative integers.
 //
 // Triggered only when the *entire* input is an expression (after diff/patch and
 // command detection have already failed to match). Anything that is not a clean
@@ -30,7 +32,7 @@ export type CalcResult =
   | { ok: true; text: string }
   | {
     ok: false;
-    reason: 'div-by-zero' | 'malformed' | 'limit' | 'equation' | 'unsupported';
+    reason: 'div-by-zero' | 'malformed' | 'limit' | 'equation' | 'unsupported' | 'factorial';
     text: string;
   };
 
@@ -46,6 +48,7 @@ type Tok =
   | { t: 'num'; v: string }
   | { t: 'op'; o: string }
   | { t: 'pct' }
+  | { t: 'fact' }
   | { t: 'lp' }
   | { t: 'rp' };
 
@@ -85,7 +88,7 @@ export interface CalcShape {
   equation: boolean;
 }
 
-const CALC_BODY_RE = /^[0-9+\-*/×÷−(). %^％]+$/;
+const CALC_BODY_RE = /^[0-9+\-*/×÷−(). %^％!]+$/;
 
 /** Maximum absolute integer exponent accepted by `^` / `**`. */
 const MAX_EXPONENT = 1000;
@@ -136,7 +139,7 @@ function isCalcBody(s: string): boolean {
   // The operator set must match the one the bare-expression path accepts, or the
   // same expression is arithmetic with a terminator and prose without one:
   // "2^3" worked while "2^3 = 8" fell through to the generic diff help.
-  return /[0-9]/.test(s) && /[+\-*/×÷−^%％]/.test(s);
+  return /[0-9]/.test(s) && /[+\-*/×÷−^%％!]/.test(s);
 }
 
 /**
@@ -249,7 +252,7 @@ export function calcExpression(input: unknown): CalcShape | null {
   // check. A trailing percent sign is an operator too.
   if (!CALC_BODY_RE.test(body)) return null;
   if (!/[0-9]/.test(body)) return null;
-  if (!/[+\-*/×÷−^%％]/.test(body)) return null;
+  if (!/[+\-*/×÷−^%％!]/.test(body)) return null;
   if (isDateLike(body)) return null;
 
   return { expr: body, rhs: null, terminator, equation: false };
@@ -286,12 +289,12 @@ export function looksLikeCalc(input: unknown): boolean {
   // charset (ASCII or fullwidth), and no letters, commas, paths, quotes, or
   // newlines: that is the "arithmetic-like" signature.
   const hasDigit = /[0-9\uFF10-\uFF19]/.test(body);
-  const hasOp = /[+\-*/×÷−\uFF0D\uFF0C=＝?？]/.test(body);
-  const clean = /^[0-9+\-*/×÷−().\uFF10-\uFF19\uFF0B\uFF0D\uFF0C?？=＝\s]+$/.test(body);
+  const hasOp = /[+\-*/×÷−\uFF0D\uFF0C=＝?？!]/.test(body);
+  const clean = /^[0-9+\-*/×÷−().\uFF10-\uFF19\uFF0B\uFF0D\uFF0C?？=＝!\s]+$/.test(body);
   // Newlines make it a multi-line payload (diff/prose), not an expression line.
   if (/\n/.test(body)) return false;
   // Must not be a lone literal ("42", "3.14"): require an operator or '='/'?'.
-  if (!/[+\-*/×÷−=?＝？\uFF0D]/.test(body) || body === body.trim() && /^[0-9.\s]+$/.test(body)) return false;
+  if (!/[+\-*/×÷−=?＝？\uFF0D!]/.test(body) || body === body.trim() && /^[0-9.\s]+$/.test(body)) return false;
   return hasDigit && hasOp && clean;
 }
 function isDateLike(s: string): boolean {
@@ -435,6 +438,9 @@ function evaluateExprOnly(expr: string): CalcResult & { value?: CalcValue | null
   if (parsed.err === 'unsupported') {
     return { ok: false, reason: 'unsupported', text: `Unsupported arithmetic operation in "${truncate(expr)}": only integer exponents are exact here.` };
   }
+  if (parsed.err === 'factorial') {
+    return { ok: false, reason: 'factorial', text: `Factorial is only defined for non-negative integers in "${truncate(expr)}".` };
+  }
   if (!parsed.value) {
     return { ok: false, reason: 'malformed', text: `Malformed arithmetic expression: "${truncate(expr)}".` };
   }
@@ -504,6 +510,13 @@ function tokenize(expr: string): Tok[] | typeof LIMIT | typeof MALFORMED {
       ops += 1;
       if (ops > MAX_OPS) return LIMIT;
       toks.push({ t: 'op', o: '^' });
+      i += 1;
+      continue;
+    }
+    if (c === '!' ) {
+      ops += 1;
+      if (ops > MAX_OPS) return LIMIT;
+      toks.push({ t: 'fact' });
       i += 1;
       continue;
     }
@@ -583,6 +596,21 @@ function negR(a: CalcValue): CalcValue {
   return reduce(-a.num, a.den);
 }
 
+/** Exact factorial of a non-negative integer, bounded before computing. */
+function factorialR(value: CalcValue): CalcValue | { err: ParseErr } {
+  if (value.den !== 1n || value.num < 0n) return { err: 'factorial' };
+  if (value.num <= 1n) return { num: 1n, den: 1n };
+  // n! < n^n, so n * bitLength(n) is a safe upper bound on the result's bits.
+  if (Number(value.num) > 1e9 || value.num * BigInt(bitLength(value.num)) > BigInt(MAX_VALUE_BITS)) {
+    return { err: 'limit' };
+  }
+  const n = Number(value.num);
+  let out = 1n;
+  for (let i = 2; i <= n; i += 1) out *= BigInt(i);
+  const result = { num: out, den: 1n };
+  return tooBig(result) ? { err: 'limit' } : result;
+}
+
 /** Exact integer power with a bounded exponent; negative exponents invert. */
 function powR(base: CalcValue, exp: CalcValue): CalcValue | { err: ParseErr } {
   if (exp.den !== 1n) return { err: 'unsupported' };
@@ -623,7 +651,7 @@ function parseNumber(v: string): CalcValue {
   return reduce(sign * num, den);
 }
 
-type ParseErr = 'limit' | 'malformed' | 'div-by-zero' | 'unsupported' | null;
+type ParseErr = 'limit' | 'malformed' | 'div-by-zero' | 'unsupported' | 'factorial' | null;
 
 function parseAll(toks: Tok[]): { value: CalcValue | null; err: ParseErr } {
   let pos = 0;
@@ -704,7 +732,7 @@ function parseAll(toks: Tok[]): { value: CalcValue | null; err: ParseErr } {
 
   // Postfix percent: `15%` is exactly 15/100. Chains (50%%) halve twice.
   function parsePercent(): CalcValue | { err: ParseErr } {
-    let value = parsePrimary();
+    let value = parseFactorial();
     if ('err' in value) return value;
     while (peek()?.t === 'pct') {
       pos += 1;
@@ -712,6 +740,19 @@ function parseAll(toks: Tok[]): { value: CalcValue | null; err: ParseErr } {
       if (q === null) return { err: 'div-by-zero' };
       if (tooBig(q)) return { err: 'limit' };
       value = q;
+    }
+    return value;
+  }
+
+  // Postfix factorial: binds tighter than ^ and %, and chains (`3!!`).
+  function parseFactorial(): CalcValue | { err: ParseErr } {
+    let value = parsePrimary();
+    if ('err' in value) return value;
+    while (peek()?.t === 'fact') {
+      pos += 1;
+      const f = factorialR(value);
+      if ('err' in f) return f;
+      value = f;
     }
     return value;
   }
@@ -761,6 +802,8 @@ function echo(toks: Tok[]): string {
       out += ')';
     } else if (t.t === 'pct') {
       out += '%';
+    } else if (t.t === 'fact') {
+      out += '!';
     } else {
       const isUnary = prev === null || prev.t === 'lp' || prev.t === 'op';
       out += isUnary ? (t.o === '-' ? '-' : t.o) : ` ${t.o} `;

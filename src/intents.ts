@@ -560,7 +560,7 @@ const CAPABILITIES_REPLY = [
   '- read/list/grep/find, run safe commands, plan todos, fetch URLs and search the web',
   '- undo/revert earlier edits, remember session facts, and answer project questions from manifest files',
   '- detect the system environment and installed compilers/tools, and guide publishing (npm, crates.io, PyPI, …), releases and authentication',
-  '- evaluate exact arithmetic (fractions, percentages, powers) — even phrased as a question like "what is 15% of 200?"',
+  '- evaluate exact arithmetic (fractions, percentages, powers, factorials) — even phrased as a question like "what is 15% of 200?"',
   '- for open-ended reasoning, explanation or writing, switch to a connectionist model with `/model`',
   'Say `help` for the full command list.',
 ].join('\n');

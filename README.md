@@ -1267,7 +1267,9 @@ quantization; `sequential.ts` adds exact conjugate `BetaBernoulli`,
 path, caches compiled globs and uses a proven prefix fast path for `root/**`;
 the parse cache is a bounded, aged count-min TinyLFU with a live-key sample (no
 unbounded frequency map); `calc` rejects date-like inputs before arithmetic and
-classifies decimal termination by factoring only 2s and 5s; and `apply` verifies
+classifies decimal termination by factoring only 2s and 5s, and supports exact
+postfix factorial (`5!`, `(2+3)!`, `3!!`) bounded before computing — non-
+integer and oversized results fail with an explicit reason; `apply` verifies
 real snapshot character intervals for content proofs rather than mixing line
 counts with offsets.
 
