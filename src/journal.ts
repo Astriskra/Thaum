@@ -305,31 +305,56 @@ export function scanJournalRowsReverse(root: string, visit: (row: JournalRow) =>
   }
 }
 
+const headCache = new Map<string, { sig: string; head: JournalHead | null }>();
+const HEAD_CACHE_LIMIT = 64;
+
 export function readHead(root: string): JournalHead | null {
-  const file = join(journalDir(root), HEAD);
+  const dir = journalDir(root);
+  const file = join(dir, HEAD);
+  const key = `${resolve(root)}|${dir}`;
+  const sig = fileStamp(file);
+  const cached = headCache.get(key);
+  if (cached && cached.sig === sig) {
+    return cached.head ? { ...cached.head } : null;
+  }
+  let head: JournalHead | null = null;
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8'));
-    if (!raw || typeof raw !== 'object') return null;
-    return {
-      version: 1,
-      active: Number(raw.active) || 0,
-      entries: Number(raw.entries) || 0,
-      hash: String(raw.hash ?? ''),
-    };
+    if (raw && typeof raw === 'object') {
+      head = {
+        version: 1,
+        active: Number(raw.active) || 0,
+        entries: Number(raw.entries) || 0,
+        hash: String(raw.hash ?? ''),
+      };
+    }
   } catch {
-    return null;
+    head = null;
   }
+  if (headCache.size >= HEAD_CACHE_LIMIT && !headCache.has(key)) {
+    const oldest = headCache.keys().next().value;
+    if (oldest !== undefined) headCache.delete(oldest);
+  }
+  headCache.set(key, { sig, head });
+  return head ? { ...head } : null;
 }
 
 function writeHead(root: string, head: JournalHead): void {
-  const file = join(journalDir(root), HEAD);
+  const dir = journalDir(root);
+  const file = join(dir, HEAD);
   const tmp = `${file}.tmp`;
   writeDurable(tmp, `${JSON.stringify(head)}\n`);
   renameSync(tmp, file);
+  const key = `${resolve(root)}|${dir}`;
+  if (headCache.size >= HEAD_CACHE_LIMIT && !headCache.has(key)) {
+    const oldest = headCache.keys().next().value;
+    if (oldest !== undefined) headCache.delete(oldest);
+  }
+  headCache.set(key, { sig: fileStamp(file), head: { ...head } });
   // The rename itself must be durable too, or a crash can lose the pointer while
   // keeping the pointer's temp file.
   try {
-    const dirFd = openSync(journalDir(root), 'r');
+    const dirFd = openSync(dir, 'r');
     try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
   } catch { /* directory fsync is best-effort on some platforms */ }
 }
@@ -663,19 +688,53 @@ export function journalSignature(root: string): string {
  * re-parse the growing index.
  */
 interface IdemCacheEntry {
-  sig: string;
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
   map: Map<string, { txn: string; seq: number }>;
+  seq: number;
 }
 const idemCache = new Map<string, IdemCacheEntry>();
 const IDEM_CACHE_LIMIT = 16;
 
+function parseIdemText(
+  text: string,
+  map: Map<string, { txn: string; seq: number }>,
+  startSeq: number,
+): number {
+  let seq = startSeq;
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    const current = seq;
+    seq += 1;
+    try {
+      const row = JSON.parse(line);
+      if (row && typeof row.idem === 'string') {
+        map.set(row.idem, { txn: String(row.txn ?? ''), seq: current });
+      }
+    } catch {
+      // A damaged index line only costs a miss; replay falls back to the journal.
+    }
+  }
+  return seq;
+}
+
 export function lookupIdem(root: string, idem: string): { txn: string; seq: number } | null {
   if (!idem) return null;
   const file = join(journalDir(root), IDEM);
-  const sig = fileStamp(file);
-  if (sig === 'absent') return null;
+  let st: ReturnType<typeof statSync>;
+  try {
+    st = statSync(file);
+  } catch {
+    return null;
+  }
   let cached = idemCache.get(root);
-  if (!cached || cached.sig !== sig) {
+  if (cached && (cached.dev !== st.dev || cached.ino !== st.ino || cached.size > st.size || cached.mtimeMs === st.mtimeMs && cached.size !== st.size)) {
+    idemCache.delete(root);
+    cached = undefined;
+  }
+  if (!cached) {
     let raw: string;
     try {
       raw = readFileSync(file, 'utf8');
@@ -683,26 +742,34 @@ export function lookupIdem(root: string, idem: string): { txn: string; seq: numb
       return null;
     }
     const map = new Map<string, { txn: string; seq: number }>();
-    let seq = -1;
-    for (const line of raw.split('\n')) {
-      if (!line) continue;
-      seq += 1;
-      try {
-        const row = JSON.parse(line);
-        if (row && typeof row.idem === 'string') {
-          map.set(row.idem, { txn: String(row.txn ?? ''), seq });
-        }
-      } catch {
-        // A damaged index line only costs a miss; the journal itself is the truth
-        // and `replayOf` falls back to scanning it.
-      }
-    }
-    cached = { sig, map };
+    const seq = parseIdemText(raw, map, 0);
+    cached = { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, map, seq };
     if (!idemCache.has(root) && idemCache.size >= IDEM_CACHE_LIMIT) {
       const oldest = idemCache.keys().next().value as string | undefined;
       if (oldest != null) idemCache.delete(oldest);
     }
     idemCache.set(root, cached);
+    return cached.map.get(idem) ?? null;
+  }
+  if (st.size > cached.size) {
+    // Append-only growth: read only the new tail and update the map.
+    try {
+      const fd = openSync(file, 'r');
+      try {
+        const len = st.size - cached.size;
+        const buf = Buffer.alloc(len);
+        const n = readSync(fd, buf, 0, len, cached.size);
+        const tail = buf.toString('utf8', 0, n);
+        cached.seq = parseIdemText(tail, cached.map, cached.seq);
+      } finally {
+        closeSync(fd);
+      }
+      cached.size = st.size;
+      cached.mtimeMs = st.mtimeMs;
+    } catch {
+      idemCache.delete(root);
+      return lookupIdem(root, idem);
+    }
   }
   return cached.map.get(idem) ?? null;
 }
@@ -712,7 +779,21 @@ export function recordIdem(root: string, idem: string, txn: string): void {
   if (!idem) return;
   const dir = journalDir(root);
   mkdirSync(dir, { recursive: true });
-  appendDurable(join(dir, IDEM), `${JSON.stringify({ idem, txn, at: new Date().toISOString() })}\n`);
+  const file = join(dir, IDEM);
+  appendDurable(file, `${JSON.stringify({ idem, txn, at: new Date().toISOString() })}\n`);
+  const cached = idemCache.get(root);
+  if (cached) {
+    try {
+      const st = statSync(file);
+      if (cached.dev === st.dev && cached.ino === st.ino && st.size > cached.size) {
+        cached.map.set(idem, { txn, seq: cached.seq });
+        cached.seq += 1;
+        cached.size = st.size;
+        cached.mtimeMs = st.mtimeMs;
+        return;
+      }
+    } catch { /* fall through to invalidation */ }
+  }
   idemCache.delete(root);
 }
 

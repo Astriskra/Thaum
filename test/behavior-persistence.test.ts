@@ -68,7 +68,7 @@ test('a crash-torn final line is tolerated on read and repaired by the next appe
   }
 });
 
-test('batched behavior events equal sequential events and persist as one superseding row', () => {
+test('batched behavior events equal sequential events and persist as incremental event rows', () => {
   const seqRoot = tempRoot();
   const batchRoot = tempRoot();
   try {
@@ -83,9 +83,10 @@ test('batched behavior events equal sequential events and persist as one superse
     assert.equal(batch.events, 3);
     assert.equal(batch.results.length, 3);
     assert.equal(auditLearning(seqRoot).entries, 3);
-    assert.equal(auditLearning(batchRoot).entries, 1);
+    assert.equal(auditLearning(batchRoot).entries, 3);
     const rows = readLearning(batchRoot);
-    assert.equal((rows[0]!.value as any).events, 3);
+    assert.equal(rows.filter((r) => r.collection === 'behavior-event').length, 3);
+    assert.equal(rows.filter((r) => r.collection === 'behavior' && r.id === 'policy').length, 0);
     const seqState = loadBehavior(seqRoot);
     const batchState = loadBehavior(batchRoot);
     assert.deepEqual(batchState.classical.snapshot(), seqState.classical.snapshot());

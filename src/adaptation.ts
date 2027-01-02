@@ -3,7 +3,7 @@
 // changes behaviour without a signed learning entry.
 
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { activeLearning, appendLearning, foldLearning, previewAppendLearningMany, readLearning, type LearningEntry } from './learn-store.js';
 import { applyOpsToDisk } from './apply.js';
@@ -22,6 +22,51 @@ export interface LearningRuleValue {
 }
 
 const RULE_WHEN_KEYS = new Set(['lang', 'tier', 'rule', 'shape', 'size', 'candidates', 'kind', 'reason', 'format', 'intent', 'harness']);
+
+const RULE_ACTIONS: Record<string, { check: (v: unknown) => boolean; describe: string }> = {
+  preflightRead: { check: (v) => typeof v === 'boolean', describe: 'boolean' },
+  verify: { check: (v) => typeof v === 'boolean', describe: 'boolean' },
+  fuzzy: { check: (v) => typeof v === 'boolean', describe: 'boolean' },
+  keepTrailingWs: { check: (v) => typeof v === 'boolean', describe: 'boolean' },
+  maxContext: {
+    check: (v) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 64,
+    describe: 'integer in [0,64]',
+  },
+};
+
+function invalidRuleAction(key: string, value: unknown): string | null {
+  const spec = RULE_ACTIONS[key];
+  if (!spec) return `unsupported rule action: ${key}`;
+  if (!spec.check(value)) return `rule action ${key} must be ${spec.describe}`;
+  return null;
+}
+
+function trustedKeysFile(root: string, opts: Opts = {}): string {
+  return join(root, opts.journalDir || '.thaum', 'trusted-keys.json');
+}
+
+function readTrustedKeys(root: string, opts: Opts = {}): Set<string> {
+  const out = new Set<string>();
+  try {
+    const file = trustedKeysFile(root, opts);
+    if (!existsSync(file)) return out;
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.keys) ? parsed.keys : [];
+    for (const item of list) if (typeof item === 'string' && item.trim()) out.add(item.trim());
+  } catch { /* unreadable trust store is empty and fails closed for non-empty stores */ }
+  return out;
+}
+
+function trustFingerprint(root: string, fingerprint: string, opts: Opts = {}): void {
+  if (!fingerprint) return;
+  const keys = readTrustedKeys(root, opts);
+  keys.add(fingerprint);
+  const file = trustedKeysFile(root, opts);
+  mkdirSync(join(root, opts.journalDir || '.thaum'), { recursive: true });
+  const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify({ keys: [...keys].sort() }, null, 2)}\n`, { mode: 0o600 });
+  renameSync(tmp, file);
+}
 
 export function learningRules(root: string, opts: Opts = {}, now = Date.now()): Array<{ entry: LearningEntry; value: LearningRuleValue }> {
   return activeLearning(root, 'rule', opts, now)
@@ -43,6 +88,7 @@ export function evaluateLearningRules(root: string | null | undefined, context: 
   }
   const patch: Record<string, unknown> = {};
   const matched: string[] = [];
+  const invalid: string[] = [];
   for (const { entry, value } of rules) {
     const conditions = Object.entries(value.when || {});
     if (!conditions.length || conditions.some(([k]) => !RULE_WHEN_KEYS.has(k))) continue;
@@ -51,13 +97,20 @@ export function evaluateLearningRules(root: string | null | undefined, context: 
       return want === '*' || got === String(want).toLowerCase();
     });
     if (!ok) continue;
-    matched.push(String(entry.id));
+    let applied = false;
     for (const [k, v] of Object.entries(value.then || {})) {
-      // Only a small safe vocabulary may change runtime options.
-      if (['preflightRead', 'verify', 'fuzzy', 'maxContext', 'keepTrailingWs'].includes(k)) patch[k] = v;
+      // Only a small safe vocabulary may change runtime options, with exact types.
+      const problem = invalidRuleAction(k, v);
+      if (problem) { invalid.push(`${entry.id}: ${problem}`); continue; }
+      patch[k] = v;
+      applied = true;
     }
+    if (applied) matched.push(String(entry.id));
   }
-  return { patch, matched };
+  return {
+    patch, matched,
+    ...(invalid.length ? { error: `ignored invalid learned rule action(s): ${invalid.join('; ')}` } : {}),
+  };
 }
 
 export function recordLearningRule(
@@ -73,7 +126,8 @@ export function recordLearningRule(
   }
   const then: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(input.then || {})) {
-    if (!['preflightRead', 'verify', 'fuzzy', 'maxContext', 'keepTrailingWs'].includes(k)) throw new Error(`unsupported rule action: ${k}`);
+    const problem = invalidRuleAction(k, v);
+    if (problem) throw new Error(problem);
     then[k] = v;
   }
   const id = input.when && Object.keys(when).length
@@ -198,6 +252,7 @@ export function exportLearningBundle(root: string, opts: Opts = {}, now = Date.n
     chainHead: rows.length ? rows[rows.length - 1]!.hash : null,
   };
   const key = bundleKey(root, opts);
+  try { trustFingerprint(root, key.fingerprint, opts); } catch { /* trust store write is best effort at export */ }
   const signature = sign(null, Buffer.from(bundlePayload(base)), createPrivateKey(key.privateKey)).toString('base64');
   return { ...base, publicKey: key.publicKey, fingerprint: key.fingerprint, signature };
 }
@@ -229,17 +284,46 @@ export function importLearningBundle(root: string, bundle: unknown, opts: Opts =
   }
   try {
     const publicKey = createPublicKey(b.publicKey);
+    const derivedFingerprint = createHash('sha256').update(String(b.publicKey)).digest('hex').slice(0, 16);
+    if (typeof b.fingerprint !== 'string' || b.fingerprint !== derivedFingerprint) {
+      out.errors.push('bundle fingerprint does not match its public key');
+      return out;
+    }
     const okSig = verify(null, Buffer.from(bundlePayload(b)), publicKey, Buffer.from(b.signature, 'base64'));
     if (!okSig) { out.errors.push('bundle signature does not verify'); return out; }
+    const trusted = readTrustedKeys(root, opts);
+    const explicit = (opts as unknown as { trustedKeys?: unknown }).trustedKeys;
+    const explicitList = Array.isArray(explicit) ? explicit.map(String) : [];
+    if (!trusted.has(derivedFingerprint) && !explicitList.includes(derivedFingerprint)) {
+      if (trusted.size === 0 && explicitList.length === 0) {
+        trustFingerprint(root, derivedFingerprint, opts);
+      } else {
+        out.errors.push(`bundle key ${derivedFingerprint} is not trusted; add it explicitly before importing`);
+        return out;
+      }
+    }
     out.verified = true;
-    out.fingerprint = createHash('sha256').update(String(b.publicKey)).digest('hex').slice(0, 16);
+    out.fingerprint = derivedFingerprint;
   } catch (err) {
     out.errors.push(`bundle signature check failed: ${(err as Error).message}`);
     return out;
   }
-  if (b.entries.some((e) => !e || typeof e.collection !== 'string' || typeof e.id !== 'string' || looksSecret(e.value))) {
-    out.errors.push('bundle entry is malformed or looks like captured secret material');
-    return out;
+  for (const entry of b.entries) {
+    if (!entry || typeof entry.collection !== 'string' || typeof entry.id !== 'string' || looksSecret(entry.value)) {
+      out.errors.push('bundle entry is malformed or looks like captured secret material');
+      return out;
+    }
+    if (entry.collection === 'rule') {
+      const val = entry.value as { when?: unknown; then?: unknown } | null;
+      if (!val || typeof val !== 'object' || typeof val.then !== 'object' || !val.then || Array.isArray(val.then)) {
+        out.errors.push(`bundle rule ${entry.id} has invalid then object`);
+        return out;
+      }
+      for (const [k, v] of Object.entries(val.then as Record<string, unknown>)) {
+        const problem = invalidRuleAction(k, v);
+        if (problem) { out.errors.push(`bundle rule ${entry.id}: ${problem}`); return out; }
+      }
+    }
   }
   // Compute all imported rows in one hash-chain preview and land them as a
   // normal journaled file transaction (actor learn-import, parents bundle head).

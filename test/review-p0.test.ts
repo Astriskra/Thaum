@@ -52,8 +52,8 @@ test('P0-3: combine normalizes by this combination K only, not cumulative input 
   assert.equal(frac(belief(combined.mass, 'p1')), '3/4');
   assert.equal(frac(vacuity(combined.mass)), '1/4');
   const decision = decide(combined.mass, { minBelief: rat(1n, 2n), maxConflict: rat(1n, 4n) });
-  assert.equal(decision.claim.status, 'unknown');
-  assert.equal(decision.top, null, 'a refused decision never exposes a top placement');
+  assert.equal(decision.claim.status, 'proven', 'diagnostic cumulative conflict does not veto a clean last combination');
+  assert.equal(decision.top, 'p1', 'a proven decision exposes its top placement');
   assert.equal(decision.candidate, 'p1');
   assert.equal(frac(decision.conflict), '1/1');
   assert.equal(frac(decision.lastConflict!), '0/1');

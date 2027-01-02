@@ -7,7 +7,7 @@
 
 import { createHash } from 'node:crypto';
 
-export const CANONICAL_VERSION = 'canon-v1';
+export const CANONICAL_VERSION = 'canon-v2';
 
 export function canonicalJson(value: unknown): string {
   if (value === null || value === undefined) return 'null';
@@ -17,7 +17,15 @@ export function canonicalJson(value: unknown): string {
     return Number.isFinite(n) ? JSON.stringify(n) : JSON.stringify(`\u0000nonfinite:${String(n)}`);
   }
   if (t === 'bigint') return JSON.stringify(`\u0000bigint:${String(value)}`);
-  if (t === 'boolean' || t === 'string') return JSON.stringify(value);
+  if (t === 'boolean' || t === 'string') {
+    if (t === 'string') {
+      const s = value as string;
+      // Reserve the NUL prefix for tagged special values; escape user strings
+      // that start with NUL so they can never collide with bigint/nonfinite tags.
+      return JSON.stringify(s.charAt(0) === '\u0000' ? `\u0000s${s}` : s);
+    }
+    return JSON.stringify(value);
+  }
   if (t === 'function' || t === 'symbol') return 'null';
   if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v)).join(',')}]`;
   const obj = value as Record<string, unknown>;

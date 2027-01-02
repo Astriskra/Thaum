@@ -14,7 +14,7 @@
 
 import {
   readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, renameSync,
-  chmodSync, realpathSync, unlinkSync, linkSync, lstatSync, openSync, fsyncSync, closeSync,
+  chmodSync, realpathSync, unlinkSync, linkSync, lstatSync, openSync, fsyncSync, closeSync, readSync,
   readlinkSync, symlinkSync, statSync, appendFileSync,
 } from 'node:fs';
 import { resolve, dirname, relative, isAbsolute, basename, join, sep } from 'node:path';
@@ -99,37 +99,12 @@ export class TxnPhaseMachine {
     }
     this.phase = to;
     this.trail.push(to);
-    const scoped = globalThis as unknown as { __thaumTxnTrail?: string[] };
-    if (Array.isArray(scoped.__thaumTxnTrail)) scoped.__thaumTxnTrail.push(to);
   }
 }
 
 /** Snapshot the canonical pre-image of a FileState. */
 function beforeImageOf(st: FileState): FileImage {
-  if (st.isSymlink) {
-    return {
-      kind: 'symlink',
-      abs: st.abs,
-      target: st.originalSymlink ?? st.symlinkTarget ?? '',
-      bytes: st.original,
-      mode: st.mode,
-      dangling: st.dangling,
-    };
-  }
-  if (st.original != null || st.originalKind === 'file') {
-    return {
-      kind: 'file',
-      abs: st.abs,
-      bytes: st.original,
-      text: st.original != null ? st.text : null,
-      mode: st.originalMode,
-      bom: st.bom,
-      eol: st.eol,
-      binary: st.binary,
-      invalidUtf8: st.invalidUtf8,
-    };
-  }
-  return { kind: 'absent', abs: st.abs };
+  return st.before;
 }
 
 /** Snapshot the intended post-image (null nextBuf means delete/absent). */
@@ -187,6 +162,32 @@ export function preImageHash(original: Buffer | null): string | null {
   return original ? sha1(original) : null;
 }
 
+function isMissingPathError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+/** Remove a file/symlink; absent is a no-op, but directories and real errors throw. */
+function removePathStrict(abs: string): boolean {
+  let ls;
+  try { ls = lstatSync(abs); } catch (err) { if (isMissingPathError(err)) return false; throw err; }
+  if (ls.isDirectory()) throw new Error('path is a directory; refusing to remove it as a file');
+  rmSync(abs, { force: true });
+  return true;
+}
+
+function wasDeletedByJournal(root: string, relPath: string): boolean {
+  try {
+    const entries = readJournal(root).entries;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const row = entries[i] as Record<string, unknown> | undefined;
+      if (!row || row.path !== relPath) continue;
+      return row.after == null && row.op === 'delete';
+    }
+  } catch { /* unreadable journal is handled by the normal validation path */ }
+  return false;
+}
+
 /**
  * Put already-committed files back to the pre-image they were planned against,
  * newest first. Returns the paths that could not be restored.
@@ -213,12 +214,12 @@ export function restorePreImages(
         if (!row.original) throw new Error('file pre-image missing bytes');
         try {
           if (lstatSync(row.abs).isSymbolicLink()) rmSync(row.abs, { force: true });
-        } catch { /* absent */ }
+        } catch (err) { if (!isMissingPathError(err)) throw err; }
         writeAtomic(row.abs, row.original, row.mode ?? null);
       } else if (kind === 'absent') {
-        try { lstatSync(row.abs); rmSync(row.abs, { force: true }); } catch { /* absent */ }
+        removePathStrict(row.abs);
       } else if (kind === 'symlink' && typeof row.beforeSymlink === 'string' && row.beforeSymlink.length > 0) {
-        try { lstatSync(row.abs); rmSync(row.abs, { force: true }); } catch { /* absent */ }
+        removePathStrict(row.abs);
         mkdirSync(dirname(row.abs) || '.', { recursive: true });
         symlinkSync(row.beforeSymlink, row.abs);
         if (row.original) {
@@ -228,7 +229,7 @@ export function restorePreImages(
           writeAtomic(targetAbs, row.original, row.mode ?? null);
         }
       } else if (typeof row.beforeSymlink === 'string' && row.beforeSymlink.length > 0) {
-        try { lstatSync(row.abs); rmSync(row.abs, { force: true }); } catch { /* absent */ }
+        removePathStrict(row.abs);
         mkdirSync(dirname(row.abs) || '.', { recursive: true });
         symlinkSync(row.beforeSymlink, row.abs);
         if (row.original) {
@@ -240,10 +241,10 @@ export function restorePreImages(
       } else if (row.original) {
         try {
           if (lstatSync(row.abs).isSymbolicLink()) rmSync(row.abs, { force: true });
-        } catch { /* absent */ }
+        } catch (err) { if (!isMissingPathError(err)) throw err; }
         writeAtomic(row.abs, row.original, row.mode ?? null);
       } else {
-        try { lstatSync(row.abs); rmSync(row.abs, { force: true }); } catch { /* absent */ }
+        removePathStrict(row.abs);
       }
     } catch {
       failed.push(row.rel);
@@ -460,15 +461,49 @@ export interface ReadText {
   invalidUtf8?: boolean;
 }
 
-function detectEol(text: string): string {
+export type EolKind = 'lf' | 'crlf' | 'cr';
+export interface EolProfile {
+  kind: EolKind;
+  separator: '\n' | '\r\n' | '\r';
+}
+
+export function detectEolProfile(text: string): EolProfile {
   let crlf = 0;
   let lf = 0;
+  let cr = 0;
   for (let i = 0; i < text.length; i += 1) {
-    if (text.charCodeAt(i) !== 10) continue;
-    if (i > 0 && text.charCodeAt(i - 1) === 13) crlf += 1;
-    else lf += 1;
+    const c = text.charCodeAt(i);
+    if (c === 10) {
+      if (i > 0 && text.charCodeAt(i - 1) === 13) crlf += 1;
+      else lf += 1;
+    } else if (c === 13 && text.charCodeAt(i + 1) !== 10) {
+      cr += 1;
+    }
   }
-  return crlf > 0 && crlf >= lf ? '\r\n' : '\n';
+  if (cr > 0 && cr >= lf && cr > crlf) return { kind: 'cr', separator: '\r' };
+  if (crlf > 0 && crlf >= lf) return { kind: 'crlf', separator: '\r\n' };
+  return { kind: 'lf', separator: '\n' };
+}
+
+export function eolProfileOf(eol: string): EolProfile {
+  if (eol === '\r') return { kind: 'cr', separator: '\r' };
+  if (eol === '\r\n') return { kind: 'crlf', separator: '\r\n' };
+  return { kind: 'lf', separator: '\n' };
+}
+
+function detectEol(text: string): string {
+  return detectEolProfile(text).separator;
+}
+
+/** One read path: decode, classify EOL, and normalize through the profile chain. */
+export function normalizeTextForProfile(text: string, profile: EolProfile): string {
+  if (profile.kind === 'lf') return text;
+  if (profile.kind === 'crlf') return text.replace(/\r?\n/g, '\n');
+  return text.replace(/\r\n?/g, '\n');
+}
+
+export function denormalizeTextForProfile(text: string, profile: EolProfile): string {
+  return profile.kind === 'lf' ? text : text.replace(/\n/g, profile.separator);
 }
 
 function readTextFile(abs: string): ReadText {
@@ -482,11 +517,14 @@ function readTextFile(abs: string): ReadText {
   }
   const bom = decoded.charCodeAt(0) === 0xfeff;
   const text = bom ? decoded.slice(1) : decoded;
-  return { binary: false, buf, text: text.replace(/\r\n?/g, '\n'), bom, eol: detectEol(text) };
+  const profile = detectEolProfile(text);
+  const normalized = normalizeTextForProfile(text, profile);
+  return { binary: false, buf, text: normalized, bom, eol: profile.separator };
 }
 
 function encodeText(text: unknown, { bom = false, eol = '\n' }: { bom?: boolean; eol?: string } = {}): string {
-  return `${bom ? '\uFEFF' : ''}${String(text).replace(/\n/g, eol)}`;
+  const profile = eolProfileOf(eol);
+  return `${bom ? '\uFEFF' : ''}${denormalizeTextForProfile(String(text), profile)}`;
 }
 
 /** Canonical LF text for write/add content; every consumer uses this boundary. */
@@ -677,9 +715,50 @@ function appendTxnState(root: string, txn: string, state: TxnState): void {
   }
 }
 
+/**
+ * Recovery decision implied by the durable sidecar state. A begun transaction
+ * may be rolled back or rolled forward; committed is never touched; aborted is
+ * skipped; legacy rows with no sidecar state are committed by default.
+ */
+export type TxnRecoveryDecision = 'already-committed' | 'aborted' | 'rollback-or-rollforward' | 'unknown';
+
+export function txnRecoveryDecision(state: TxnState | undefined): TxnRecoveryDecision {
+  if (state === 'committed' || state === undefined) return 'already-committed';
+  if (state === 'aborted') return 'aborted';
+  return 'rollback-or-rollforward';
+}
+
+/**
+ * Explicit transaction protocol owner: one checked phase machine plus the
+ * durable sidecar state. Callers transition the phase and record durable state
+ * through this object so the in-memory and on-disk lifecycles cannot diverge.
+ */
+export class TxnProtocol {
+  readonly phase: TxnPhaseMachine;
+  private durableState: TxnState | undefined;
+
+  constructor(readonly root: string, readonly txn: string) {
+    this.phase = new TxnPhaseMachine();
+    this.durableState = readTxnStates(root).get(txn);
+  }
+
+  transition(to: TxnPhase): void {
+    this.phase.transition(to);
+  }
+
+  record(state: TxnState): void {
+    if (this.durableState === state) return;
+    appendTxnState(this.root, this.txn, state);
+    this.durableState = state;
+  }
+
+  recoveryDecision(): TxnRecoveryDecision {
+    return txnRecoveryDecision(this.durableState);
+  }
+}
+
 /** Last recorded lifecycle state per transaction (legacy journals have none). */
-export function readTxnStates(root: string): Map<string, TxnState> {
-  const out = new Map<string, TxnState>();
+export function readTxnStates(root: string): Map<string, TxnState> {  const out = new Map<string, TxnState>();
   try {
     const raw = readFileSync(txnStateFile(root), 'utf8');
     for (const line of raw.split('\n')) {
@@ -1315,7 +1394,12 @@ export function recoverLast(root: string, opts: Opts = {}): {
         continue;
       }
       if (beforeKind === 'absent') {
-        try { lstatSync(abs); rmSync(abs, { force: true }); results.push({ path: e.path, action: 'removed', beforeKind }); } catch { /* absent */ }
+        try {
+          removePathStrict(abs);
+          results.push({ path: e.path, action: 'removed', beforeKind });
+        } catch (err) {
+          errors.push(`cannot remove ${e.path}: ${(err as Error).message}`);
+        }
         continue;
       }
 
@@ -1509,6 +1593,14 @@ interface LockLease {
   legacy?: boolean;
 }
 
+function bootIdsConflict(owner: string | null | undefined, current: string | null | undefined): boolean {
+  if (!owner || !current || owner === current) return false;
+  const a = /^uptime:(\d+)$/.exec(owner);
+  const b = /^uptime:(\d+)$/.exec(current);
+  if (a && b) return Math.abs(Number(a[1]) - Number(b[1])) > 2;
+  return true;
+}
+
 /** Boot identity where the OS exposes one (Linux boot_id; otherwise a stable
  * boot-epoch bucket derived from OS uptime). */
 export function currentBootId(): string | null {
@@ -1603,7 +1695,7 @@ function withLock<T>(root: string, fn: () => T): T {
         }
         if (alive && leaseRow && !leaseRow.legacy) {
           const boot = currentBootId();
-          if (leaseRow.bootId && boot && leaseRow.bootId !== boot) {
+          if (bootIdsConflict(leaseRow.bootId, boot)) {
             alive = false;
           } else if (leaseRow.startTime) {
             const actualStart = processStartTime(pid);
@@ -1724,10 +1816,29 @@ function idemSigPath(root: string): string {
 
 function readIdemSignatures(root: string): Array<{ idem: string; txn?: string; bands: string[] }> {
   const out: Array<{ idem: string; txn?: string; bands: string[] }> = [];
+  const file = idemSigPath(root);
   try {
-    const raw = readFileSync(idemSigPath(root), 'utf8');
-    for (const line of raw.split('\n')) {
-      if (!line.trim()) continue;
+    const st = statSync(file);
+    if (!st.isFile() || st.size === 0) return out;
+    const tailBytes = 256 * 1024;
+    const start = Math.max(0, st.size - tailBytes);
+    let raw: string;
+    if (start === 0) {
+      raw = readFileSync(file, 'utf8');
+    } else {
+      const fd = openSync(file, 'r');
+      try {
+        const buf = Buffer.allocUnsafe(st.size - start);
+        const n = readSync(fd, buf, 0, buf.length, start);
+        raw = buf.toString('utf8', 0, n);
+      } finally {
+        closeSync(fd);
+      }
+      const firstNewline = raw.indexOf('\n');
+      if (firstNewline >= 0) raw = raw.slice(firstNewline + 1);
+    }
+    const lines = raw.split('\n').filter((line) => line.trim());
+    for (const line of lines.slice(-512)) {
       try {
         const row = JSON.parse(line);
         if (row && typeof row.idem === 'string' && Array.isArray(row.bands)) {
@@ -1776,26 +1887,136 @@ function findNearDuplicate(
   return best ? [best] : undefined;
 }
 
-interface FileState {
-  abs: string;
-  original: Buffer | null;
-  binary: boolean;
-  invalidUtf8: boolean;
-  text: string | null;
-  bom: boolean;
-  eol: string;
-  deleted: boolean;
-  mode: number | null;
-  originalMode: number | null;
-  isSymlink: boolean;
-  symlinkTarget?: string;
-  /** The link target before this transaction touched the path, if it was a link. */
-  originalSymlink?: string;
-  /** What occupied the path before this transaction; authoritative for v2 recovery. */
-  originalKind: JournalBeforeKind;
-  dangling: boolean;
-  /** Set once a staged temp file exists for this path. */
-  tmp?: string;
+/** Explicit intended change for one path (the only mutable part of FileState). */
+export type PendingChange =
+  | { kind: 'unchanged' }
+  | { kind: 'write'; text: string }
+  | { kind: 'chmod'; mode: number }
+  | { kind: 'delete' }
+  | { kind: 'symlink'; target: string };
+
+/** Write a text change or access to the immutable before-image. */
+export function fileStateAfterImage(st: FileState, nextBuf: Buffer | null, symlinkTarget?: string): FileImage {
+  return afterImageOf(st, nextBuf, symlinkTarget);
+}
+
+/**
+ * Explicit per-path lifecycle state: an immutable before-image plus one
+ * discriminated pending change. Legacy field accessors project onto those two
+ * sources so planning, journaling and rollback cannot disagree about the prior
+ * state or the intended post-state.
+ */
+export class FileState {
+  readonly abs: string;
+  readonly before: FileImage;
+  private pendingChange: PendingChange = { kind: 'unchanged' };
+  private currentText: string | null;
+  private currentMode: number | null;
+  private currentBom: boolean;
+  private currentEol: string;
+  private currentSymlink: string | undefined;
+  private currentSymlinkFlag: boolean;
+  private currentDangling: boolean;
+  private stagedTmp: string | undefined;
+
+  constructor(
+    abs: string,
+    before: FileImage,
+    init: { text?: string | null; mode?: number | null; bom?: boolean; eol?: string; symlinkTarget?: string; dangling?: boolean } = {},
+  ) {
+    this.abs = abs;
+    this.before = before;
+    this.currentText = init.text !== undefined ? init.text : (before.kind === 'file' ? before.text : null);
+    this.currentMode = init.mode !== undefined ? init.mode : (before.kind === 'absent' ? null : before.mode);
+    this.currentBom = init.bom !== undefined ? init.bom : (before.kind === 'file' ? before.bom : false);
+    this.currentEol = init.eol !== undefined ? init.eol : (before.kind === 'file' ? before.eol : '\n');
+    this.currentSymlink = init.symlinkTarget !== undefined
+      ? init.symlinkTarget
+      : (before.kind === 'symlink' ? before.target : undefined);
+    this.currentSymlinkFlag = before.kind === 'symlink';
+    this.currentDangling = init.dangling !== undefined ? init.dangling : (before.kind === 'symlink' ? before.dangling : false);
+  }
+
+  static absent(abs: string): FileState {
+    return new FileState(abs, { kind: 'absent', abs });
+  }
+
+  get original(): Buffer | null {
+    return this.before.kind === 'file' || this.before.kind === 'symlink' ? this.before.bytes : null;
+  }
+  get originalKind(): JournalBeforeKind { return this.before.kind; }
+  get originalMode(): number | null { return this.before.kind === 'absent' ? null : this.before.mode; }
+  get originalSymlink(): string | undefined { return this.before.kind === 'symlink' ? this.before.target : undefined; }
+  get binary(): boolean { return this.before.kind === 'file' ? this.before.binary : false; }
+  get invalidUtf8(): boolean { return this.before.kind === 'file' ? this.before.invalidUtf8 : false; }
+  get text(): string | null { return this.currentText; }
+  set text(value: string | null) { this.currentText = value; }
+  get bom(): boolean { return this.currentBom; }
+  set bom(value: boolean) { this.currentBom = value; }
+  get eol(): string { return this.currentEol; }
+  set eol(value: string) { this.currentEol = value; }
+  get deleted(): boolean { return this.pendingChange.kind === 'delete'; }
+  get mode(): number | null { return this.currentMode; }
+  set mode(value: number | null) { this.currentMode = value; }
+  get isSymlink(): boolean { return this.currentSymlinkFlag; }
+  set isSymlink(value: boolean) {
+    this.currentSymlinkFlag = value;
+    if (!value) this.currentSymlink = undefined;
+  }
+  get symlinkTarget(): string | undefined { return this.currentSymlink; }
+  set symlinkTarget(value: string | undefined) { this.currentSymlink = value; }
+  get dangling(): boolean { return this.currentDangling; }
+  set dangling(value: boolean) { this.currentDangling = value; }
+  get tmp(): string | undefined { return this.stagedTmp; }
+  set tmp(value: string | undefined) { this.stagedTmp = value; }
+  get pending(): PendingChange { return this.pendingChange; }
+
+  applyWrite(text: string, mode: number | null = null): void {
+    this.pendingChange = { kind: 'write', text };
+    this.currentText = text;
+    this.currentSymlinkFlag = false;
+    this.currentSymlink = undefined;
+    this.currentDangling = false;
+    if (mode != null) this.currentMode = mode;
+  }
+
+  applyUpdate(text: string): void {
+    this.pendingChange = { kind: 'write', text };
+    this.currentText = text;
+  }
+
+  applyDelete(): void {
+    this.pendingChange = { kind: 'delete' };
+    this.currentText = null;
+  }
+
+  applyChmod(mode: number): void {
+    this.currentMode = mode;
+    if (this.pendingChange.kind === 'unchanged') this.pendingChange = { kind: 'chmod', mode };
+  }
+
+  applyCopyFrom(from: FileState): void {
+    if (from.isSymlink) {
+      const target = from.symlinkTarget ?? from.originalSymlink ?? '';
+      this.currentSymlinkFlag = true;
+      this.currentSymlink = target;
+      this.currentText = null;
+      this.currentDangling = false;
+      this.currentBom = false;
+      this.currentEol = '\n';
+      this.currentMode = from.mode;
+      this.pendingChange = { kind: 'symlink', target };
+    } else {
+      this.currentSymlinkFlag = false;
+      this.currentSymlink = undefined;
+      this.currentText = from.text;
+      this.currentDangling = false;
+      this.currentBom = from.bom;
+      this.currentEol = from.eol;
+      this.currentMode = from.mode;
+      this.pendingChange = { kind: 'write', text: from.text ?? '' };
+    }
+  }
 }
 
 export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult {
@@ -1827,11 +2048,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOENT' || code === 'ENOTDIR') {
-        const absent: FileState = {
-          abs, original: null, binary: false, invalidUtf8: false, text: null,
-          bom: false, eol: '\n', deleted: false, mode: null, originalMode: null,
-          isSymlink: false, dangling: false, originalKind: 'absent',
-        };
+        const absent = FileState.absent(abs);
         state.set(abs, absent);
         return absent;
       }
@@ -1873,22 +2090,24 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     }
     const modePath = isSymlink && !dangling ? resolveWriteTarget(abs) : abs;
     const mode = statModeOf(modePath);
-    const st: FileState = {
-      abs,
-      original: read?.buf ?? null,
-      binary: read?.binary === true,
-      invalidUtf8: read?.invalidUtf8 === true,
+    const before: FileImage = isSymlink
+      ? {
+        kind: 'symlink', abs, target: symlinkTarget ?? '',
+        bytes: read?.buf ?? null, mode, dangling,
+      }
+      : {
+        kind: 'file', abs, bytes: read?.buf ?? null, text: read?.text ?? null,
+        mode, bom: read?.bom ?? false, eol: read?.eol ?? '\n',
+        binary: read?.binary === true, invalidUtf8: read?.invalidUtf8 === true,
+      };
+    const st = new FileState(abs, before, {
       text: read?.text ?? null,
+      mode,
       bom: read?.bom ?? false,
       eol: read?.eol ?? '\n',
-      deleted: false,
-      mode,
-      originalMode: mode,
-      isSymlink,
-      originalKind: isSymlink ? 'symlink' : 'file',
-      ...(symlinkTarget !== undefined ? { symlinkTarget, originalSymlink: symlinkTarget } : {}),
+      ...(symlinkTarget !== undefined ? { symlinkTarget } : {}),
       dangling,
-    };
+    });
     state.set(abs, st);
     return st;
   };
@@ -1906,20 +2125,30 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     r.action !== 'already-applied' && r.action !== 'would-edit' && r.action !== 'excluded' && r.action !== 'unchanged'
   )).length;
   const blocked = (list: ApplyConflict[], planned = plannedCount()): ApplyResult => {
-    const errorsOut = list.map((c) => c.reason === 'unreadable'
+    const conflictErrors = list.map((c) => c.reason === 'unreadable'
       ? `cannot read ${c.path}: ${c.unreadable || 'unreadable'}; nothing was written`
       : `CONFLICT ${c.path}: expected ${c.expected}, found ${c.actual ?? '(absent)'}; nothing was written`);
+    const errorsOut = [...new Set([...errors, ...conflictErrors])];
+    const planningFailures = structuredFailures(errors);
+    const conflictFailures = list.map((c, i) => ({
+      path: canonicalRelPath(c.path),
+      code: c.reason === 'unreadable' ? 'unreadable' as const : (c.reason === 'changed-since-plan' ? 'stale-plan' as const : 'conflict' as const),
+      detail: conflictErrors[i]!,
+    }));
+    const seen = new Set<string>();
+    const failures = [...planningFailures, ...conflictFailures].filter((f) => {
+      const key = `${f.code}\u0000${f.path}\u0000${f.detail}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
     return {
       applied: NO_LANDED,
       planned,
       dryRun,
       results: [...results],
       errors: errorsOut,
-      failures: list.map((c, i) => ({
-        path: canonicalRelPath(c.path),
-        code: c.reason === 'unreadable' ? 'unreadable' : (c.reason === 'changed-since-plan' ? 'stale-plan' : 'conflict'),
-        detail: errorsOut[i]!,
-      })),
+      failures,
       blocked: true,
       conflicts: list,
     };
@@ -2040,21 +2269,23 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       if (st.dangling) { errors.push(`${op.path} is a dangling symlink; refusing to write`); continue; }
       if (st.binary) { errors.push(`${op.path} is a binary file; refusing to write`); continue; }
       if (op.kind === 'add' && (st.original != null || st.isSymlink) && !force) {
+        const wanted = Buffer.from(encodeText(canonicalContent(op.content), { bom: st.bom, eol: st.eol }), 'utf8');
+        if (!st.isSymlink && st.original != null && st.original.equals(wanted)) {
+          results.push({ kind: op.kind, path: op.path, action: 'already-applied' });
+          continue;
+        }
         errors.push(`${op.path} already exists; use force to overwrite an existing file`);
         continue;
       }
-      st.text = canonicalContent(op.content);
-      if (st.text.includes('\0')) {
-        errors.push(`${op.path}: content contains NUL; refusing to write a file this tool cannot re-read`);
+      const declared = modeNumber(op.mode);
+      const content = canonicalContent(op.content);
+      st.applyWrite(content, declared);
+      if (content.includes('\0')) {
+        errors.push(`${op.path}: content contains NUL; refusing to write a file this tool cannot read back`);
         continue;
       }
-      st.deleted = false;
-      st.isSymlink = false;
-      delete st.symlinkTarget;
-      const declared = modeNumber(op.mode);
-      if (declared != null) st.mode = declared;
       const modeChanged = st.mode != null && st.originalMode != null && st.mode !== st.originalMode;
-      const nextBuf = Buffer.from(encodeText(st.text, { bom: st.bom, eol: st.eol }), 'utf8');
+      const nextBuf = Buffer.from(encodeText(content, { bom: st.bom, eol: st.eol }), 'utf8');
       if (st.original != null && st.original.equals(nextBuf) && !modeChanged) {
         results.push({ kind: op.kind, path: op.path, action: 'unchanged' });
         continue;
@@ -2067,9 +2298,15 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     if (op.kind === 'delete') {
       const st = getState(abs);
       if (!st) continue;
-      if (st.original == null && !st.dangling && !st.isSymlink) { errors.push(`cannot delete ${op.path}: file does not exist`); continue; }
-      st.text = null;
-      st.deleted = true;
+      if (st.original == null && !st.dangling && !st.isSymlink) {
+        if (wasDeletedByJournal(rootAbs, relPath)) {
+          results.push({ kind: 'delete', path: op.path, action: 'already-applied' });
+          continue;
+        }
+        errors.push(`cannot delete ${op.path}: file does not exist`);
+        continue;
+      }
+      st.applyDelete();
       mark(st);
       results.push({ kind: 'delete', path: op.path, action: 'delete' });
       continue;
@@ -2089,29 +2326,8 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       if (!from || !to) continue;
       if (from.original == null && !from.dangling && !from.isSymlink) { errors.push(`cannot move ${primary}: file does not exist`); continue; }
       if ((to.original != null || to.dangling || to.isSymlink) && !force) { errors.push(`move target ${op.to} already exists; use force to overwrite`); continue; }
-      if (from.isSymlink) {
-        // Preserve the destination's pre-image (bytes, mode, old link target and
-        // kind) so schema v2 can restore it if this forced move is rolled back.
-        to.isSymlink = true;
-        to.symlinkTarget = from.symlinkTarget;
-        to.text = null;
-        to.deleted = false;
-        to.dangling = false;
-        to.bom = false;
-        to.eol = '\n';
-        to.mode = from.mode;
-      } else {
-        to.isSymlink = false;
-        delete to.symlinkTarget;
-        to.text = from.text;
-        to.deleted = false;
-        to.dangling = false;
-        to.bom = from.bom;
-        to.eol = from.eol;
-        to.mode = from.mode;
-      }
-      from.text = null;
-      from.deleted = true;
+      to.applyCopyFrom(from);
+      from.applyDelete();
       mark(from);
       mark(to);
       results.push({ kind: 'move', from: primary, to: op.to, action: 'rename' });
@@ -2136,7 +2352,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       let modeChanged = false;
       if (op.modeChange?.new) {
         const mode = modeNumber(op.modeChange.new);
-        if (mode != null && mode !== st.mode) { st.mode = mode; modeChanged = true; mark(st); }
+        if (mode != null && mode !== st.mode) { st.applyChmod(mode); modeChanged = true; mark(st); }
       }
       let journalBases: readonly string[] = [];
       try {
@@ -2176,7 +2392,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
         continue;
       }
       if (changed) {
-        st.text = text;
+        st.applyUpdate(text);
         mark(st);
         results.push({ kind: 'update', path: op.path, action: 'edit', hunks: changed, ...(modeChanged ? { modeChanged: true } : {}) });
       } else if (already && !results.some((r) => r.path === op.path && r.action === 'already-applied')) {
@@ -2267,7 +2483,8 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   let lockError: string | null = null;
   let postCommitVerification: { checked: number; mismatches: number } | null = null;
 
-  const txnPhase = new TxnPhaseMachine();
+  const txnProtocol = new TxnProtocol(rootAbs, txn);
+  const txnPhase = txnProtocol.phase;
   try {
     withLock(rootAbs, () => {
     txnPhase.transition('locked');
@@ -2377,7 +2594,7 @@ interface PlanRow {
     if (conflicts.length) { txnPhase.transition('aborted'); return; }
     txnPhase.transition('prepared');
     txnPhase.transition('begun');
-    appendTxnState(rootAbs, txn, 'begun');
+    txnProtocol.record('begun');
 
     // Phase 1: stage every new body next to its target. Nothing in the worktree
     // changes until all of them are staged, so a failure here (disk full, a
@@ -2414,9 +2631,10 @@ interface PlanRow {
       for (const p of plan) {
         if (p.tmp) { try { rmSync(p.tmp, { force: true }); } catch { /* temp already gone */ } }
       }
-      appendTxnState(rootAbs, txn, 'aborted');
+      try { txnProtocol.record('aborted'); } catch { /* best effort */ }
       txnPhase.transition('aborted');
-      throw err;
+      commitFailure = `staging failed: ${(err as Error).message}; nothing was left half-applied`;
+      return;
     }
     txnPhase.transition('staged');
 
@@ -2427,6 +2645,7 @@ interface PlanRow {
     // names a reader of the provenance looks for.
     const at = new Date().toISOString();
     let firstRow = true;
+    try {
     for (const p of plan) {
       const backup = p.st.original ? backupBuffer(rootAbs, p.st.original) : null;
       const afterSymlink = p.after.kind === 'symlink' ? p.after.target : undefined;
@@ -2480,6 +2699,15 @@ interface PlanRow {
     // names, so a crash between the two only costs a fallback scan.
     recordIdem(rootAbs, String(idem), txn);
     recordIdemSignature(rootAbs, String(idem), txn, idemBands);
+    } catch (err) {
+      for (const p of plan) {
+        if (p.tmp) { try { rmSync(p.tmp, { force: true }); } catch { /* temp already gone */ } }
+      }
+      try { txnProtocol.record('aborted'); } catch { /* best effort */ }
+      txnPhase.transition('aborted');
+      commitFailure = `journal write failed: ${(err as Error).message}`;
+      return;
+    }
     txnPhase.transition('journaled');
     txnPhase.transition('committing');
     // The moves themselves are all-or-nothing: if one fails, the ones already
@@ -2540,7 +2768,7 @@ interface PlanRow {
         }
       }
       postCommitVerification = { checked, mismatches: 0 };
-      appendTxnState(rootAbs, txn, 'committed');
+      txnProtocol.record('committed');
       txnPhase.transition('committed');
     } catch (err) {
       if (txnPhase.phase === 'committing' || txnPhase.phase === 'verifying') txnPhase.transition('rolling-back');
@@ -2558,7 +2786,7 @@ interface PlanRow {
         if (p.tmp && !committed.includes(p)) { try { rmSync(p.tmp, { force: true }); } catch { /* already gone */ } }
       }
       if (!unrestored.length) {
-        appendTxnState(rootAbs, txn, 'aborted');
+        txnProtocol.record('aborted');
         txnPhase.transition('aborted');
       } else {
         txnPhase.transition('failed');
@@ -2576,7 +2804,7 @@ interface PlanRow {
     if (/another apply is running|another apply may be running|apply lock in .* changed while checking staleness|could not acquire the apply lock/.test(message)) {
       throw err;
     }
-    lockError = message;
+    commitFailure = `apply failed: ${message}`;
   }
 
   if (replayed) return replayed;

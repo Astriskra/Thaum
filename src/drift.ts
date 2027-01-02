@@ -32,15 +32,36 @@ function tokens(text: string, path?: string): string[] {
   return out;
 }
 
+// Scratch buffer reused across calls. Safe only because this module is
+// synchronous; it grows geometrically and is capped at the 2000-token limit.
+let SCRATCH: Uint16Array = new Uint16Array(0);
+
+function lcsScratch(cells: number): Uint16Array {
+  if (SCRATCH.length < cells) {
+    let size = Math.max(4096, SCRATCH.length || 4096);
+    while (size < cells) size *= 2;
+    SCRATCH = new Uint16Array(size);
+  }
+  SCRATCH.fill(0, 0, cells);
+  return SCRATCH;
+}
+
 function lcsEdits(a: readonly string[], b: readonly string[]): DriftEdit[] {
   const n = a.length;
   const m = b.length;
-  const dp: Uint16Array[] = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  if (n === 0 || m === 0) {
+    return [
+      ...a.map((expected) => ({ kind: 'delete' as const, expected })),
+      ...b.map((actual) => ({ kind: 'insert' as const, actual })),
+    ];
+  }
+  const stride = m + 1;
+  const dp = lcsScratch((n + 1) * stride);
   for (let i = n - 1; i >= 0; i -= 1) {
     for (let j = m - 1; j >= 0; j -= 1) {
-      dp[i]![j] = a[i] === b[j]
-        ? dp[i + 1]![j + 1]! + 1
-        : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+      dp[i * stride + j] = a[i] === b[j]
+        ? dp[(i + 1) * stride + (j + 1)]! + 1
+        : Math.max(dp[(i + 1) * stride + j]!, dp[i * stride + (j + 1)]!);
     }
   }
   const edits: DriftEdit[] = [];
@@ -51,7 +72,7 @@ function lcsEdits(a: readonly string[], b: readonly string[]): DriftEdit[] {
       edits.push({ kind: 'equal', expected: a[i], actual: b[j] });
       i += 1;
       j += 1;
-    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+    } else if (dp[(i + 1) * stride + j]! >= dp[i * stride + (j + 1)]!) {
       edits.push({ kind: 'delete', expected: a[i] });
       i += 1;
     } else {
@@ -66,6 +87,9 @@ function lcsEdits(a: readonly string[], b: readonly string[]): DriftEdit[] {
 
 /** Explain token drift between the expected and actual region (bounded, deterministic). */
 export function explainDrift(expected: string, actual: string, path?: string, maxTokens = 2000): DriftReport {
+  if (expected === actual) {
+    return { ratio: 1, edits: [], summary: 'no token drift' };
+  }
   if (expected.length + actual.length > 200_000) {
     return { ratio: 0, edits: [], summary: 'drift too large to explain token-by-token' };
   }

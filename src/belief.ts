@@ -13,6 +13,7 @@ import {
   rat, addR, subR, mulR, divR, formatRational,
   type Rational,
 } from './posterior.js';
+import { cmpString } from './strings.js';
 import { proven, unknown, nonEmptyEvidence, type Claim, type EvidenceRef } from './claim.js';
 
 export const THETA = '\u0000Θ';
@@ -35,15 +36,19 @@ export interface Mass {
 export const ZERO = rat(0n, 1n);
 export const ONE = rat(1n, 1n);
 
-/** Sorted ids joined by an escaped private separator; Θ alone means "any placement". */
-export function keyOf(ids: readonly string[]): Key {
-  const clean = [...new Set(ids.map(String).filter((s) => s.length > 0))].sort();
-  return clean.length
-    ? `\u0001${clean.map((id) => id.replace(/\u0001/g, '\u0001\u0001')).join('\u0001')}`
-    : THETA;
+/** Interned focal set: one sorted string parse shared by all masses. */
+export interface InternedFocal {
+  readonly id: number;
+  readonly key: Key;
+  readonly ids: readonly string[];
+  readonly set: ReadonlySet<string>;
 }
 
-export function idsOf(key: Key): string[] {
+const FOCAL_REGISTRY_LIMIT = 8192;
+const focalByKey = new Map<Key, InternedFocal>();
+let nextFocalId = 1;
+
+function parseFocalIds(key: Key): string[] {
   if (key === THETA) return [];
   if (!key.startsWith('\u0001')) return key.split('\u0001').filter(Boolean);
   const body = key.slice(1);
@@ -60,8 +65,76 @@ export function idsOf(key: Key): string[] {
   return out.filter((id) => id.length > 0);
 }
 
+/** Intern a focal-set key to a stable integer id plus cached ids/set. */
+export function internFocal(key: Key): InternedFocal {
+  const hit = focalByKey.get(key);
+  if (hit) return hit;
+  const ids = Object.freeze(parseFocalIds(key).sort());
+  const focal: InternedFocal = {
+    id: nextFocalId++,
+    key,
+    ids,
+    set: new Set(ids),
+  };
+  if (focalByKey.size >= FOCAL_REGISTRY_LIMIT) {
+    const oldest = focalByKey.keys().next().value;
+    if (oldest !== undefined) focalByKey.delete(oldest);
+  }
+  focalByKey.set(key, focal);
+  return focal;
+}
+
+const THETA_FOCAL = internFocal(THETA);
+
+/** Sorted ids joined by an escaped private separator; Θ alone means "any placement". */
+export function keyOf(ids: readonly string[]): Key {
+  const clean = [...new Set(ids.map(String).filter((s) => s.length > 0))].sort();
+  return clean.length
+    ? `\u0001${clean.map((id) => id.replace(/\u0001/g, '\u0001\u0001')).join('\u0001')}`
+    : THETA;
+}
+
+export function idsOf(key: Key): string[] {
+  return [...internFocal(key).ids];
+}
+
 export function universal(key: Key): boolean {
   return key === THETA;
+}
+
+interface CompiledMass {
+  entries: Array<{ key: Key; focal: InternedFocal; mass: Rational }>;
+  byKey: Map<Key, Rational>;
+  byFocalId: Map<number, Rational>;
+  candidateIds: string[];
+  vacuity: Rational;
+}
+
+const compiledMassCache = new WeakMap<Mass, CompiledMass>();
+
+function compileMass(m: Mass): CompiledMass {
+  const cached = compiledMassCache.get(m);
+  if (cached) return cached;
+  const entries: Array<{ key: Key; focal: InternedFocal; mass: Rational }> = [];
+  const byKey = new Map<Key, Rational>();
+  const byFocalId = new Map<number, Rational>();
+  const ids = new Set<string>();
+  for (const [key, mass] of m.m) {
+    const focal = internFocal(key);
+    entries.push({ key, focal, mass });
+    byKey.set(key, mass);
+    byFocalId.set(focal.id, addR(byFocalId.get(focal.id) ?? ZERO, mass));
+    if (focal.id !== THETA_FOCAL.id) for (const id of focal.ids) ids.add(id);
+  }
+  const compiled: CompiledMass = {
+    entries,
+    byKey,
+    byFocalId,
+    candidateIds: [...ids].sort(),
+    vacuity: byKey.get(THETA) ?? byFocalId.get(THETA_FOCAL.id) ?? ZERO,
+  };
+  compiledMassCache.set(m, compiled);
+  return compiled;
 }
 
 /** No evidence at all: m(Θ) = 1. */
@@ -86,19 +159,24 @@ export function focused(ids: readonly string[], w: Rational = ONE, source?: stri
   };
 }
 
-function intersectKeys(a: Key, b: Key): Key | null {
-  if (a === THETA) return b;
-  if (b === THETA) return a;
-  if (a === b) return a;
-  const aset = new Set(idsOf(a));
-  const common = idsOf(b).filter((id) => aset.has(id));
-  return common.length ? keyOf(common) : null;
+function intersectFocals(a: InternedFocal, b: InternedFocal): InternedFocal | null {
+  if (a.id === THETA_FOCAL.id) return b;
+  if (b.id === THETA_FOCAL.id) return a;
+  if (a.id === b.id) return a;
+  const [small, large] = a.ids.length <= b.ids.length ? [a, b] : [b, a];
+  const common = small.ids.filter((id) => large.set.has(id));
+  return common.length ? internFocal(keyOf(common)) : null;
 }
 
 function normalizeMap(acc: Map<Key, Rational>): Map<Key, Rational> {
   let total = ZERO;
   for (const v of acc.values()) total = addR(total, v);
   if (total.num <= 0n) return new Map([[THETA, ONE]]);
+  if (total.num === total.den) {
+    const out = new Map<Key, Rational>();
+    for (const [k, v] of acc) if (v.num > 0n) out.set(k, v);
+    return out.size ? out : new Map([[THETA, ONE]]);
+  }
   const out = new Map<Key, Rational>();
   for (const [k, v] of acc) {
     if (v.num > 0n) out.set(k, divR(v, total));
@@ -114,15 +192,17 @@ function normalizeMap(acc: Map<Key, Rational>): Map<Key, Rational> {
 export function combine(a: Mass, b: Mass): { mass: Mass; conflict: Rational; pairwiseK: Rational } {
   const acc = new Map<Key, Rational>();
   let K = ZERO;
-  for (const [ka, ma] of a.m) {
-    if (ma.num <= 0n) continue;
-    for (const [kb, mb] of b.m) {
-      if (mb.num <= 0n) continue;
-      const p = mulR(ma, mb);
+  const ca = compileMass(a);
+  const cb = compileMass(b);
+  for (const ea of ca.entries) {
+    if (ea.mass.num <= 0n) continue;
+    for (const eb of cb.entries) {
+      if (eb.mass.num <= 0n) continue;
+      const p = mulR(ea.mass, eb.mass);
       if (p.num <= 0n) continue;
-      const inter = intersectKeys(ka, kb);
+      const inter = intersectFocals(ea.focal, eb.focal);
       if (inter === null) { K = addR(K, p); continue; }
-      acc.set(inter, addR(acc.get(inter) ?? ZERO, p));
+      acc.set(inter.key, addR(acc.get(inter.key) ?? ZERO, p));
     }
   }
   const cumulative = addR(addR(a.conflict, b.conflict), K);
@@ -158,28 +238,27 @@ export function combine(a: Mass, b: Mass): { mass: Mass; conflict: Rational; pai
 
 /** Belief in singleton `c`: mass assigned exactly to {c}. */
 export function belief(m: Mass, c: string): Rational {
-  return m.m.get(keyOf([c])) ?? m.m.get(c) ?? ZERO;
+  const compiled = compileMass(m);
+  return compiled.byKey.get(keyOf([c])) ?? compiled.byKey.get(c) ?? ZERO;
 }
 
 /** Plausibility in singleton `c`: all mass whose focal set contains c. */
 export function plausibility(m: Mass, c: string): Rational {
   let sum = ZERO;
-  for (const [key, value] of m.m) {
-    if (key === THETA || idsOf(key).includes(c)) sum = addR(sum, value);
+  for (const entry of compileMass(m).entries) {
+    if (entry.focal.id === THETA_FOCAL.id || entry.focal.set.has(c)) sum = addR(sum, entry.mass);
   }
   return sum;
 }
 
 /** Uncommitted mass m(Θ). */
 export function vacuity(m: Mass): Rational {
-  return m.m.get(THETA) ?? ZERO;
+  return compileMass(m).vacuity;
 }
 
 /** All candidate ids appearing in any focal set (never Θ itself). */
 export function candidateIds(m: Mass): string[] {
-  const set = new Set<string>();
-  for (const key of m.m.keys()) for (const id of idsOf(key)) set.add(id);
-  return [...set].sort();
+  return [...compileMass(m).candidateIds];
 }
 
 export interface DecisionOptions {
@@ -231,15 +310,31 @@ export function decide(m: Mass, o: DecisionOptions): Decision {
   const maxVacuity = checkOption('maxVacuity', o.maxVacuity ?? ONE);
   const cumulative = m.conflict;
   const lastConflict = m.lastConflict ?? cumulative;
-  const vac = vacuity(m);
-  const ids = candidateIds(m);
-  const candidates = ids.map((id) => ({ id, bel: belief(m, id), pl: plausibility(m, id) }))
+  const compiled = compileMass(m);
+  const vac = compiled.vacuity;
+  const ids = [...compiled.candidateIds];
+  const plById = new Map<string, Rational>();
+  const belById = new Map<string, Rational>();
+  let thetaMass = ZERO;
+  for (const entry of compiled.entries) {
+    if (entry.focal.id === THETA_FOCAL.id) { thetaMass = addR(thetaMass, entry.mass); continue; }
+    for (const id of entry.focal.ids) plById.set(id, addR(plById.get(id) ?? ZERO, entry.mass));
+    if (entry.focal.ids.length === 1) {
+      const id = entry.focal.ids[0]!;
+      belById.set(id, addR(belById.get(id) ?? ZERO, entry.mass));
+    }
+  }
+  const candidates = ids.map((id) => ({
+    id,
+    bel: belById.get(id) ?? ZERO,
+    pl: addR(plById.get(id) ?? ZERO, thetaMass),
+  }))
     .sort((a, b) => {
       const cmpPl = a.pl.num * b.pl.den - b.pl.num * a.pl.den;
       if (cmpPl !== 0n) return cmpPl > 0n ? -1 : 1;
       const cmpBel = a.bel.num * b.bel.den - b.bel.num * a.bel.den;
       if (cmpBel !== 0n) return cmpBel > 0n ? -1 : 1;
-      return a.id.localeCompare(b.id);
+      return cmpString(a.id, b.id);
     });
   const top = candidates[0] ?? null;
   const interval = top ? { bel: top.bel, pl: top.pl } : { bel: ZERO, pl: ZERO };
@@ -256,8 +351,9 @@ export function decide(m: Mass, o: DecisionOptions): Decision {
     ...(m.sources?.length ? { sources: m.sources } : {}),
     ...(m.warning ? { warning: m.warning } : {}),
   };
-  const conflictExceeded = cumulative.num * maxConflict.den > maxConflict.num * cumulative.den
-    || lastConflict.num * maxConflict.den > maxConflict.num * lastConflict.den;
+  // Only the last combination conflict is a normalized risk in [0,1].
+  // Cumulative conflict grows with chain length and is diagnostic only.
+  const conflictExceeded = lastConflict.num * maxConflict.den > maxConflict.num * lastConflict.den;
 
   if (vac.num * maxVacuity.den > maxVacuity.num * vac.den) {
     return {

@@ -134,7 +134,7 @@ export class ClassicalConditioning {
   /** Raw summed associative strength (R-W error term; may exceed [0,1]). */
   private sumV(compound: readonly string[], us: string): Rational {
     let total = ZERO;
-    for (const cs of compound) total = addR(total, this.associations.get(this.key(cs, us))?.strength ?? ZERO);
+    for (const cs of [...new Set(compound.filter(Boolean))]) total = addR(total, this.associations.get(this.key(cs, us))?.strength ?? ZERO);
     return total;
   }
 
@@ -155,7 +155,7 @@ export class ClassicalConditioning {
     const lambda = parseFraction(options.lambda, ONE);
     const n = trialCount(trials);
     if (n === 0) {
-      const prediction = this.sumV(compound, us);
+      const prediction = this.predict(compound, us);
       return {
         prediction, error: subR(lambda, prediction), delta: ZERO, strengths: {},
         explanation: `R-W 0 trials: no change (P=${fraction(prediction)} λ=${fraction(lambda)})`,
@@ -203,7 +203,7 @@ export class ClassicalConditioning {
     const beta = unitRate(options.beta, rat(1n, 2n), 'beta');
     const n = trialCount(trials);
     if (n === 0) {
-      const prediction = this.sumV(compound, us);
+      const prediction = this.predict(compound, us);
       return {
         prediction, error: subR(ZERO, prediction), delta: ZERO, strengths: {},
         explanation: `extinction 0 trials: no change (P=${fraction(prediction)})`,

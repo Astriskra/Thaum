@@ -26,12 +26,6 @@ function cleanCount(n: number | bigint): bigint {
   return BigInt(Math.max(0, Math.floor(n)));
 }
 
-function factorial(n: bigint): bigint {
-  let out = 1n;
-  for (let i = 2n; i <= n; i += 1n) out *= i;
-  return out;
-}
-
 /** Exact binomial coefficient C(n, k) with k clamped to [0, n]. */
 export function exactBinomial(n: number | bigint, k: number | bigint): bigint {
   const nn = cleanCount(n);
@@ -49,23 +43,42 @@ export function exactBinomial(n: number | bigint, k: number | bigint): bigint {
  * likelihood used to compare experts on the same observation sequence (the
  * count marginal likelihood is 1/(n+1)).
  */
-const BETA_BINOMIAL_MEMO = new Map<string, Rational>();
+const BETA_BINOMIAL_MEMO = new Map<string, { value: Rational; bytes: number }>();
 const BETA_BINOMIAL_MEMO_LIMIT = 4096;
+const BETA_BINOMIAL_MEMO_BYTES = 8 * 1024 * 1024;
+let betaMemoBytes = 0;
 
-export function betaBinomialMarginal(successes: number | bigint, failures: number | bigint): Rational {
+function bigintBytes(n: bigint): number {
+  const bits = n < 0n ? (-n).toString(2).length : n.toString(2).length;
+  return Math.ceil(bits / 8);
+}
+
+export function betaBinomialMarginal(successes: number | bigint, failures: number | bigint): Rational;
+export function betaBinomialMarginal(successes: number | bigint, failures: number | bigint): Rational | null;
+export function betaBinomialMarginal(successes: number | bigint, failures: number | bigint): Rational | null {
   const s = cleanCount(successes);
   const f = cleanCount(failures);
   const n = s + f;
-  if (n > 4000n) throw new Error('betaBinomialMarginal is bounded to 4000 observations');
+  if (n > 4000n) return null;
   const key = `${s}/${f}`;
   const hit = BETA_BINOMIAL_MEMO.get(key);
-  if (hit) return hit;
-  const value = rat(factorial(s) * factorial(f), factorial(n + 1n));
-  if (BETA_BINOMIAL_MEMO.size >= BETA_BINOMIAL_MEMO_LIMIT) {
-    const oldest = BETA_BINOMIAL_MEMO.keys().next().value;
-    if (oldest !== undefined) BETA_BINOMIAL_MEMO.delete(oldest);
+  if (hit) {
+    BETA_BINOMIAL_MEMO.delete(key);
+    BETA_BINOMIAL_MEMO.set(key, hit);
+    return hit.value;
   }
-  BETA_BINOMIAL_MEMO.set(key, value);
+  // s! f! / (n+1)! = 1 / ((n+1) * C(n, s)); dramatically smaller BigInts.
+  const value = rat(1n, (n + 1n) * exactBinomial(n, s));
+  const bytes = bigintBytes(value.num) + bigintBytes(value.den) + key.length * 2 + 64;
+  while (BETA_BINOMIAL_MEMO.size >= BETA_BINOMIAL_MEMO_LIMIT || betaMemoBytes + bytes > BETA_BINOMIAL_MEMO_BYTES) {
+    const oldest = BETA_BINOMIAL_MEMO.keys().next().value;
+    if (oldest === undefined) break;
+    const removed = BETA_BINOMIAL_MEMO.get(oldest);
+    if (removed) betaMemoBytes -= removed.bytes;
+    BETA_BINOMIAL_MEMO.delete(oldest);
+  }
+  BETA_BINOMIAL_MEMO.set(key, { value, bytes });
+  betaMemoBytes += bytes;
   return value;
 }
 
@@ -199,6 +212,7 @@ export function expertPosterior(counts: CountMap): ExpertPosteriorRow[] {
     const s = cleanCount(c.successes);
     const f = cleanCount(c.failures);
     const marginal = betaBinomialMarginal(s, f);
+    if (!marginal) continue;
     total = addR(total, marginal);
     rows.push({ expert, successes: s, failures: f, marginal, posterior: rat(0n, 1n), probability: 0 });
   }

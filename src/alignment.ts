@@ -61,9 +61,17 @@ const tokenCache = new Map<string, string>();
 
 function tokenKey(line: string): string {
   const hit = tokenCache.get(line);
-  if (hit !== undefined) return hit;
+  if (hit !== undefined) {
+    tokenCache.delete(line);
+    tokenCache.set(line, hit);
+    return hit;
+  }
   const out = (line.match(TOKEN_RE) || []).filter((t) => !/^\s+$/.test(t)).join('\u0000');
-  if (tokenCache.size < 4096) tokenCache.set(line, out);
+  if (tokenCache.size >= 4096) {
+    const oldest = tokenCache.keys().next().value;
+    if (oldest !== undefined) tokenCache.delete(oldest);
+  }
+  tokenCache.set(line, out);
   return out;
 }
 
@@ -128,12 +136,23 @@ function boundedWindowCost(
   fileLines: readonly string[],
   start: number,
   costs: AlignmentCosts,
+  pairCosts?: Map<number, bigint>,
 ): bigint {
   const n = oldLines.length;
   if (!n || start < 0 || start >= fileLines.length) return costs.substitute * BigInt(Math.max(1, n)) + costs.gap;
   const maxJ = Math.min(fileLines.length, start + n + 4);
   const width = Math.max(1, maxJ - start);
   const gap = costs.gap;
+  const totalLines = fileLines.length;
+  const pairCost = (i: number, absLine: number): bigint => {
+    if (!pairCosts) return lineEmissionCost(oldLines[i]!, fileLines[absLine]!, costs);
+    const key = i * totalLines + absLine;
+    const hit = pairCosts.get(key);
+    if (hit !== undefined) return hit;
+    const value = lineEmissionCost(oldLines[i]!, fileLines[absLine]!, costs);
+    if (pairCosts.size < 500_000) pairCosts.set(key, value);
+    return value;
+  };
   // next = R(i + 1, *), initialized to terminal row R(n, *).
   let next = new Array<bigint>(width + 1);
   let cur = new Array<bigint>(width + 1);
@@ -143,7 +162,8 @@ function boundedWindowCost(
   for (let i = n - 1; i >= 1; i -= 1) {
     cur[width] = gap + next[width]!;
     for (let j = width - 1; j >= 0; j -= 1) {
-      const sub = next[j + 1]! + lineEmissionCost(oldLines[i]!, fileLines[start + j]!, costs);
+      const absLine = start + j;
+      const sub = next[j + 1]! + pairCost(i, absLine);
       const del = next[j]! + gap;
       const ins = cur[j + 1]! + gap;
       cur[j] = sub <= del ? (sub <= ins ? sub : ins) : (del <= ins ? del : ins);
@@ -152,7 +172,7 @@ function boundedWindowCost(
   }
   // Start state R(0, 0): no leading file insertion; either align old[0] with
   // file[start] or delete old[0] and continue from R(1, 0).
-  const subStart = next[1]! + lineEmissionCost(oldLines[0]!, fileLines[start]!, costs);
+  const subStart = next[1]! + pairCost(0, start);
   const delStart = next[0]! + gap;
   return subStart <= delStart ? subStart : delStart;
 }
@@ -270,8 +290,9 @@ export function alignmentPosterior(
     truncated = fileLines.length > maxStarts;
   }
   const raw: Array<{ start: number; cost: bigint }> = [];
+  const pairCosts = new Map<number, bigint>();
   for (const start of candidateStarts) {
-    raw.push({ start, cost: boundedWindowCost(oldLines, fileLines, start, costs) });
+    raw.push({ start, cost: boundedWindowCost(oldLines, fileLines, start, costs, pairCosts) });
   }
   let rankerInfo: AlignmentRankerInfo | undefined;
   const pin = resolveRankerPin({ rankerArtifact: opts.rankerArtifact, rankerModelSha: opts.rankerModelSha });
@@ -332,7 +353,9 @@ export function alignmentPosterior(
   // of vanishing weights.
   const keep = raw.filter((r) => r.cost <= minCost + 24n);
   const weights = keep.map((r) => {
-    const exp = r.cost > 60n ? 60n : r.cost;
+    // The posterior is invariant to a common factor 2^-minCost; capping the
+    // absolute cost at 60 collapsed every large drifted hunk to uniform.
+    const exp = r.cost - minCost;
     return rat(1n, 1n << exp);
   });
   const probs = normalizeDistribution(weights);

@@ -26,6 +26,42 @@ import type {
 
 const PATH_HINT = /^(?:file|path|filename|target|write|create|update|edit)\s*[:=]\s*(.+)$/i;
 
+/** Explicit phase of the multi-format parser. Every format uses these phases. */
+export type DiffParserPhase =
+  | 'outside'
+  | 'file'
+  | 'hunk'
+  | 'add-file'
+  | 'delete-file'
+  | 'update-file'
+  | 'search-old'
+  | 'search-new'
+  | 'done';
+
+export interface DiffParserState {
+  phase: DiffParserPhase;
+  line: number;
+}
+
+/** Apply one explicit transition; illegal direct jumps are rejected. */
+export function transitionDiffPhase(state: DiffParserState, next: DiffParserPhase, line = state.line): DiffParserState {
+  const allowed: Record<DiffParserPhase, readonly DiffParserPhase[]> = {
+    outside: ['outside', 'file', 'hunk', 'add-file', 'delete-file', 'update-file', 'search-old', 'done'],
+    file: ['file', 'hunk', 'outside', 'update-file', 'done'],
+    hunk: ['hunk', 'file', 'outside', 'update-file', 'done'],
+    'add-file': ['add-file', 'outside', 'done'],
+    'delete-file': ['delete-file', 'outside', 'done'],
+    'update-file': ['update-file', 'hunk', 'search-old', 'outside', 'done'],
+    'search-old': ['search-old', 'search-new', 'done', 'outside'],
+    'search-new': ['search-new', 'search-old', 'outside', 'done'],
+    done: ['done'],
+  };
+  if (!allowed[state.phase].includes(next)) {
+    throw new Error(`illegal diff parser phase transition ${state.phase} -> ${next} at line ${line}`);
+  }
+  return { phase: next, line };
+}
+
 const EXPLICIT_OMISSION_PHRASES = new Set([
   'existing code', 'existing lines', 'existing context',
   'rest of code', 'rest of the code', 'rest of file', 'rest of the file',
@@ -402,12 +438,25 @@ type PatchSection =
   | { kind: 'delete'; path: string }
   | { kind: 'update'; path: string; hunks: Hunk[]; moveTo: string | null };
 
+function isRealEllipsisContext(lines: readonly string[], i: number, line: string): boolean {
+  if (!/^\s+(?:\.{3,}|…+)\s*$/.test(line)) return false;
+  const prev = lines[i - 1] ?? '';
+  // A bare indented ellipsis after Python's ':' or after a diff context line
+  // (YAML document terminator) is real content, not an omission placeholder.
+  if (/:\s*$/.test(prev)) return true;
+  return line.startsWith(' ') && prev.startsWith(' ') && prev.trim().length > 0 && !isOmissionMarker(prev.trimStart());
+}
+
 function parseUnified(lines: readonly string[], warnings: string[], opts: Opts): ParseOut {
   const ops: Op[] = [];
   let cur: FileSection | null = null;
   let hunk: Hunk | null = null;
   let pendingPath: string | null = opts.defaultPath || null;
   let sawHeader = false;
+  let sysState: DiffParserState = { phase: 'outside', line: 0 };
+  const toPhase = (phase: DiffParserPhase, at: number): void => {
+    sysState = transitionDiffPhase({ ...sysState, line: at + 1 }, phase, at + 1);
+  };
 
   const ensureCur = (): FileSection => {
     if (!cur) {
@@ -470,7 +519,10 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
   };
   const flushFile = (): void => {
     flushHunk();
-    if (!cur) return;
+    if (!cur) {
+      toPhase('outside', sysState.line);
+      return;
+    }
     if (!cur.path) {
       // A hunk with no `--- a/x` / `+++ b/x` header is common: people copy one
       // @@ block out of a review or an email. It is not unusable — the removed
@@ -516,9 +568,10 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
     const line = lines[i];
 
     // Whole-line ellipsis/placeholder markers are segment boundaries, not
-    // context lines. Push the preceding segment as its own hunk (so its anchor
-    // must still be proved independently) and continue with a fresh segment.
-    if (!/^[+\-]/.test(line) && isOmissionMarker(line)) {
+    // context lines. Do not steal a block-indented bare `...` that follows a
+    // Python-style line ending in ':' (that is real content).
+    if (!/^[+\-]/.test(line) && isOmissionMarker(line)
+      && !isRealEllipsisContext(lines, i, line)) {
       warnOmissionMarker(warnings, line);
       markedFile = true;
       if (hunk) {
@@ -535,9 +588,11 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
 
     if (/^diff --git /.test(line)) {
       flushFile();
+      toPhase('outside', i);
       pendingPath = null;
       const toks = line.match(/(?:"[^"]+"|\S+)/g) || [];
       const b = (toks[toks.length - 1] || '').replace(/^["']|["']$/g, '').replace(/^b\//, '').replace(/^\.\//, '');
+      toPhase('file', i);
       ensureCur().path = b || null;
       sawHeader = true;
       continue;
@@ -592,6 +647,8 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
     }
     if (/^@@ /.test(line)) {
       flushHunk();
+      toPhase('file', i);
+      toPhase('hunk', i);
       markedFile = false;
       const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
       hunk = {
@@ -676,6 +733,7 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
     }
   }
   flushFile();
+  toPhase('done', lines.length);
   return { ops, format: 'unified' };
 }
 
@@ -686,6 +744,10 @@ function parseBeginPatch(lines: readonly string[], warnings: string[]): ParseOut
   let cur: PatchSection | null = null;
   let hunk: Hunk | null = null;
   let markedUpdate = false;
+  let sysState: DiffParserState = { phase: 'outside', line: 0 };
+  const toPhase = (phase: DiffParserPhase, at: number): void => {
+    sysState = transitionDiffPhase({ ...sysState, line: at + 1 }, phase, at + 1);
+  };
   const hasAnchor = (h: Hunk): boolean => (h.changes || []).some((c) => c.type === 'ctx' || c.type === 'del');
   const hasEdit = (h: Hunk): boolean => (h.changes || []).some((c) => c.type === 'add' || c.type === 'del');
 
@@ -703,7 +765,7 @@ function parseBeginPatch(lines: readonly string[], warnings: string[]): ParseOut
   };
   const flush = (): void => {
     flushHunk();
-    if (!cur) return;
+    if (!cur) { toPhase('outside', sysState.line); return; }
     if (cur.kind === 'add') {
       ops.push({ kind: 'add', path: cur.path, content: cur.lines.join('\n') + (cur.noNL ? '' : '\n') });
     } else if (cur.kind === 'delete') {
@@ -714,37 +776,45 @@ function parseBeginPatch(lines: readonly string[], warnings: string[]): ParseOut
     }
     cur = null;
     markedUpdate = false;
+    toPhase('outside', sysState.line);
   };
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
     if (/^\*\*\* (?:Begin|End) Patch/.test(line)) { flush(); continue; }
     let m: RegExpExecArray | null;
     if ((m = /^\*\*\* Add File:\s*(.+)$/.exec(line))) {
       flush();
+      toPhase('add-file', i);
       cur = { kind: 'add', path: m[1].trim(), lines: [], noNL: false };
       continue;
     }
     if ((m = /^\*\*\* Delete File:\s*(.+)$/.exec(line))) {
       flush();
+      toPhase('delete-file', i);
       cur = { kind: 'delete', path: m[1].trim() };
       continue;
     }
     if ((m = /^\*\*\* Update File:\s*(.+)$/.exec(line))) {
       flush();
+      toPhase('update-file', i);
       cur = { kind: 'update', path: m[1].trim(), hunks: [], moveTo: null };
       hunk = { changes: [], header: null, startOld: null, startNew: null };
       markedUpdate = false;
       continue;
     }
     if ((m = /^\*\*\* Move to:\s*(.+)$/.exec(line))) {
+      toPhase('update-file', i);
       if (cur?.kind === 'update') cur.moveTo = m[1].trim();
       continue;
     }
     if (!cur) continue;
 
     if (/^@@/.test(line)) {
+      toPhase('update-file', i);
       if (cur.kind === 'update') {
         flushHunk();
+        toPhase('hunk', i);
         hunk = { changes: [], header: line, startOld: null, startNew: null };
         markedUpdate = false;
       }
@@ -764,7 +834,8 @@ function parseBeginPatch(lines: readonly string[], warnings: string[]): ParseOut
       continue;
     }
     if (cur.kind === 'delete') continue;
-    if (!line.startsWith('+') && !line.startsWith('-') && isOmissionMarker(line)) {
+    if (!line.startsWith('+') && !line.startsWith('-') && isOmissionMarker(line)
+      && !isRealEllipsisContext(lines, i, line)) {
       warnOmissionMarker(warnings, line);
       markedUpdate = true;
       if (hunk && hunk.changes.length) {
@@ -786,6 +857,7 @@ function parseBeginPatch(lines: readonly string[], warnings: string[]): ParseOut
     else warnings.push(`ignored unrecognized line inside patch: ${line.slice(0, 60)}`);
   }
   flush();
+  toPhase('done', lines.length);
   return { ops, format: 'begin-patch' };
 }
 
@@ -795,6 +867,10 @@ function parseSearchReplace(lines: readonly string[], warnings: string[], opts: 
   const ops: Op[] = [];
   let pendingPath: string | null = opts.defaultPath || null;
   let i = 0;
+  let sysState: DiffParserState = { phase: 'outside', line: 0 };
+  const toPhase = (phase: DiffParserPhase, at: number): void => {
+    sysState = transitionDiffPhase({ ...sysState, line: at + 1 }, phase, at + 1);
+  };
 
   while (i < lines.length) {
     const line = lines[i];
@@ -804,6 +880,8 @@ function parseSearchReplace(lines: readonly string[], warnings: string[], opts: 
       i++;
       continue;
     }
+    if (sysState.phase === 'search-new' || sysState.phase === 'search-old') toPhase('outside', i);
+    toPhase('search-old', i);
     const inline = /^<<<<<<<\s*(?:SEARCH|OLD|ORIGINAL)\s+(.+)$/i.exec(line);
     const path = inline ? unquote(inline[1].trim()) : pendingPath;
     const oldSegments: string[][] = [[]];
@@ -811,9 +889,16 @@ function parseSearchReplace(lines: readonly string[], warnings: string[], opts: 
     let oldMarked = false;
     let newMarked = false;
     i++;
+    const isSearchMarker = (text: string): boolean => {
+      // Python/YAML `...` can be real content in a SEARCH block; comment-shaped
+      // placeholders (`// ... existing code ...`) remain omission markers.
+      const trimmed = text.trim();
+      if (/^(?:\.{3,}|…+)$/.test(trimmed)) return false;
+      return isOmissionMarker(text);
+    };
     while (i < lines.length && !/^=======/.test(lines[i])) {
       const oldLine = lines[i]!;
-      if (isOmissionMarker(oldLine)) {
+      if (isSearchMarker(oldLine)) {
         warnOmissionMarker(warnings, oldLine);
         oldMarked = true;
         oldSegments.push([]);
@@ -822,11 +907,12 @@ function parseSearchReplace(lines: readonly string[], warnings: string[], opts: 
       }
       i++;
     }
-    if (i >= lines.length) { warnings.push('unterminated SEARCH block'); break; }
+    if (i >= lines.length) { warnings.push('unterminated SEARCH block'); toPhase('done', i); break; }
+    toPhase('search-new', i);
     i++; // =======
     while (i < lines.length && !/^>>>>>>>/.test(lines[i])) {
       const newLine = lines[i]!;
-      if (isOmissionMarker(newLine)) {
+      if (isSearchMarker(newLine)) {
         warnOmissionMarker(warnings, newLine);
         newMarked = true;
         newSegments.push([]);
@@ -876,6 +962,7 @@ function parseSearchReplace(lines: readonly string[], warnings: string[], opts: 
       });
     }
   }
+  toPhase('done', lines.length);
   return { ops, format: 'search-replace' };
 }
 

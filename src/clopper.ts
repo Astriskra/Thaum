@@ -6,7 +6,7 @@
 // whose width is 2^-iterations, plus a deterministic display number.
 
 import {
-  rat, formatRational, addR, divR, cmpR,
+  rat, formatRational,
   type Rational,
 } from './posterior.js';
 
@@ -79,34 +79,20 @@ function powBig(base: bigint, exp: number): bigint {
   return result;
 }
 
-/** Exact P(X >= k) for X ~ Binomial(n, p). */
-function binomTailGe(n: number, k: number, p: Rational): Rational {
-  if (k <= 0) return rat(1n, 1n);
-  if (k > n) return rat(0n, 1n);
-  const pNum = p.num;
-  const qNum = p.den - p.num;
-  const denPow = powBig(p.den, n);
-  if (pNum <= 0n) return rat(0n, 1n);
-  if (qNum <= 0n) return rat(denPow, denPow);
-  let term = comb(n, k) * powBig(pNum, k) * powBig(qNum, n - k);
+/** Exact binomial tail numerator P(X >= k; p=m/D) * D^n. */
+function binomTailNum(n: number, k: number, m: bigint, D: bigint): bigint {
+  if (k <= 0) return powBig(D, n);
+  if (k > n) return 0n;
+  if (m <= 0n) return 0n;
+  const q = D - m;
+  if (q <= 0n) return powBig(D, n);
+  let term = comb(n, k) * powBig(m, k) * powBig(q, n - k);
   let sum = term;
   for (let i = k; i < n; i += 1) {
-    // term_{i+1} = term_i / qNum * (n-i) * pNum / (i+1), each division exact.
-    term = (term / qNum) * BigInt(n - i) * pNum / BigInt(i + 1);
+    term = (term / q) * BigInt(n - i) * m / BigInt(i + 1);
     sum += term;
   }
-  return rat(sum, denPow);
-}
-
-function binomCdfLe(n: number, k: number, p: Rational): Rational {
-  // P(X <= k) = 1 - P(X >= k+1)
-  const one = rat(1n, 1n);
-  const tail = binomTailGe(n, k + 1, p);
-  return rat(one.num * tail.den - tail.num * one.den, one.den * tail.den);
-}
-
-function midpoint(lo: Rational, hi: Rational): Rational {
-  return divR(addR(lo, hi), rat(2n, 1n));
+  return sum;
 }
 
 /**
@@ -124,7 +110,6 @@ export function clopperPearsonInterval(
   const k = Math.max(0, Math.min(n, Math.floor(Number(successes))));
   const a = parseAlpha(alpha);
   const iters = Math.max(1, Math.min(48, Math.floor(Number(iterations) || 24)));
-  const half = rat(a.num, a.den * 2n);
   const zero = rat(0n, 1n);
   const one = rat(1n, 1n);
   if (n === 0) {
@@ -135,41 +120,52 @@ export function clopperPearsonInterval(
       iterations: iters, exact: true,
     };
   }
+  // All bisection points are dyadic p = m / D (D = 2^iters). Comparing the
+  // tail/CDF against alpha/2 is an integer cross-multiplication with one
+  // precomputed D^n, eliminating per-step gcd reductions on huge rationals.
+  const D = 1n << BigInt(iters);
+  const denPow = powBig(D, n);
+  const halfNum = a.num;
+  const halfDen = a.den * 2n;
   // Lower endpoint solves P(X >= k; p) = alpha/2 (0 when k=0).
-  let lowLo = zero;
-  let lowHi = one;
+  let lowLo = 0n;
+  let lowHi = D;
   if (k > 0) {
     for (let i = 0; i < iters; i += 1) {
-      const mid = midpoint(lowLo, lowHi);
-      const tail = binomTailGe(n, k, mid);
-      if (cmpR(tail, half) < 0) lowLo = mid;
+      const mid = (lowLo + lowHi) >> 1n;
+      const tailNum = binomTailNum(n, k, mid, D);
+      if (tailNum * halfDen < halfNum * denPow) lowLo = mid;
       else lowHi = mid;
     }
   } else {
-    lowHi = zero;
+    lowHi = 0n;
   }
   // Upper endpoint solves P(X <= k; p) = alpha/2 (1 when k=n).
-  let highLo = zero;
-  let highHi = one;
+  let highLo = 0n;
+  let highHi = D;
   if (k < n) {
     for (let i = 0; i < iters; i += 1) {
-      const mid = midpoint(highLo, highHi);
-      const cdf = binomCdfLe(n, k, mid);
-      if (cmpR(cdf, half) > 0) highLo = mid;
+      const mid = (highLo + highHi) >> 1n;
+      const tailAbove = binomTailNum(n, k + 1, mid, D);
+      const cdfNum = denPow - tailAbove;
+      if (cdfNum * halfDen > halfNum * denPow) highLo = mid;
       else highHi = mid;
     }
   } else {
-    highLo = one;
+    highLo = D;
+    highHi = D;
   }
-  const lowMid = midpoint(lowLo, lowHi);
-  const highMid = midpoint(highLo, highHi);
+  const lowEnclosure = { lo: rat(lowLo, D), hi: rat(lowHi, D) };
+  const highEnclosure = { lo: rat(highLo, D), hi: rat(highHi, D) };
+  const lowMid = rat(lowLo + lowHi, D * 2n);
+  const highMid = rat(highLo + highHi, D * 2n);
   const lowNum = Number(lowMid.num) / Number(lowMid.den);
   const highNum = Number(highMid.num) / Number(highMid.den);
   return {
     low: lowNum,
     high: highNum,
-    lowEnclosure: { lo: lowLo, hi: lowHi },
-    highEnclosure: { lo: highLo, hi: highHi },
+    lowEnclosure,
+    highEnclosure,
     lowRational: lowMid,
     highRational: highMid,
     alpha: a,

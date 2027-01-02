@@ -9,6 +9,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { plural } from './plural.js';
+import { cmpString } from './strings.js';
 import { relative, resolve } from 'node:path';
 import { applyOpsToText } from './anchors.js';
 import { hunkOld } from './diff-parser.js';
@@ -187,6 +188,61 @@ function resolveOldStartLine(oldText: string, h: Hunk): number | null {
   const at = oldText.indexOf(needle);
   if (at < 0) return null;
   return lineNumberAt(oldText, at);
+}
+
+export interface EditRange { start: number; end: number; delta: number }
+
+/** Ordered edit chain for one file: maps current-coordinate ranges back to the original text. */
+export class EditChain {
+  private chain: EditRange[] = [];
+
+  get oldRanges(): EditRange[] {
+    return this.chain.map((r) => ({ ...r }));
+  }
+
+  get length(): number { return this.chain.length; }
+
+  append(next: readonly EditRange[]): EditRange[] {
+    const mapped = mapRangesToOriginal(this.chain, next);
+    this.chain.push(...mapped.map((r) => ({ ...r })));
+    this.chain.sort((a, b) => a.start - b.start || a.end - b.end);
+    return mapped;
+  }
+}
+
+function mapRangesToOriginal(
+  prior: ReadonlyArray<{ start: number; end: number; delta: number }>,
+  next: ReadonlyArray<{ start: number; end: number; delta: number }>,
+): Array<{ start: number; end: number; delta: number }> {
+  if (!prior.length || !next.length) return [...next];
+  const priorSorted = [...prior].sort((a, b) => a.start - b.start || a.end - b.end);
+  let shift = 0;
+  const currentRanges = priorSorted.map((r) => {
+    const cur: { start: number; end: number; delta: number } = {
+      start: r.start + shift, end: r.end + shift, delta: r.delta,
+    };
+    shift += r.delta;
+    return cur;
+  });
+  const invShift = (line: number): number => {
+    // Inverse of shiftedLine for a line measured in the current post-prior text.
+    let x = line;
+    for (let pass = 0; pass < 3; pass += 1) {
+      let delta = 0;
+      for (const p of currentRanges) if (p.end < x) delta += p.delta;
+      const nx = line - delta;
+      if (nx === x) break;
+      x = nx;
+    }
+    return x;
+  };
+  return next.map((r) => {
+    if (r.end < r.start) {
+      const origEnd = invShift(r.end);
+      return { start: origEnd + 1, end: origEnd, delta: r.delta };
+    }
+    return { start: invShift(r.start), end: invShift(r.end), delta: r.delta };
+  });
 }
 
 const CONTAINER_KINDS = new Set<SymbolKind>(['class', 'interface', 'namespace', 'enum', 'function', 'method', 'constructor', 'type']);
@@ -485,9 +541,10 @@ function callSiteImpactRanking(
     const key = hit.callerId || `module:${hit.file}`;
     const seen = new Map<string, number>([[key, 0]]);
     const queue: Array<{ id: string; depth: number }> = [{ id: key, depth: 0 }];
+    let head = 0;
     let transitive = 0;
-    while (queue.length && transitive < 200) {
-      const cur = queue.shift()!;
+    while (head < queue.length && transitive < 200) {
+      const cur = queue[head++]!;
       if (cur.depth >= 6) continue;
       for (const parent of incoming.get(cur.id) ?? []) {
         if (seen.has(parent)) continue;
@@ -500,16 +557,20 @@ function callSiteImpactRanking(
     const outDegree = outgoing.get(key)?.size ?? 0;
     const score = transitive * 4 + centrality * 2 + outDegree + (hit.callerName ? 1 : 0);
     // Noisy-or over unique ancestor callers: each depth-d ancestor transmits
-    // impact with probability 2^-d. Exact rational arithmetic, independent paths
-    // are an explicit modelling assumption (advisory, never a proof).
-    let survive = rat(1n, 1n);
+    // impact with probability (2^d-1)/2^d. The numerator of the product of
+    // survivals is always odd and denominator a power of two, so no per-term
+    // gcd is needed.
+    let oddProduct = 1n;
+    let shift = 0;
     let ancestors = 0;
     for (const [id, depth] of seen) {
       if (id === key || depth <= 0) continue;
       ancestors += 1;
-      const pDepth = rat(1n, 1n << BigInt(Math.min(depth, 16)));
-      survive = mulR(survive, subR(rat(1n, 1n), pDepth));
+      const d = Math.min(depth, 16);
+      oddProduct *= (1n << BigInt(d)) - 1n;
+      shift += d;
     }
+    const survive = shift === 0 ? rat(1n, 1n) : rat(oddProduct, 1n << BigInt(shift));
     const transitiveProb = subR(rat(1n, 1n), survive);
     const combined = subR(rat(1n, 1n), mulR(subR(rat(1n, 1n), direct), subR(rat(1n, 1n), transitiveProb)));
     const probability = combined.num < 0n ? rat(0n, 1n) : combined.num > combined.den ? rat(1n, 1n) : combined;
@@ -537,6 +598,7 @@ export function analyzeApiImpact(ops: readonly Op[], opts: Opts = {}): ApiImpact
   }
   const root = resolve(String(rootRaw));
   const edits = new Map<string, EditedFile>();
+  const editChains = new Map<string, EditChain>();
   const created = new Set<string>();
   // Ops on the same path compose: analyse the cumulative post-image, not each
   // op in isolation against the original bytes.
@@ -583,15 +645,18 @@ export function analyzeApiImpact(ops: readonly Op[], opts: Opts = {}): ApiImpact
     }
     current.set(ed.path, ed.newText);
     const prior = edits.get(ed.path);
+    const chain = editChains.get(ed.path) ?? new EditChain();
+    chain.append(ed.oldRanges);
+    editChains.set(ed.path, chain);
     edits.set(ed.path, prior
       ? {
         ...ed,
         oldText: prior.oldText,
-        oldRanges: [...prior.oldRanges, ...ed.oldRanges],
+        oldRanges: chain.oldRanges,
         wholeFile: prior.wholeFile || ed.wholeFile,
         ...(ed.changedOldLines ? { changedOldLines: ed.changedOldLines } : prior.changedOldLines ? { changedOldLines: prior.changedOldLines } : {}),
       }
-      : ed);
+      : { ...ed, oldRanges: chain.oldRanges });
   }
   const editedFiles = [...edits.keys()].sort();
   if (!edits.size) {
@@ -738,13 +803,13 @@ export function analyzeApiImpact(ops: readonly Op[], opts: Opts = {}): ApiImpact
             } : {}),
           };
         }).sort((a, b) => (b.impactScore ?? 0) - (a.impactScore ?? 0)
-          || a.file.localeCompare(b.file) || a.line - b.line || a.column - b.column);
+          || cmpString(a.file, b.file) || a.line - b.line || a.column - b.column);
       }
     } catch (err) {
       warnings.push(`API impact: symbolic index could not be built (${(err as Error).message})`);
     }
   }
-  changes.sort((a, b) => (a.file === b.file ? a.line - b.line : a.file.localeCompare(b.file)));
+  changes.sort((a, b) => (a.file === b.file ? a.line - b.line : cmpString(a.file, b.file)));
   const callSiteCount = changes.reduce((sum, c) => sum + c.callSites.length, 0);
   return { root, changes, callSiteCount, warnings, indexReady, editedFiles };
 }

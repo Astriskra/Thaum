@@ -303,11 +303,17 @@ test('audit S2: belief refuses unproven tops, separates conflicts and avoids the
   assert.deepEqual(idsOf(keyOf([weird])), [weird]);
 
   const conflicted: Mass = { m: new Map([[keyOf(['p1']), rat(1n, 1n)]]), conflict: rat(1n, 1n), lastConflict: rat(0n, 1n) };
-  const refused = decide(conflicted, { minBelief: rat(1n, 2n), maxConflict: rat(1n, 2n) });
+  const accepted = decide(conflicted, { minBelief: rat(1n, 2n), maxConflict: rat(1n, 2n) });
+  assert.equal(accepted.claim.status, 'proven', 'cumulative conflict is diagnostic; lastConflict=0 passes the gate');
+  assert.equal(accepted.top, 'p1');
+  assert.equal(frac(accepted.conflict), '1/1');
+  assert.equal(frac(accepted.lastConflict!), '0/1');
+
+  const recentConflict: Mass = { m: new Map([[keyOf(['p1']), rat(1n, 1n)]]), conflict: rat(1n, 1n), lastConflict: rat(1n, 2n) };
+  const refused = decide(recentConflict, { minBelief: rat(1n, 2n), maxConflict: rat(1n, 4n) });
   assert.equal(refused.claim.status, 'unknown');
   assert.equal(refused.top, null);
-  assert.equal(frac(refused.conflict), '1/1');
-  assert.equal(frac(refused.lastConflict!), '0/1');
+  assert.equal(frac(refused.lastConflict!), '1/2');
 });
 
 test('audit S4: long NFA paths use active-width budget, not per-character exhaustion', () => {

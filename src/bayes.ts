@@ -147,6 +147,33 @@ function toInternal(f: Factor): InternalFactor {
   return { scope: [...f.scope], table };
 }
 
+type CompiledModelResult =
+  | { ok: true; domains: Map<string, readonly string[]>; factors: InternalFactor[] }
+  | { ok: false; reason: string };
+
+const compiledModelCache = new WeakMap<BayesModel, CompiledModelResult>();
+
+/** Validate and compile a model once per object identity (models are immutable). */
+function compileModel(model: BayesModel): CompiledModelResult {
+  if (model && typeof model === 'object') {
+    const cached = compiledModelCache.get(model);
+    if (cached) return cached;
+  }
+  const valid = validateModel(model);
+  if (!valid.ok) {
+    const result: CompiledModelResult = { ok: false, reason: valid.reason || 'invalid model' };
+    if (model && typeof model === 'object') compiledModelCache.set(model, result);
+    return result;
+  }
+  const result: CompiledModelResult = {
+    ok: true,
+    domains: variableMap(model.variables),
+    factors: model.factors.map(toInternal),
+  };
+  compiledModelCache.set(model, result);
+  return result;
+}
+
 function fromInternal(f: InternalFactor): Record<string, string> {
   const out: Record<string, string> = {};
   const sorted = [...f.table.keys()].sort();
@@ -499,9 +526,9 @@ export function infer(
   evidence: Record<string, string> = {},
   opts?: InferenceOptions,
 ): InferenceResult {
-  const valid = validateModel(model);
-  if (!valid.ok) return { ok: false, reason: valid.reason };
-  const domains = variableMap(model.variables);
+  const compiled = compileModel(model);
+  if (!compiled.ok) return { ok: false, reason: compiled.reason };
+  const domains = compiled.domains;
   const qValues = domains.get(query);
   if (!qValues) return { ok: false, reason: `unknown query variable ${query}` };
   if (Object.prototype.hasOwnProperty.call(evidence, query)) {
@@ -543,7 +570,7 @@ export function infer(
       ],
     };
   }
-  let factors = model.factors.map(toInternal).map((f) => restrict(f, evidence, domains));
+  let factors = compiled.factors.map((f) => restrict(f, evidence, domains));
   const order = plan.order;
   const steps: string[] = [`evidence: ${Object.keys(evidence).sort().map((k) => `${k}=${evidence[k]}`).join(', ') || '(none)'}`];
   for (const v of order) {
@@ -642,9 +669,9 @@ export function inferJoint(
   evidence: Record<string, string> = {},
   opts?: InferenceOptions,
 ): JointInferenceResult {
-  const valid = validateModel(model);
-  if (!valid.ok) return { ok: false, reason: valid.reason };
-  const domains = variableMap(model.variables);
+  const compiledJoint = compileModel(model);
+  if (!compiledJoint.ok) return { ok: false, reason: compiledJoint.reason };
+  const domains = compiledJoint.domains;
   const qs = [...new Set(queryVars)];
   for (const q of qs) if (!domains.has(q)) return { ok: false, reason: `unknown query variable ${q}` };
   for (const q of qs) {
@@ -679,7 +706,7 @@ export function inferJoint(
       ...planMeta,
     };
   }
-  let factors = model.factors.map(toInternal).map((f) => restrict(f, evidence, domains));
+  let factors = compiledJoint.factors.map((f) => restrict(f, evidence, domains));
   const order = plan.order.filter((v) => !qs.includes(v));
   for (const v of order) {
     const incident = factors.filter((f) => f.scope.includes(v));

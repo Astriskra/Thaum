@@ -3,7 +3,7 @@
 // excluded by default and the exclusion is reported by name; an explicit
 // `allowGenerated`/`allowPaths` option (or request header) overrides it.
 
-import { existsSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync } from 'node:fs';
 import { resolve, relative } from 'node:path';
 import { proven, nonEmptyEvidence, type Claim, type EvidenceRef } from './claim.js';
 import { compileIgnore, isIgnored } from './resolve.js';
@@ -36,7 +36,6 @@ const BINARY_EXT = new Set([
   'bz2', 'xz', '7z', 'rar', 'tar', 'jar', 'war', 'ear', 'exe', 'dll', 'so', 'dylib',
   'class', 'o', 'a', 'obj', 'lib', 'woff', 'woff2', 'ttf', 'eot', 'otf', 'mp3',
   'mp4', 'mov', 'avi', 'webm', 'wav', 'ogg', 'bin', 'wasm', 'dat', 'pyc', 'pyo',
-  'map',
 ]);
 
 const GENERATED_DIRS = new Set([
@@ -69,14 +68,21 @@ function extOf(name: string): string {
 }
 
 function readHeader(root: string, path: string): string {
+  const abs = resolve(root, path);
+  const rel = relative(resolve(root), abs);
+  if (!rel || rel.startsWith('..')) return '';
+  let fd: number | undefined;
   try {
-    const abs = resolve(root, path);
-    const rel = relative(resolve(root), abs);
-    if (!rel || rel.startsWith('..')) return '';
-    if (!existsSync(abs)) return '';
-    return readFileSync(abs, 'utf8').slice(0, 2048);
+    fd = openSync(abs, 'r');
+    const buf = Buffer.allocUnsafe(2048);
+    const n = readSync(fd, buf, 0, 2048, 0);
+    return n > 0 ? buf.toString('utf8', 0, n) : '';
   } catch {
     return '';
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore close error */ }
+    }
   }
 }
 
@@ -137,7 +143,8 @@ export function classifyFileRole(filePath: unknown, opts: Opts = {}): Claim<File
         return mk('generated', 'generated-file header marker', 'header:generated', `header says "${hit[0].replace(/\s+/g, ' ').trim()}"`);
       }
     }
-    const rules = gitignoreRules(root);
+    const sharedRules = (opts as unknown as { gitignoreRules?: Array<{ re: RegExp; negate: boolean }> }).gitignoreRules;
+    const rules = sharedRules ?? gitignoreRules(root);
     if (rules.length && isIgnored(path, rules)) {
       return mk('generated', 'path is ignored by .gitignore', 'gitignore:ignored', 'matched a .gitignore rule');
     }
@@ -171,13 +178,18 @@ export function filterOpsByFileRole(ops: readonly Op[], opts: Opts = {}): FileRo
   const kept: Op[] = [];
   const excluded: ExcludedTarget[] = [];
   const claims: Claim<FileRoleValue>[] = [];
+  const root = opts.root ? resolve(String(opts.root)) : process.cwd();
+  const compiledRules = opts.rootUnavailable === true ? undefined : gitignoreRules(root);
+  const sharedOpts = compiledRules
+    ? ({ ...opts, gitignoreRules: compiledRules } as Opts)
+    : opts;
   for (const op of ops || []) {
     const paths = op.kind === 'move' ? [op.from, op.to].filter((p): p is string => !!p) : (op.path ? [op.path] : []);
     if (!paths.length) { kept.push(op); continue; }
     let blocked: ExcludedTarget | null = null;
     for (const raw of paths) {
       const path = normPath(raw);
-      const claim = classifyFileRole(path, opts);
+      const claim = classifyFileRole(path, sharedOpts);
       claims.push(claim);
       const value = claim.value;
       if (!value || !isExcludedFileRole(value.role)) continue;

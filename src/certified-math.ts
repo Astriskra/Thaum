@@ -51,10 +51,31 @@ const LN2 = (() => {
   return { lo: mulR(TWO, a.lo), hi: mulR(TWO, a.hi) };
 })();
 
+const LN_CACHE = new Map<string, RationalBounds>();
+const LOG2_CACHE = new Map<string, RationalBounds>();
+const ENTROPY_CACHE = new Map<string, RationalBounds>();
+const BOUND_CACHE_LIMIT = 4096;
+
+function cachePut(cache: Map<string, RationalBounds>, key: string, value: RationalBounds): RationalBounds {
+  if (cache.size >= BOUND_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+  return value;
+}
+
+function ratKey(x: Rational, terms: number): string {
+  return `${x.num}/${x.den}:${terms}`;
+}
+
 /** Rational enclosure of ln(x) for x > 0. */
 export function lnBounds(x: Rational, terms = DEFAULT_TERMS): RationalBounds {
   if (x.num <= 0n || x.den <= 0n) throw new Error('ln requires a positive rational');
   if (cmpR(x, ONE) === 0) return { lo: ZERO, hi: ZERO };
+  const memoKey = ratKey(x, terms);
+  const cached = LN_CACHE.get(memoKey);
+  if (cached) return cached;
   let shift = bitLen(x.num) - bitLen(x.den);
   let m = shift >= 0
     ? divR(x, rat(1n << shift, 1n))
@@ -63,11 +84,11 @@ export function lnBounds(x: Rational, terms = DEFAULT_TERMS): RationalBounds {
   while (cmpR(m, ONE) < 0) { m = mulR(m, TWO); e -= 1n; }
   while (cmpR(m, TWO) >= 0) { m = divR(m, TWO); e += 1n; }
   if (cmpR(m, ONE) === 0) {
-    if (e === 0n) return { lo: ZERO, hi: ZERO };
+    if (e === 0n) return cachePut(LN_CACHE, memoKey, { lo: ZERO, hi: ZERO });
     const eR = rat(e, 1n);
-    if (e > 0n) return { lo: mulR(eR, LN2.lo), hi: mulR(eR, LN2.hi) };
+    if (e > 0n) return cachePut(LN_CACHE, memoKey, { lo: mulR(eR, LN2.lo), hi: mulR(eR, LN2.hi) });
     // Multiplying an interval by a negative rational swaps its endpoints.
-    return { lo: mulR(eR, LN2.hi), hi: mulR(eR, LN2.lo) };
+    return cachePut(LN_CACHE, memoKey, { lo: mulR(eR, LN2.hi), hi: mulR(eR, LN2.lo) });
   }
   // ln(x) = e*ln(2) + ln(m), with m in (1,2).
   const z = divR(subR(m, ONE), addR(m, ONE));
@@ -78,13 +99,16 @@ export function lnBounds(x: Rational, terms = DEFAULT_TERMS): RationalBounds {
   const eR = rat(e, 1n);
   const lo = addR(mulR(eR, ln2Lo), lnM.lo);
   const hi = addR(mulR(eR, ln2Hi), lnM.hi);
-  return cmpR(lo, hi) <= 0 ? { lo, hi } : { lo: hi, hi: lo };
+  return cachePut(LN_CACHE, memoKey, cmpR(lo, hi) <= 0 ? { lo, hi } : { lo: hi, hi: lo });
 }
 
 /** Rational enclosure of log2(x) for x > 0. */
 export function log2Bounds(x: Rational, terms = DEFAULT_TERMS): RationalBounds {
   if (x.num <= 0n || x.den <= 0n) throw new Error('log2 requires a positive rational');
   if (cmpR(x, ONE) === 0) return { lo: ZERO, hi: ZERO };
+  const memoKey = ratKey(x, terms);
+  const cached = LOG2_CACHE.get(memoKey);
+  if (cached) return cached;
   let shift = bitLen(x.num) - bitLen(x.den);
   let m = shift >= 0
     ? divR(x, rat(1n << shift, 1n))
@@ -92,7 +116,7 @@ export function log2Bounds(x: Rational, terms = DEFAULT_TERMS): RationalBounds {
   let e = shift;
   while (cmpR(m, ONE) < 0) { m = mulR(m, TWO); e -= 1n; }
   while (cmpR(m, TWO) >= 0) { m = divR(m, TWO); e += 1n; }
-  if (cmpR(m, ONE) === 0) return { lo: rat(e, 1n), hi: rat(e, 1n) };
+  if (cmpR(m, ONE) === 0) return cachePut(LOG2_CACHE, memoKey, { lo: rat(e, 1n), hi: rat(e, 1n) });
   const z = divR(subR(m, ONE), addR(m, ONE));
   const at = atanhBounds(z, terms);
   const lnM = { lo: mulR(TWO, at.lo), hi: mulR(TWO, at.hi) };
@@ -102,7 +126,7 @@ export function log2Bounds(x: Rational, terms = DEFAULT_TERMS): RationalBounds {
   const eR = rat(e, 1n);
   const lo = addR(eR, fracLo);
   const hi = addR(eR, fracHi);
-  return cmpR(lo, hi) <= 0 ? { lo, hi } : { lo: hi, hi: lo };
+  return cachePut(LOG2_CACHE, memoKey, cmpR(lo, hi) <= 0 ? { lo, hi } : { lo: hi, hi: lo });
 }
 
 function normalizePs(ps: readonly Rational[]): Rational[] {
@@ -116,16 +140,18 @@ function normalizePs(ps: readonly Rational[]): Rational[] {
 export function entropyBounds(ps: readonly Rational[], terms = DEFAULT_TERMS): RationalBounds {
   const dist = normalizePs(ps);
   if (!dist.length) return { lo: ZERO, hi: ZERO };
+  const memoKey = `${dist.map((p) => `${p.num}/${p.den}`).join(',')}:${terms}`;
+  const cached = ENTROPY_CACHE.get(memoKey);
+  if (cached) return cached;
   let lo = ZERO;
   let hi = ZERO;
   for (const p of dist) {
     if (p.num <= 0n) continue;
-    if (cmpR(p, ONE) === 0) return { lo: ZERO, hi: ZERO };
+    if (cmpR(p, ONE) === 0) return cachePut(ENTROPY_CACHE, memoKey, { lo: ZERO, hi: ZERO });
     const lb = log2Bounds(p, terms);
     lo = addR(lo, mulR(p, subR(ZERO, lb.hi)));
     hi = addR(hi, mulR(p, subR(ZERO, lb.lo)));
   }
   if (lo.num < 0n) lo = ZERO;
-  if (cmpR(lo, hi) > 0) return { lo: hi, hi: lo };
-  return { lo, hi };
+  return cachePut(ENTROPY_CACHE, memoKey, cmpR(lo, hi) > 0 ? { lo: hi, hi: lo } : { lo, hi });
 }

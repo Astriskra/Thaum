@@ -147,6 +147,10 @@ class Cl100kEncoder {
   pat: RegExp;
   chunkCache: Map<string, number>;
   chunkCacheChars = 0;
+  /** Integer pair table: (leftId * vocab + rightId) -> (rank * BASE + mergedId). */
+  private pairTable: Map<number, number> | null = null;
+  private pairVocab = 0;
+  private static readonly PAIR_BASE = 1 << 17;
 
   constructor(data: Cl100kData) {
     // Byte -> base token id as a flat 256-entry table; ids are 0..255.
@@ -168,6 +172,137 @@ class Cl100kEncoder {
     // The pre-tokenization regex, JS-adapted from the vendored pat.
     this.pat = new RegExp(data.pat, 'gu');
     this.chunkCache = new Map();
+    this.buildPairTable();
+  }
+
+  private buildPairTable(): void {
+    const base = Cl100kEncoder.PAIR_BASE;
+    if (this.rank.size + 256 >= base) {
+      this.pairTable = null;
+      return;
+    }
+    const idOf = new Map<string, number>();
+    for (let i = 0; i < 256; i += 1) idOf.set(String.fromCharCode(i), i);
+    let nextId = 256;
+    for (const key of this.rank.keys()) {
+      if (!idOf.has(key)) idOf.set(key, nextId++);
+    }
+    const vocab = nextId;
+    if (vocab >= base) { this.pairTable = null; return; }
+    const table = new Map<number, number>();
+    for (const [key, rank] of this.rank) {
+      if (key.length < 2 || rank >= base) continue;
+      const mergedId = idOf.get(key);
+      if (mergedId === undefined) continue;
+      const packed = rank * base + mergedId;
+      for (let split = 1; split < key.length; split += 1) {
+        const left = idOf.get(key.slice(0, split));
+        const right = idOf.get(key.slice(split));
+        if (left === undefined || right === undefined) continue;
+        const pairKey = left * vocab + right;
+        // First rank wins if a duplicate split maps to the same pair; this is
+        // the tiktoken table invariant (keys are unique byte sequences).
+        if (!table.has(pairKey)) table.set(pairKey, packed);
+      }
+    }
+    this.pairVocab = vocab;
+    this.pairTable = table;
+  }
+
+  /** Fast exact heap-based BPE using integer token ids and lazy invalidation. */
+  private bpeMergeFast(ids: readonly number[]): number {
+    const n = ids.length;
+    if (n <= 1) return n;
+    const table = this.pairTable!;
+    const vocab = this.pairVocab;
+    const base = Cl100kEncoder.PAIR_BASE;
+    const tok = Int32Array.from(ids);
+    const prev = new Int32Array(n);
+    const next = new Int32Array(n);
+    const alive = new Uint8Array(n).fill(1);
+    const adjRank = new Float64Array(n).fill(-1);
+    const adjMerged = new Int32Array(n).fill(-1);
+    for (let i = 0; i < n; i += 1) {
+      prev[i] = i - 1;
+      next[i] = i + 1 < n ? i + 1 : -1;
+    }
+    const heapRank: number[] = [];
+    const heapNode: number[] = [];
+    const less = (ar: number, an: number, br: number, bn: number): boolean =>
+      ar < br || (ar === br && an < bn);
+    const swap = (i: number, j: number): void => {
+      const r = heapRank[i]!; heapRank[i] = heapRank[j]!; heapRank[j] = r;
+      const nd = heapNode[i]!; heapNode[i] = heapNode[j]!; heapNode[j] = nd;
+    };
+    const push = (rank: number, node: number): void => {
+      let i = heapRank.length;
+      heapRank.push(rank);
+      heapNode.push(node);
+      while (i > 0) {
+        const p = (i - 1) >> 1;
+        if (!less(rank, node, heapRank[p]!, heapNode[p]!)) break;
+        swap(i, p);
+        i = p;
+      }
+    };
+    const pop = (): { rank: number; node: number } | null => {
+      if (!heapRank.length) return null;
+      const rank = heapRank[0]!;
+      const node = heapNode[0]!;
+      const lastRank = heapRank.pop()!;
+      const lastNode = heapNode.pop()!;
+      if (heapRank.length) {
+        heapRank[0] = lastRank;
+        heapNode[0] = lastNode;
+        let i = 0;
+        for (;;) {
+          const l = i * 2 + 1;
+          const r = l + 1;
+          let m = i;
+          if (l < heapRank.length && less(heapRank[l]!, heapNode[l]!, heapRank[m]!, heapNode[m]!)) m = l;
+          if (r < heapRank.length && less(heapRank[r]!, heapNode[r]!, heapRank[m]!, heapNode[m]!)) m = r;
+          if (m === i) break;
+          swap(i, m);
+          i = m;
+        }
+      }
+      return { rank, node };
+    };
+    const updateAdj = (i: number): void => {
+      if (i < 0 || !alive[i]) return;
+      const j = next[i]!;
+      if (j < 0 || !alive[j]) { adjRank[i] = -1; adjMerged[i] = -1; return; }
+      const packed = table.get(tok[i]! * vocab + tok[j]!);
+      if (packed === undefined) { adjRank[i] = -1; adjMerged[i] = -1; return; }
+      const rank = Math.floor(packed / base);
+      adjRank[i] = rank;
+      adjMerged[i] = packed - rank * base;
+      push(rank, i);
+    };
+    for (let i = 0; i + 1 < n; i += 1) updateAdj(i);
+    let count = n;
+    for (;;) {
+      const entry = pop();
+      if (!entry) break;
+      const i = entry.node;
+      if (!alive[i]) continue;
+      const j = next[i]!;
+      if (j < 0 || !alive[j]) continue;
+      if (adjRank[i] !== entry.rank) continue;
+      const merged = adjMerged[i]!;
+      if (merged < 0) continue;
+      // Merge node j into i; node indices never move, preserving leftmost ties.
+      tok[i] = merged;
+      alive[j] = 0;
+      count -= 1;
+      const after = next[j]!;
+      next[i] = after;
+      if (after >= 0) prev[after] = i;
+      const before = prev[i]!;
+      updateAdj(before);
+      updateAdj(i);
+    }
+    return count;
   }
 
   /** Count cl100k_base tokens in a string. Matches tiktoken exactly. */
@@ -261,6 +396,7 @@ class Cl100kEncoder {
       if (id >= 0) ids.push(id);
     }
     if (ids.length <= 1) return ids.length;
+    if (this.pairTable && ids.length >= 16) return this.bpeMergeFast(ids);
     return bpeMerge(ids, this.rank);
   }
 }

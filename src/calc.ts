@@ -63,30 +63,30 @@ const MALFORMED: unique symbol = Symbol('malformed');
  * number, …). The terminator is decided explicitly, from the tail of the
  * line — never by stripping characters out of the body.
  */
-export interface CalcShape {
-  /** The expression to evaluate (the left side, when this is an equation). */
-  expr: string;
-  /**
-   * The right-hand side of an equation `expr = rhs`, or null. When present,
-   * the caller must decide the equation explicitly (evaluate lhs, compare
-   * with rhs, or report an unsupported-equation error) — never silently
-   * evaluate the left side alone.
-   */
-  rhs: string | null;
-  /**
-   * The explicit trailing terminator, when one was present: "?", "=?", "="
-   * (fullwidth ＝／？ accepted), "等于几" / "等于多少" (optionally with a
-   * trailing ? / ？), or null for a bare expression.
-   */
-  terminator: string | null;
-  /**
-   * True when the input had an "=" split it (an equation shape) but the rhs
-   * is not a usable literal (empty, as in "2+3==", or a non-literal
-   * expression). evaluateArithmeticExpr reports this as an arithmetic-specific
-   * unsupported-equation error instead of evaluating the lhs alone.
-   */
-  equation: boolean;
-}
+export type CalcShape =
+  | {
+    kind: 'expr';
+    /** The expression to evaluate. */
+    expr: string;
+    rhs: null;
+    terminator: string | null;
+    equation: false;
+  }
+  | {
+    kind: 'equation';
+    expr: string;
+    /** A usable literal right-hand side, compared exactly with lhs. */
+    rhs: string;
+    terminator: string | null;
+    equation: false;
+  }
+  | {
+    kind: 'bad-equation';
+    expr: string;
+    rhs: null;
+    terminator: string | null;
+    equation: true;
+  };
 
 const CALC_BODY_RE = /^[0-9+\-*/×÷−(). %^％!]+$/;
 
@@ -235,12 +235,16 @@ export function calcExpression(input: unknown): CalcShape | null {
     // "2+3" (an expression) do not. A non-literal/empty rhs keeps the
     // equation flag set: the caller must error, never eval the lhs alone.
     const literalRhs = /^(?:-|\u2212)?\d*\.?\d+$/.test(rhs) && /[0-9]/.test(rhs);
-    return {
-      expr: lhs,
-      rhs: literalRhs ? (rhs.startsWith('\u2212') ? `-${rhs.slice(1)}` : rhs) : null,
-      terminator,
-      equation: !literalRhs,
-    };
+    if (literalRhs) {
+      return {
+        kind: 'equation',
+        expr: lhs,
+        rhs: rhs.startsWith('\u2212') ? `-${rhs.slice(1)}` : rhs,
+        terminator,
+        equation: false,
+      };
+    }
+    return { kind: 'bad-equation', expr: lhs, rhs: null, terminator, equation: true };
   }
 
   // Bare expression body: charset gate (letters, commas, paths, fullwidth
@@ -251,7 +255,7 @@ export function calcExpression(input: unknown): CalcShape | null {
   if (!/[+\-*/×÷−^%％!]/.test(body)) return null;
   if (isDateLike(body)) return null;
 
-  return { expr: body, rhs: null, terminator, equation: false };
+  return { kind: 'expr', expr: body, rhs: null, terminator, equation: false };
 }
 
 /**
@@ -314,7 +318,7 @@ function isDateLike(s: string): boolean {
  * input always yields the same text.
  */
 export function evaluateArithmeticExpr(shape: CalcShape): CalcResult {
-  const key = `${shape.expr}\u0000${shape.rhs ?? ''}\u0000${shape.equation ? '1' : '0'}`;
+  const key = `${shape.kind}\u0000${shape.expr}\u0000${shape.rhs ?? ''}`;
   const hit = RESULT_CACHE.get(key);
   if (hit) {
     // Refresh recency on hit so the bounded cache is a true LRU.
@@ -335,35 +339,33 @@ const RESULT_CACHE = new Map<string, CalcResult>();
 const RESULT_CACHE_MAX = 64;
 
 function evaluateArithmeticExprUncached(shape: CalcShape): CalcResult {
-  if (shape.rhs !== null) {
-    // An equation with a literal rhs. Evaluate the lhs and compare.
-    const lhsRes = evaluateExprOnly(shape.expr);
-    if (!lhsRes.ok) return lhsRes;
-    const lhsVal = lhsRes.value!;
-    const rhsVal = parseNumber(shape.rhs);
-    const equal = lhsVal.num === rhsVal.num && lhsVal.den === rhsVal.den;
-    if (equal) {
-      return { ok: true, text: `${formatCanonical(echoOf(shape.expr), lhsVal)} ✓ (claimed ${shape.rhs}, matches)` };
+  switch (shape.kind) {
+    case 'equation': {
+      const lhsRes = evaluateExprOnly(shape.expr);
+      if (!lhsRes.ok) return lhsRes;
+      const lhsVal = lhsRes.value!;
+      const rhsVal = parseNumber(shape.rhs);
+      const equal = lhsVal.num === rhsVal.num && lhsVal.den === rhsVal.den;
+      if (equal) {
+        return { ok: true, text: `${formatCanonical(echoOf(shape.expr), lhsVal)} ✓ (claimed ${shape.rhs}, matches)` };
+      }
+      const diff = subR(lhsVal, rhsVal);
+      const magnitude = diff.num < 0n ? negR(diff) : diff;
+      const show = (v: CalcValue): string => (v.den === 1n ? v.num.toString() : `${v.num}/${v.den}`);
+      return {
+        ok: false, reason: 'equation',
+        text: `Equation check failed: ${formatCanonical(echoOf(shape.expr), lhsVal)} — the claimed value "${shape.rhs}" does not equal it (exact difference lhs − rhs = ${show(diff)}; |difference| = ${show(magnitude)}).`,
+      };
     }
-    const diff = subR(lhsVal, rhsVal);
-    const magnitude = diff.num < 0n ? negR(diff) : diff;
-    const show = (v: CalcValue): string => (v.den === 1n ? v.num.toString() : `${v.num}/${v.den}`);
-    return {
-      ok: false, reason: 'equation',
-      text: `Equation check failed: ${formatCanonical(echoOf(shape.expr), lhsVal)} — the claimed value "${shape.rhs}" does not equal it (exact difference lhs − rhs = ${show(diff)}; |difference| = ${show(magnitude)}).`,
-    };
+    case 'bad-equation':
+      return {
+        ok: false, reason: 'equation',
+        text: `Unsupported equation: "${truncate(shape.expr)}" is not an expression I can check against that value. Re-send it as "<expr> = <value>" (e.g. "2 + 3 = 5") or just the expression "${truncate(shape.expr)}".`,
+      };
+    case 'expr':
+    default:
+      return evaluateExprOnly(shape.expr);
   }
-  if (shape.equation) {
-    // An '=' split the input but the rhs is not a usable literal (empty,
-    // as in "2+3==", or a non-literal expression such as "2+3=2*3").
-    // Never silently evaluate the lhs alone: report it explicitly.
-    return {
-      ok: false, reason: 'equation',
-      text: `Unsupported equation: "${truncate(shape.expr)}" is not an expression I can check against that value. Re-send it as "<expr> = <value>" (e.g. "2 + 3 = 5") or just the expression "${truncate(shape.expr)}".`,
-    };
-  }
-  // Bare expression.
-  return evaluateExprOnly(shape.expr);
 }
 
 /**

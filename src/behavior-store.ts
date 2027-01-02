@@ -20,19 +20,95 @@ import {
 } from './posterior.js';
 import type { Opts } from './types.js';
 import type { LedgerView } from './ledger-view.js';
+import { SnapshotCache } from './snapshot-cache.js';
 
 const COLLECTION = 'behavior';
 const POLICY_ID = 'policy';
+const EVENT_COLLECTION = 'behavior-event';
+const CHECKPOINT_INTERVAL = 32;
 
-export interface BehaviorState {
-  classical: ClassicalConditioning;
-  operant: OperantConditioning;
-  loaded: boolean;
-  ok: boolean;
-  error?: string;
-  /** True when the latest persisted policy exists but its TTL has elapsed. */
-  expired?: boolean;
+interface StoredBehaviorEvent {
+  version: 1;
+  context: string;
+  response: string;
+  kind: 'reinforcement' | 'punishment' | 'extinction';
+  magnitude: string;
+  schedule?: Schedule;
+  reason?: string;
 }
+
+let behaviorEventCounter = 0;
+
+function magnitudeText(value: Rational | string | number | undefined): string {
+  if (value && typeof value === 'object' && 'num' in value && 'den' in value) {
+    return `${(value as Rational).num}/${(value as Rational).den}`;
+  }
+  return value === undefined ? '1/2' : String(value);
+}
+
+function storedEventOf(input: BehaviorEventInput): StoredBehaviorEvent {
+  const context = String(input.context || 'context').slice(0, 80);
+  const response = String(input.response || 'response').slice(0, 80);
+  const kind = input.kind === 'punishment' || input.kind === 'extinction' ? input.kind : 'reinforcement';
+  return {
+    version: 1,
+    context,
+    response,
+    kind,
+    magnitude: magnitudeText(input.magnitude),
+    ...(input.schedule ? { schedule: input.schedule } : {}),
+    ...(input.reason ? { reason: String(input.reason) } : {}),
+  };
+}
+
+function eventFromStored(value: unknown): BehaviorEventInput | null {
+  if (!value || typeof value !== 'object') return null;
+  const v = value as Partial<StoredBehaviorEvent>;
+  if (typeof v.context !== 'string' || typeof v.response !== 'string') return null;
+  const kind = v.kind === 'punishment' || v.kind === 'extinction' ? v.kind : 'reinforcement';
+  return {
+    context: v.context,
+    response: v.response,
+    kind,
+    ...(v.magnitude !== undefined ? { magnitude: String(v.magnitude) } : {}),
+    ...(v.schedule ? { schedule: v.schedule as Schedule } : {}),
+    ...(v.reason ? { reason: String(v.reason) } : {}),
+  };
+}
+
+function storedEventId(): string {
+  behaviorEventCounter += 1;
+  return `event:${Date.now().toString(36)}-${process.pid.toString(36)}-${behaviorEventCounter.toString(36)}`;
+}
+
+export type BehaviorState =
+  | {
+    kind: 'ready';
+    classical: ClassicalConditioning;
+    operant: OperantConditioning;
+    loaded: boolean;
+    ok: true;
+    error?: undefined;
+    expired?: undefined;
+  }
+  | {
+    kind: 'expired';
+    classical: ClassicalConditioning;
+    operant: OperantConditioning;
+    loaded: boolean;
+    ok: false;
+    error: string;
+    expired: true;
+  }
+  | {
+    kind: 'corrupt';
+    classical: ClassicalConditioning;
+    operant: OperantConditioning;
+    loaded: false;
+    ok: false;
+    error: string;
+    expired?: undefined;
+  };
 
 export interface BehaviorSummary {
   ok: boolean;
@@ -55,25 +131,54 @@ export interface BehaviorSummary {
 }
 
 export function emptyBehaviorState(ok = true, error?: string, expired = false): BehaviorState {
+  if (expired) {
+    return {
+      kind: 'expired',
+      classical: new ClassicalConditioning(),
+      operant: new OperantConditioning(),
+      loaded: false,
+      ok: false,
+      error: error || 'behavior policy has expired; using unlearned behavior',
+      expired: true,
+    };
+  }
+  if (!ok) {
+    return {
+      kind: 'corrupt',
+      classical: new ClassicalConditioning(),
+      operant: new OperantConditioning(),
+      loaded: false,
+      ok: false,
+      error: error || 'behavior store is unreadable',
+    };
+  }
   return {
+    kind: 'ready',
     classical: new ClassicalConditioning(),
     operant: new OperantConditioning(),
     loaded: false,
-    ok,
-    ...(error ? { error } : {}),
-    ...(expired ? { expired: true } : {}),
+    ok: true,
   };
 }
 
-interface BehaviorCacheEntry {
-  sig: string;
-  value: Record<string, unknown>;
-  at: string;
-  ttlMs?: number;
+export function expiredBehaviorState(loaded: boolean, error = 'behavior policy has expired; using unlearned behavior'): BehaviorState {
+  return {
+    kind: 'expired',
+    classical: new ClassicalConditioning(),
+    operant: new OperantConditioning(),
+    loaded,
+    ok: false,
+    error,
+    expired: true,
+  };
 }
 
 const BEHAVIOR_CACHE_LIMIT = 64;
-const behaviorCache = new Map<string, BehaviorCacheEntry>();
+const BEHAVIOR_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const behaviorCache = new SnapshotCache<Record<string, unknown>>({
+  limit: BEHAVIOR_CACHE_LIMIT,
+  maxBytes: BEHAVIOR_CACHE_MAX_BYTES,
+});
 
 function behaviorFileSig(file: string): string {
   try {
@@ -84,21 +189,12 @@ function behaviorFileSig(file: string): string {
   }
 }
 
-function rememberBehaviorCache(file: string, entry: BehaviorCacheEntry): void {
-  if (behaviorCache.has(file)) behaviorCache.delete(file);
-  behaviorCache.set(file, entry);
-  while (behaviorCache.size > BEHAVIOR_CACHE_LIMIT) {
-    const oldest = behaviorCache.keys().next().value;
-    if (oldest === undefined) break;
-    behaviorCache.delete(oldest);
-  }
-}
-
 function stateFromBehaviorValue(value: Record<string, unknown>): BehaviorState {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return emptyBehaviorState(false, 'behavior store entry is not an object');
   }
   return {
+    kind: 'ready',
     classical: ClassicalConditioning.fromSnapshot(value.classical as ClassicalSnapshot | undefined),
     operant: OperantConditioning.fromSnapshot(value.operant as OperantSnapshot | undefined),
     loaded: true,
@@ -123,39 +219,111 @@ export function loadBehavior(root: string, opts: Opts = {}, now = Date.now()): B
   try {
     const file = learningFile(root, opts);
     const sigBefore = behaviorFileSig(file);
-    const cached = behaviorCache.get(file);
-    if (cached && cached.sig === sigBefore) {
+    behaviorCache.invalidateMismatch(file, sigBefore, 'behavior file changed');
+    const cached = behaviorCache.get(file, sigBefore);
+    if (cached) {
       if (behaviorValueExpired(cached, now)) {
         return emptyBehaviorState(false, 'behavior policy has expired; using unlearned behavior', true);
       }
       return stateFromBehaviorValue(cached.value);
     }
-    const behaviorRows = foldLearning(readLearning(root, opts), now)
-      .filter((e) => e.collection === COLLECTION && e.id === POLICY_ID);
-    const latestAny = behaviorRows[behaviorRows.length - 1];
+    const entries = foldLearning(readLearning(root, opts), now);
+    const checkpoints = entries.filter((e) => e.collection === COLLECTION && e.id === POLICY_ID);
+    const latestAny = checkpoints[checkpoints.length - 1];
     if (latestAny?.status === 'expired') {
       return emptyBehaviorState(false, 'behavior policy has expired; using unlearned behavior', true);
     }
-    const rows = behaviorRows.filter((e) => e.status === 'active');
-    const latest = rows[rows.length - 1];
-    if (!latest) return emptyBehaviorState();
-    const value = latest.value as Record<string, unknown> | null;
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      return emptyBehaviorState(false, 'behavior store entry is not an object');
+    const activeCheckpoint = [...checkpoints].reverse().find((e) => e.status === 'active');
+    const eventEntries = entries
+      .filter((e) => e.collection === EVENT_COLLECTION && e.status === 'active' && (!activeCheckpoint || e.seq > activeCheckpoint.seq))
+      .sort((a, b) => a.seq - b.seq);
+    if (!activeCheckpoint && !eventEntries.length) return emptyBehaviorState();
+    let state = emptyBehaviorState();
+    if (activeCheckpoint) {
+      const value = activeCheckpoint.value as Record<string, unknown> | null;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        return emptyBehaviorState(false, 'behavior store entry is not an object');
+      }
+      state = stateFromBehaviorValue(value as Record<string, unknown>);
     }
-    // Do not cache across a concurrent writer: only remember when the file did
-    // not change while it was read.
+    const events: StoredBehaviorEvent[] = [];
+    for (const row of eventEntries) {
+      const ev = eventFromStored(row.value);
+      if (!ev) return emptyBehaviorState(false, 'behavior event entry is not a valid event');
+      applyBehaviorInput(state, ev);
+      const raw = row.value as StoredBehaviorEvent;
+      events.push(raw);
+    }
+    const snapshotValue = {
+      version: 2,
+      classical: state.classical.snapshot(),
+      operant: state.operant.snapshot(),
+      events: events.length,
+    } as Record<string, unknown>;
+    // Only cache when the learning file did not change during the read.
     if (behaviorFileSig(file) === sigBefore) {
-      rememberBehaviorCache(file, {
+      const rawBytes = JSON.stringify(snapshotValue).length * 2;
+      behaviorCache.set(file, {
         sig: sigBefore,
-        value: value as Record<string, unknown>,
-        at: String(latest.at),
-        ...(latest.ttlMs !== undefined ? { ttlMs: latest.ttlMs } : {}),
-      });
+        value: snapshotValue,
+        at: String(activeCheckpoint?.at ?? eventEntries[eventEntries.length - 1]?.at ?? new Date(now).toISOString()),
+        ...(activeCheckpoint?.ttlMs !== undefined ? { ttlMs: activeCheckpoint.ttlMs } : {}),
+        bytes: rawBytes,
+      }, 'behavior-load');
     }
-    return stateFromBehaviorValue(value as Record<string, unknown>);
+    return state.kind === 'ready' ? { ...state, loaded: true } : state;
   } catch (err) {
     return emptyBehaviorState(false, (err as Error).message);
+  }
+}
+
+function appendBehaviorEvents(
+  root: string,
+  inputs: readonly BehaviorEventInput[],
+  saved: { classical: ClassicalConditioning; operant: OperantConditioning; loaded?: boolean; expired?: boolean },
+  opts: Opts,
+  meta: { reason?: string; evidence?: readonly string[]; now?: number },
+): { ok: boolean; error?: string } {
+  try {
+    const at = meta.now !== undefined ? new Date(meta.now).toISOString() : undefined;
+    for (const input of inputs) {
+      const event = storedEventOf(input);
+      appendLearning(root, {
+        collection: EVENT_COLLECTION,
+        id: storedEventId(),
+        value: event,
+        evidence: [...new Set((input.evidence || []).map(String))],
+        reason: input.reason || `${event.kind} ${event.context}/${event.response}`,
+        ...(at ? { at } : {}),
+      }, opts);
+    }
+    const entries = foldLearning(readLearning(root, opts), meta.now ?? Date.now());
+    const checkpoints = entries.filter((e) => e.collection === COLLECTION && e.id === POLICY_ID);
+    const activeCheckpoint = [...checkpoints].reverse().find((e) => e.status === 'active');
+    const pending = entries.filter((e) => e.collection === EVENT_COLLECTION && e.status === 'active'
+      && (!activeCheckpoint || e.seq > activeCheckpoint.seq)).length;
+    const needsCheckpoint = saved.expired === true || pending >= CHECKPOINT_INTERVAL;
+    if (needsCheckpoint) {
+      saved.classical.prune();
+      saved.operant.prune();
+      appendLearning(root, {
+        collection: COLLECTION,
+        id: POLICY_ID,
+        value: {
+          version: 2,
+          classical: saved.classical.snapshot(),
+          operant: saved.operant.snapshot(),
+          events: pending,
+          checkpoint: true,
+        },
+        evidence: [...new Set((meta.evidence || []).map(String))],
+        reason: meta.reason || 'behavior checkpoint',
+        ...(at ? { at } : {}),
+      }, opts);
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
   }
 }
 
@@ -183,15 +351,9 @@ export function saveBehavior(
       reason: meta.reason || 'behaviorist conditioning update',
       ...(meta.now !== undefined ? { at: new Date(meta.now).toISOString() } : {}),
     }, opts);
-    const file = learningFile(root, opts);
-    const sig = behaviorFileSig(file);
-    if (sig !== 'absent') {
-      rememberBehaviorCache(file, {
-        sig,
-        value: value as unknown as Record<string, unknown>,
-        at: String(row.at),
-      });
-    }
+    // Do not cache after writing: a concurrent writer may append between our
+    // write and the final stat, and caching that merged signature under our own
+    // older value would hide the other writer's row on the next load.
     return { ok: true, row };
   } catch (err) {
     return { ok: false, error: (err as Error).message };
@@ -259,12 +421,15 @@ export function recordBehaviorEvent(root: string, input: BehaviorEventInput, opt
   classical?: { prediction?: Rational; error?: Rational };
 } {
   const loaded = loadBehavior(root, opts);
-  const state = loaded.expired
-    ? { ...emptyBehaviorState(), loaded: loaded.loaded, expired: true }
-    : loaded;
-  if (!state.ok) return { ok: false, error: state.error || 'behavior store is unreadable' };
+  if (!loaded.ok && !loaded.expired) return { ok: false, error: loaded.error || 'behavior store is unreadable' };
+  const state = loaded.expired ? emptyBehaviorState() : loaded;
   const applied = applyBehaviorInput(state, input);
-  const saved = saveBehavior(root, state.classical, state.operant, opts, {
+  const saved = appendBehaviorEvents(root, [input], {
+    classical: state.classical,
+    operant: state.operant,
+    loaded: loaded.loaded,
+    expired: Boolean(loaded.expired),
+  }, opts, {
     reason: loaded.expired ? `learning resumed after TTL expiry (${applied.reason})` : applied.reason,
     evidence: applied.evidence,
   });
@@ -291,10 +456,8 @@ export function recordBehaviorEvents(root: string, inputs: readonly BehaviorEven
   const list = Array.isArray(inputs) ? inputs : [];
   if (!list.length) return { ok: true, events: 0, results: [] };
   const loaded = loadBehavior(root, opts);
-  const state = loaded.expired
-    ? { ...emptyBehaviorState(), loaded: loaded.loaded, expired: true }
-    : loaded;
-  if (!state.ok) return { ok: false, error: state.error || 'behavior store is unreadable', events: 0, results: [] };
+  if (!loaded.ok && !loaded.expired) return { ok: false, error: loaded.error || 'behavior store is unreadable', events: 0, results: [] };
+  const state = loaded.expired ? emptyBehaviorState() : loaded;
   const applied: AppliedBehaviorEvent[] = [];
   for (const input of list) applied.push(applyBehaviorInput(state, input));
   const evidence = [...new Set(applied.flatMap((a) => a.evidence))];
@@ -303,10 +466,14 @@ export function recordBehaviorEvents(root: string, inputs: readonly BehaviorEven
     : list.length === 1
       ? applied[0]!.reason
       : `batch ${list.length} behavior event${list.length === 1 ? '' : 's'}: ${applied.slice(0, 3).map((a) => a.reason).join('; ')}${list.length > 3 ? '; ...' : ''}`;
-  const saved = saveBehavior(root, state.classical, state.operant, opts, {
+  const saved = appendBehaviorEvents(root, list, {
+    classical: state.classical,
+    operant: state.operant,
+    loaded: loaded.loaded,
+    expired: Boolean(loaded.expired),
+  }, opts, {
     reason,
     evidence,
-    events: list.length,
   });
   if (!saved.ok) return { ok: false, error: saved.error || 'could not persist behavior update', events: list.length, results: [] };
   return {

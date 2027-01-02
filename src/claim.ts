@@ -242,6 +242,15 @@ export function verify<T>(
   const extra = validEvidence(outcome.evidence);
   const evidence = [...validEvidence(claim.evidence), ...extra];
   const value = outcome.value !== undefined ? outcome.value : claim.value;
+  // A contradicted claim is terminal: even a later passing check cannot
+  // launder it into proven or silently replace the counterexample.
+  if (outcome.ok && claim.status === 'contradicted') {
+    return {
+      ...claim,
+      evidence: [...validEvidence(claim.evidence), ...extra],
+      reason: `promotion refused: a contradicted claim is terminal without an explicit supersede (${claim.reason || 'counterexample exists'})`,
+    };
+  }
   // The same rule the constructors enforce has to hold for the one transition
   // that mints `proven`: a check that passed without naming any evidence is not
   // evidence. Fail closed rather than manufacture the state `proven()` forbids.
@@ -495,6 +504,18 @@ export const CLAIM_TRANSITIONS: Readonly<Record<ClaimStatus, readonly ClaimStatu
   invalidated: ['proven', 'observed', 'derived', 'estimated', 'contradicted'],
   contradicted: [],
 };
+
+/** Single place that answers whether a status transition is legal in the lattice. */
+export function canTransitionClaim(from: ClaimStatus, to: ClaimStatus): boolean {
+  return from === to || CLAIM_TRANSITIONS[from].includes(to);
+}
+
+/** Fail closed if a caller attempts a transition the declared lattice forbids. */
+export function assertLegalClaimTransition(from: ClaimStatus, to: ClaimStatus): void {
+  if (!canTransitionClaim(from, to)) {
+    throw new Error(`illegal claim transition ${from} -> ${to}`);
+  }
+}
 
 /** Fail closed when a transitioned claim violates the evidence lattice invariants. */
 export function assertClaimInvariants<T>(claim: Claim<T>): Claim<T> {

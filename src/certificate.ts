@@ -26,10 +26,27 @@ import type { Change, Hunk, Op } from './types.js';
 /** What one hunk does, in the edit-rule taxonomy. */
 export type EditRule = 'insert' | 'delete' | 'replace' | 'mixed' | 'noop';
 
+/** Explicit anchor decision state; `unique` is derived compatibility data. */
+export type AnchorState =
+  | {
+    kind: 'found';
+    tier: string;
+    unique: true;
+    pad: number;
+    drift: number | null;
+    anchorSha?: string;
+    offset?: number;
+    length?: number;
+  }
+  | { kind: 'no-match'; tier: string; reason: string }
+  | { kind: 'ambiguous'; tier: string; candidates: number; reason: string };
+
 /** What the engine can prove about where a hunk anchors. */
 export interface AnchorProof {
+  /** Canonical discriminated state; use this instead of boolean flags. */
+  state: AnchorState;
   tier: string;
-  /** True only when the anchor was proved unique against the read bytes. */
+  /** Compatibility projection: true only in the `found` state. */
   unique: boolean;
   /** Context lines grown on each side to reach uniqueness. */
   pad: number;
@@ -149,15 +166,38 @@ function hunkCertificate(hunk: Hunk, index: number): HunkCertificate {
     oldSha: sha256(old),
     newSha: sha256(nw),
     anchor: receipt
-      ? {
-        tier: String(receipt.tier ?? 'unknown'),
-        unique: receipt.unique === true,
-        pad: Number(receipt.pad) || 0,
-        drift: receipt.drift == null ? null : Number(receipt.drift),
-        ...(typeof receipt.probability === 'string' && receipt.probability ? { probability: receipt.probability } : {}),
-        ...(Number.isFinite(receipt.offset) ? { offset: Number(receipt.offset) } : {}),
-        ...(Number.isFinite(receipt.length) ? { length: Number(receipt.length) } : {}),
-      }
+      ? (() => {
+        const tier = String(receipt.tier ?? 'unknown');
+        const unique = receipt.unique === true;
+        const pad = Number(receipt.pad) || 0;
+        const drift = receipt.drift == null ? null : Number(receipt.drift);
+        const offset = Number.isFinite(receipt.offset) ? Number(receipt.offset) : undefined;
+        const length = Number.isFinite(receipt.length) ? Number(receipt.length) : undefined;
+        const anchorState: AnchorState = unique
+          ? {
+            kind: 'found', tier, unique: true, pad, drift,
+            ...(typeof receipt.anchorSha === 'string' && receipt.anchorSha ? { anchorSha: receipt.anchorSha } : {}),
+            ...(offset !== undefined ? { offset } : {}),
+            ...(length !== undefined ? { length } : {}),
+          }
+          : tier === 'stale' || tier === 'truncated'
+            ? { kind: 'no-match', tier, reason: tier === 'truncated' ? 'read result truncated' : 'anchor not found' }
+            : {
+              kind: 'ambiguous', tier,
+              candidates: Math.max(2, Number(receipt.candidates) || 2),
+              reason: 'anchor matched multiple regions',
+            };
+        return {
+          state: anchorState,
+          tier,
+          unique,
+          pad,
+          drift,
+          ...(typeof receipt.probability === 'string' && receipt.probability ? { probability: receipt.probability } : {}),
+          ...(offset !== undefined ? { offset } : {}),
+          ...(length !== undefined ? { length } : {}),
+        };
+      })()
       : null,
     ...(Array.isArray(receipt?.evidence)
       ? { evidence: receipt!.evidence.filter((e) => isModelFreeEvidence(e)).map((e) => ({

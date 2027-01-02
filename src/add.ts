@@ -49,21 +49,38 @@ export class AddManager {
   private readonly levels: Map<string, number>;
   private readonly domains: Map<string, readonly string[]>;
   private readonly maxNodes?: bigint;
+  private readonly maxMemoEntries?: bigint;
+  private readonly maxApplyCalls?: bigint;
   private applyCalls = 0;
 
   constructor(
     order: readonly string[],
     domains: ReadonlyMap<string, readonly string[]>,
-    opts: { maxNodes?: bigint } = {},
+    opts: { maxNodes?: bigint; maxMemoEntries?: bigint; maxApplyCalls?: bigint } = {},
   ) {
     this.levels = new Map(order.map((name, index) => [name, index]));
     this.domains = new Map(domains);
     if (opts.maxNodes !== undefined) this.maxNodes = opts.maxNodes;
+    this.maxMemoEntries = opts.maxMemoEntries ?? (opts.maxNodes !== undefined ? opts.maxNodes * 64n : undefined);
+    this.maxApplyCalls = opts.maxApplyCalls ?? (opts.maxNodes !== undefined ? opts.maxNodes * 64n : undefined);
   }
 
   private reserveNode(): void {
     if (this.maxNodes !== undefined && BigInt(this.nodes.length) >= this.maxNodes) {
       throw new AddBudgetError(this.maxNodes);
+    }
+  }
+
+  private reserveMemoEntry(): void {
+    if (this.maxMemoEntries === undefined) return;
+    const used = BigInt(this.applyMemo.size + this.restrictMemo.size + this.sumMemo.size);
+    if (used >= this.maxMemoEntries) throw new AddBudgetError(this.maxMemoEntries);
+  }
+
+  private reserveApplyCall(): void {
+    this.applyCalls += 1;
+    if (this.maxApplyCalls !== undefined && BigInt(this.applyCalls) > this.maxApplyCalls) {
+      throw new AddBudgetError(this.maxApplyCalls);
     }
   }
 
@@ -123,7 +140,7 @@ export class AddManager {
     const memoKey = `${op}\u0000${a}\u0000${b}`;
     const memo = this.applyMemo.get(memoKey);
     if (memo !== undefined) return memo;
-    this.applyCalls += 1;
+    this.reserveApplyCall();
     const na = this.node(a);
     const nb = this.node(b);
     let result: number;
@@ -131,6 +148,7 @@ export class AddManager {
       if (op === 'add') result = this.terminal(addR(na.value, nb.value));
       else if (op === 'mul') result = this.terminal(mulR(na.value, nb.value));
       else result = this.terminal(subR(na.value, nb.value));
+      this.reserveMemoEntry();
       this.applyMemo.set(memoKey, result);
       return result;
     }
@@ -151,6 +169,7 @@ export class AddManager {
       children.push(this.apply(op, ca, cb));
     }
     result = this.decision(variable, children);
+    this.reserveMemoEntry();
     this.applyMemo.set(memoKey, result);
     return result;
   }
@@ -181,6 +200,7 @@ export class AddManager {
         result = node;
       }
     }
+    this.reserveMemoEntry();
     this.restrictMemo.set(memoKey, result);
     return result;
   }
@@ -209,6 +229,7 @@ export class AddManager {
     } else {
       result = this.scalarMultiply(node, domainSize);
     }
+    this.reserveMemoEntry();
     this.sumMemo.set(memoKey, result);
     return result;
   }

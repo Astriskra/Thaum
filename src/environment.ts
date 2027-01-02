@@ -169,22 +169,31 @@ interface DirIndex {
   files: Map<string, string>;
 }
 
+const DIR_INDEX_CACHE = new Map<string, DirIndex | null>();
+const DIR_INDEX_CACHE_LIMIT = 256;
+
 function readDirIndex(dir: string): DirIndex | null {
+  if (DIR_INDEX_CACHE.has(dir)) return DIR_INDEX_CACHE.get(dir) ?? null;
+  let result: DirIndex | null = null;
   try {
     const entries = readdirEntries(dir, { withFileTypes: true });
     const files = new Map<string, string>();
     for (const entry of entries) {
       if (entry.isFile() || entry.isSymbolicLink()) files.set(entry.name.toLowerCase(), entry.name);
     }
-    return { dir, files };
+    result = { dir, files };
   } catch {
-    return null;
+    result = null;
   }
+  if (DIR_INDEX_CACHE.size >= DIR_INDEX_CACHE_LIMIT) {
+    const oldest = DIR_INDEX_CACHE.keys().next().value;
+    if (oldest !== undefined) DIR_INDEX_CACHE.delete(oldest);
+  }
+  DIR_INDEX_CACHE.set(dir, result);
+  return result;
 }
 
 function windowsExtensions(pathEnv: string): string[] {
-  const raw = pathEnv.split(delimiter).join(';');
-  void raw;
   const pathext = process.env.PATHEXT || process.env.Pathext || '.COM;.EXE;.BAT;.CMD';
   const list = pathext.split(';').map((e) => e.trim().toLowerCase()).filter(Boolean);
   return list.length ? list : ['.exe', '.cmd', '.bat', '.com'];
@@ -214,7 +223,10 @@ export function findExecutableOnPath(
       if (actual) {
         const full = join(dir, actual);
         try {
-          if (statSync(full).isFile()) return full;
+          const st = statSync(full);
+          if (!st.isFile()) continue;
+          if (platform !== 'win32' && (st.mode & 0o111) === 0) continue;
+          return full;
         } catch {
           /* unreadable entry: keep looking */
         }

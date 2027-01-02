@@ -185,8 +185,8 @@ function buildLineStarts(text: string): Uint32Array {
   let lines = 1;
   for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) lines += 1;
   // A file with more than 4 billion lines cannot be addressed by a Uint32Array;
-  // no source file is, and silently wrapping would corrupt every line number.
-  if (lines > 0xffffffff) return EMPTY;
+  // fail loudly rather than silently returning an empty index.
+  if (lines > 0xffffffff) throw new RangeError('file has more than 4,294,967,295 lines; cannot build a Uint32 line index');
   const starts = new Uint32Array(lines);
   let at = 0;
   for (let i = 0; i < lines; i += 1) {
@@ -450,8 +450,14 @@ export function locateIn(index: FileIndex, oldString: unknown, opts: Opts = {}):
  * ambiguous. `locate`'s exact tier counts in the same unit, so an anchor that is
  * unique here is never sent through re-anchoring as if it were not.
  */
+export function countPlacementsIn(index: FileIndex, needle: unknown, cap = MAX_PLACEMENTS): number {
+  const target = String(needle ?? '');
+  if (!target) return 0;
+  return index.countExact(target, cap);
+}
+
 export function countPlacements(haystack: unknown, needle: unknown, cap = MAX_PLACEMENTS): number {
   const target = String(needle ?? '');
   if (!target) return 0;
-  return indexOf(String(haystack ?? '')).countExact(target, cap);
+  return countPlacementsIn(indexOf(String(haystack ?? '')), target, cap);
 }

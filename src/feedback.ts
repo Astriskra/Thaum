@@ -264,6 +264,76 @@ export const SIGNAL_RULES: readonly SignalRule[] = [
 /** Ordered capability/attempt gates applied after signal classification. */
 export const FEEDBACK_GATES = ['canRead', 'attempted'] as const;
 
+export type FeedbackGate = (typeof FEEDBACK_GATES)[number];
+
+export type RecoveryPhase = 'classified' | 'ready' | 'blocked';
+
+export interface RecoveryState {
+  phase: RecoveryPhase;
+  reason: string;
+  action: RecoveryAction;
+  rationale: string;
+  count: number | null;
+  suggestedPath: string | null;
+  tried: boolean;
+  blockedBy?: FeedbackGate;
+}
+
+const ACTION_NEEDS_READ = new Set<RecoveryAction>(['reread', 'ask', 'replace-all', 'fix-path']);
+
+const FEEDBACK_GATE_STEPS: Record<FeedbackGate, (state: RecoveryState, ctx: FeedbackContext) => RecoveryState> = {
+  canRead: (state, ctx) => {
+    if (state.phase !== 'classified') return state;
+    if (ctx.canRead === false && ACTION_NEEDS_READ.has(state.action)) {
+      return {
+        ...state,
+        phase: 'blocked',
+        action: 'none',
+        tried: Boolean(ctx.attempted || state.tried),
+        blockedBy: 'canRead',
+        rationale: 'there is no read tool exposed by the harness, so I cannot re-read the file to repair this; re-send the change with more context or read the file yourself.',
+      };
+    }
+    return state;
+  },
+  attempted: (state, ctx) => {
+    if (state.phase !== 'classified') return state;
+    if (ctx.attempted && state.action !== 'none' && state.action !== 'skip') {
+      const retried = state.action === 'fix-path'
+        ? 'I already tried the path the harness named and the harness rejected the edit there too'
+        : 'I already re-read the file and re-emitted the edit from its current bytes, and the harness rejected it again';
+      return {
+        ...state,
+        phase: 'blocked',
+        action: 'none',
+        tried: true,
+        blockedBy: 'attempted',
+        rationale: `${retried}, so I report it instead of looping.`,
+      };
+    }
+    return state;
+  },
+};
+
+/**
+ * Run the declared capability/attempt gates in order over a classified signal.
+ * Returned state is always either `ready` or `blocked` (never an implicit
+ * combination of capability booleans).
+ */
+export function transitionRecovery(
+  classified: Omit<RecoveryState, 'phase'> & { phase?: 'classified' },
+  ctx: FeedbackContext = {},
+): RecoveryState {
+  let state: RecoveryState = { ...classified, phase: 'classified' };
+  for (const gate of FEEDBACK_GATES) {
+    const step = FEEDBACK_GATE_STEPS[gate];
+    const next = step(state, ctx);
+    if (next !== state) return next;
+  }
+  if (state.phase === 'classified') state = { ...state, phase: 'ready' };
+  return state;
+}
+
 /**
  * Reason about one harness rejection.
  *
@@ -346,38 +416,23 @@ export function analyzeFailure(failure: FeedbackFailure, ctx: FeedbackContext = 
   }
 
   const reason = base.reason;
-
-  // Without a read tool the engine cannot re-read the file, so a recovery that
-  // depends on that must not be claimed; the report says why instead.
-  if (ctx.canRead === false && (action === 'reread' || action === 'ask' || action === 'replace-all' || action === 'fix-path')) {
-    return finish({
-      ...base,
-      reason,
-      action: 'none',
-      count,
-      suggestedPath,
-      tried: false,
-      rationale: 'there is no read tool exposed by the harness, so I cannot re-read the file to repair this; re-send the change with more context or read the file yourself.',
-    });
-  }
-
-  // A retry that already ran and was rejected again is not repeated.
-  if (ctx.attempted && action !== 'none' && action !== 'skip') {
-    const retried = action === 'fix-path'
-      ? 'I already tried the path the harness named and the harness rejected the edit there too'
-      : 'I already re-read the file and re-emitted the edit from its current bytes, and the harness rejected it again';
-    return finish({
-      ...base,
-      reason,
-      action: 'none',
-      count,
-      suggestedPath,
-      tried: true,
-      rationale: `${retried}, so I report it instead of looping.`,
-    });
-  }
-
-  return finish({ ...base, reason, action, count, suggestedPath, rationale });
+  const decision = transitionRecovery({
+    reason,
+    action,
+    rationale,
+    count,
+    suggestedPath,
+    tried: base.tried,
+  }, ctx);
+  return finish({
+    ...base,
+    reason,
+    action: decision.action,
+    count: decision.count,
+    suggestedPath: decision.suggestedPath,
+    tried: decision.tried,
+    rationale: decision.rationale,
+  });
 }
 
 /** Reason about every rejected call in the turn, in order. */

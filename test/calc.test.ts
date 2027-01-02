@@ -26,6 +26,7 @@ test('calc: full-string expression triggers', () => {
 
 test('calc: strips the opencode @N@ tail from expressions', () => {
   assert.deepEqual(calcExpression('2 + 2\n\n@1@'), {
+    kind: 'expr',
     expr: '2 + 2',
     rhs: null,
     terminator: null,
@@ -44,6 +45,7 @@ test('calc: operator normalisation × ÷ −', () => {
 test('calc: trailing = / =? / 等于几 / 等于多少 are stripped', () => {
   assert.equal(calc('1+1='), '1 + 1 = 2');
   assert.deepEqual(calcExpression('1+1='), {
+    kind: 'expr',
     expr: '1+1',
     rhs: null,
     terminator: '=',

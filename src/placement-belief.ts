@@ -211,7 +211,10 @@ export function placementBelief(input: BellPlacementInput): PlacementEvidence {
 
   const hasEvidence = placements.length > 0 || (input.alignment?.length ?? 0) > 0;
   const evidenceEmpty = !hasEvidence && conflict.num === 0n;
-  const effectiveMass: Mass = evidenceEmpty ? vacuous() : { ...mass, conflict };
+  const conflictExceeds = compareRationals(conflict, maxConflict) >= 0;
+  const effectiveMass: Mass = evidenceEmpty
+    ? vacuous()
+    : { ...mass, conflict, ...((gated || conflictExceeds) ? { lastConflict: conflict } : {}) };
   const decision = decide(effectiveMass, {
     minBelief: parsePolicyRational(policy.minBelief),
     maxConflict,
