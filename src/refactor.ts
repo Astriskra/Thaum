@@ -426,7 +426,7 @@ export function renameSymbol(request: RenameSymbolRequest): RefactorResult {
     kind: 'refactor',
     id: `rename:${targetFile}:${from}->${to}`,
     digest: sha256(original),
-    note: `${spans.length} occurrence(s) renamed in ${targetFile}`,
+    note: `${spans.length} occurrence${spans.length === 1 ? '' : 's'} renamed in ${targetFile}`,
   }], { about: [targetFile] });
   const ops = writeOps(input, output);
   return finish({
@@ -599,7 +599,7 @@ export function extractFunction(request: ExtractFunctionRequest): RefactorResult
     if (!allowed.has(ref.name) && !free.includes(ref.name)) free.push(ref.name);
   }
   if (free.length) {
-    const reason = `the selected region references free identifier(s) not declared inside it or given as params: ${free.join(', ')}`;
+    const reason = `the selected region references free identifiers not declared inside it or given as params: ${free.join(', ')}`;
     return refusal('extract', providerId, input, unknown<boolean>(reason, { about: [file] }), [reason]);
   }
   // A local declared inside the region and referenced outside it would lose its
@@ -753,7 +753,7 @@ export function inlineFunction(request: InlineFunctionRequest): RefactorResult {
   if (calls.length !== 1) {
     const reason = calls.length === 0
       ? `"${name}" has no call site to inline in ${file}`
-      : `"${name}" has ${calls.length} reference(s) in ${file}; only a unique call site is inlined`;
+      : `"${name}" has ${calls.length} reference${calls.length === 1 ? '' : 's'} in ${file}; only a unique call site is inlined`;
     return refusal('inline', providerId, input, calls.length === 0
       ? contradicted(false, reason) : unknown<boolean>(reason), [reason]);
   }

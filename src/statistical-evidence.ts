@@ -98,12 +98,12 @@ export function realEValueWilson(
   const sufficient = eSufficient(seq.bet, alpha);
   const wilsonOk = trials >= minObservations && wilson.high > 0;
   const ok = trials >= minObservations && sufficient && wilsonOk;
-  const detail = `${label}: ${successes}/${trials} observed row outcome(s) (${failures} control/failure);`
+  const detail = `${label}: ${successes}/${trials} observed row outcome${trials === 1 ? '' : 's'} (${failures} control/failure);`
     + ` exact e-value ${eValue.num}/${eValue.den} ${sufficient ? '>=' : '<'} ${threshold.num}/${threshold.den}`
     + ` (p0=${p0.num}/${p0.den}, p1=${p1.num}/${p1.den}, alpha=${alpha.num}/${alpha.den});`
     + ` Wilson 95% [${wilson.low.toFixed(4)}, ${wilson.high.toFixed(4)}] center=${formatRational(wilson.center, 4)}`;
   return {
     ok, trials, successes, failures, p0, p1, alpha, eValue, threshold, sufficient, wilson, wilsonOk,
-    detail: ok ? detail : `${detail}; ${trials < minObservations ? `needs at least ${minObservations} observation(s)` : 'e-value not sufficient'}`,
+    detail: ok ? detail : `${detail}; ${trials < minObservations ? `needs at least ${minObservations} observation${minObservations === 1 ? '' : 's'}` : 'e-value not sufficient'}`,
   };
 }

@@ -53,20 +53,20 @@ test('file overview reports declarations, exports, imports and importers with ev
   assert.equal(util.kind, 'file-overview');
   assert.equal(util.status, 'confirmed');
   assert.equal(util.evidenceClass, 'fact');
-  assert.match(util.text, /`src\/util\.ts` is a typescript source file with 3 line\(s\)/);
-  assert.match(util.text, /top-level declaration\(s\): 2 functions, 1 constants/);
-  assert.match(util.text, /Exports: 2 name\(s\)/);
+  assert.match(util.text, /`src\/util\.ts` is a typescript source file with 3 lines/);
+  assert.match(util.text, /top-level declarations: 2 functions, 1 constant/);
+  assert.match(util.text, /Exports: 2 names/);
   assert.match(util.text, /`MAX`/);
   assert.match(util.text, /`helper`/);
   assert.match(util.text, /Other top-level declarations \(not exported directly\): `internal`/);
-  assert.match(util.text, /Imported by 1 indexed file\(s\): `src\/app\.ts`/);
+  assert.match(util.text, /Imported by 1 indexed file: `src\/app\.ts`/);
   assert.match(util.text, /does not infer runtime behaviour/);
   assert.ok(util.evidence.some((e) => e.file === 'src/util.ts' && e.line === 2));
   assert.ok(util.evidence.some((e) => e.file === 'src/app.ts' && /imports/.test(e.detail || '')));
 
   const app = answerCodeQuestion('summarize src/app.ts', { root })!;
   assert.equal(app.kind, 'file-overview');
-  assert.match(app.text, /Imports 1 module\(s\): `\.\/util` \(local `src\/util\.ts`\)/);
+  assert.match(app.text, /Imports 1 module: `\.\/util` \(local `src\/util\.ts`\)/);
   assert.match(app.text, /`App`/);
   assert.equal((app.data as any).importedBy.length, 0);
 

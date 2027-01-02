@@ -376,7 +376,7 @@ export function evaluateProposalReplay(root: string, proposal: Pick<Proposal, 'k
   void opts;
   return {
     txns: txns.size, updates, avoided: 0,
-    detail: `projected over ${txns.size} journaled txn(s) (${updates} update op(s)); failure avoidance is not inferred from evidence counts`,
+    detail: `projected over ${txns.size} journaled txn${txns.size === 1 ? '' : 's'} (${updates} update op${updates === 1 ? '' : 's'}); failure avoidance is not inferred from evidence counts`,
   };
 }
 
@@ -400,7 +400,7 @@ function heldOutStrategyCheck(matchingRows: Array<Record<string, any>>, sr: { ac
   if (!held.length) {
     return {
       name: 'held-out-conformal', ok: false, heldOutAccepted: 0, heldOutFailures: 0,
-      detail: `no held-out row after deterministic split (${ordered.length} matching row(s)); fails closed`,
+      detail: `no held-out row after deterministic split (${ordered.length} matching row${ordered.length === 1 ? '' : 's'}); fails closed`,
     };
   }
   const okRow = (r: Record<string, any>) => r.tags?.verdict === 'ok';
@@ -417,7 +417,7 @@ function heldOutStrategyCheck(matchingRows: Array<Record<string, any>>, sr: { ac
     ok: precisionOk && conformalOk,
     heldOutAccepted: hOk,
     heldOutFailures: hBad,
-    detail: `deterministic split: calibration ${calibration.length} row(s), held-out ${held.length} row(s); held-out ${hOk} ok/${hBad} failed (precision ${hPrecision.num}/${hPrecision.den}); exact held-out conformal failure p=${conformal.num}/${conformal.den}`,
+    detail: `deterministic split: calibration ${calibration.length} row${calibration.length === 1 ? '' : 's'}, held-out ${held.length} row${held.length === 1 ? '' : 's'}; held-out ${hOk} ok/${hBad} failed (precision ${hPrecision.num}/${hPrecision.den}); exact held-out conformal failure p=${conformal.num}/${conformal.den}`,
   };
 }
 
@@ -468,24 +468,24 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
   };
   if (badClean >= min && current.verify !== true) {
     addTrigger('verify', true,
-      `${badClean} 'bad' feedback row(s) arrived with no warnings: the service was confidently wrong. `
+      `${badClean} 'bad' feedback row${badClean === 1 ? '' : 's'} arrived with no warnings: the service was confidently wrong. `
       + 'Verifying the touched files after applying closes that gap.',
       badCleanRows);
   }
   if (stale >= min && current.preflightRead !== true) {
     addTrigger('preflightRead', true,
-      `${stale} anchor(s) were stale or ambiguous. Reading the file before planning makes the anchor come from real bytes.`,
+      `${stale} anchor${stale === 1 ? '' : 's'} were stale or ambiguous. Reading the file before planning makes the anchor come from real bytes.`,
       staleRows);
   }
   if (notFound >= min && current.preflightRead !== true) {
     addTrigger('preflightRead', true,
-      `The harness rejected ${notFound} edit(s) because the removed lines were not in the file. `
+      `The harness rejected ${notFound} edit${notFound === 1 ? '' : 's'} because the removed lines were not in the file. `
       + 'Reading the file before planning anchors the change to the bytes that are actually there.',
       notFoundRows);
   }
   if (ambiguous >= min && current.preflightRead !== true) {
     addTrigger('preflightRead', true,
-      `The harness rejected ${ambiguous} edit(s) because the removed lines matched more than one place. `
+      `The harness rejected ${ambiguous} edit${ambiguous === 1 ? '' : 's'} because the removed lines matched more than one place. `
       + 'Reading the file first turns "matches in three files" into one concrete choice.',
       ambiguousRows);
   }
@@ -498,7 +498,7 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
   const apiPropagatedRows = rows.filter((r) => r.name === 'api_impact' && r.tags?.verdict === 'propagated');
   if (apiPropagatedRows.length >= min && current.verify !== true) {
     addTrigger('verify', true,
-      `${apiPropagatedRows.length} API declaration change(s) propagated call-site edits automatically without read-back. `
+      `${apiPropagatedRows.length} API declaration change${apiPropagatedRows.length === 1 ? '' : 's'} propagated call-site edits automatically without read-back. `
       + 'Verifying touched files after applying checks those forced edits against the real bytes.',
       apiPropagatedRows);
   }
@@ -508,14 +508,14 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
     if (evidenceRows.length < min) return;
     const quorum = quorumFor(evidenceRows, min);
     const prediction = configReplay(
-      `counterfactual replay over ${evidenceRows.length} recorded evidence row(s)`,
-      `${evidenceRows.length} affected event(s)`,
+      `counterfactual replay over ${evidenceRows.length} recorded evidence row${evidenceRows.length === 1 ? '' : 's'}`,
+      `${evidenceRows.length} affected event${evidenceRows.length === 1 ? '' : 's'}`,
       key === 'repoSearchMaxFiles' ? 'raising the per-repo search budget lets the bounded walk reach the target file' : 'the signed change addresses the recorded failures',
       evidenceRows.length,
       0,
     );
     const checks: ProposalCheck[] = [
-      { name: 'evidence-quorum', ok: quorum.ok, detail: quorum.legacy ? `${evidenceRows.length} legacy row(s) >= ${min}` : `${quorum.turns} turn(s), ${quorum.sessions} session(s), ${quorum.paths} path(s)` },
+      { name: 'evidence-quorum', ok: quorum.ok, detail: quorum.legacy ? `${evidenceRows.length} legacy row${evidenceRows.length === 1 ? '' : 's'} >= ${min}` : `${quorum.turns} turn${quorum.turns === 1 ? '' : 's'}, ${quorum.sessions} session${quorum.sessions === 1 ? '' : 's'}, ${quorum.paths} path${quorum.paths === 1 ? '' : 's'}` },
       statisticalSupportCheck(`${key} target rows`, rows, evidenceRows, min),
       { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
       { name: 'config-value', ok: typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value) && value > 0), detail: `${key}=${JSON.stringify(value)}` },
@@ -558,9 +558,9 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       if (failuresAfter >= Number(pv.beforeFailures ?? 0)) {
         const restore: Record<string, unknown> = {};
         for (const k of Object.keys(pv.configPatch)) restore[k] = pv.configBefore?.[k];
-        const prediction = configReplay('outcome window after signing', `${relevant.length} later event(s)`, 'failure count did not improve; restore the previous setting', 0, 0);
+        const prediction = configReplay('outcome window after signing', `${relevant.length} later event${relevant.length === 1 ? '' : 's'}`, 'failure count did not improve; restore the previous setting', 0, 0);
         const checks: ProposalCheck[] = [
-          { name: 'outcome-window', ok: true, detail: `${relevant.length} >= ${window} later event(s)` },
+          { name: 'outcome-window', ok: true, detail: `${relevant.length} >= ${window} later event${window === 1 ? '' : 's'}` },
           { name: 'no-improvement', ok: true, detail: `failures after=${failuresAfter}, before=${Number(pv.beforeFailures ?? 0)}` },
           { name: 'config-current', ok: changed, detail: 'the signed value is still active' },
           { name: 'journal-replay', ok: true, detail: journalReplayDetail(root) },
@@ -583,20 +583,20 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
     const prediction = key === 'verify'
       ? configReplay(
         'counterfactual replay over recorded ledger outcomes',
-        `${Math.max(badClean, failedAny)} risky turn(s) without read-back`,
+        `${Math.max(badClean, failedAny)} risky turn${Math.max(badClean, failedAny) === 1 ? '' : 's'} without read-back`,
         'read-back verification catches mismatches before they are claimed as applied',
         Math.max(badClean, failedAny),
         0,
       )
       : configReplay(
         'counterfactual replay over recorded anchor/edit outcomes',
-        `${stale + actualFailed + ambiguous} blind/stale edit attempt(s)`,
+        `${stale + actualFailed + ambiguous} blind/stale edit attempt${stale + actualFailed + ambiguous === 1 ? '' : 's'}`,
         'preflight read anchors to the bytes that are actually on disk',
         stale + actualFailed + ambiguous,
         0,
       );
     const checks: ProposalCheck[] = [
-      { name: 'evidence-quorum', ok: quorum.ok, detail: quorum.legacy ? `${t.rows.length} legacy row(s) >= ${min}` : `${quorum.turns} turn(s), ${quorum.sessions} session(s), ${quorum.paths} path(s)` },
+      { name: 'evidence-quorum', ok: quorum.ok, detail: quorum.legacy ? `${t.rows.length} legacy row${t.rows.length === 1 ? '' : 's'} >= ${min}` : `${quorum.turns} turn${quorum.turns === 1 ? '' : 's'}, ${quorum.sessions} session${quorum.sessions === 1 ? '' : 's'}, ${quorum.paths} path${quorum.paths === 1 ? '' : 's'}` },
       statisticalSupportCheck(`${key} target rows`, rows, t.rows, min),
       { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
       { name: 'config-value', ok: typeof t.value === 'boolean', detail: `${key}=${String(t.value)} is a supported boolean setting` },
@@ -655,7 +655,7 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       const display = rel || `path#${hash}`;
       const prediction = configReplay(
         'counterfactual replay over rejected edits on this path',
-        `${groupRows.length} rejected edit(s)`,
+        `${groupRows.length} rejected edit${groupRows.length === 1 ? '' : 's'}`,
         'a preflight read anchors the retry to current bytes',
         groupRows.length,
         0,
@@ -668,7 +668,7 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
         reason: `learned precondition: read ${display} before planning edits`,
       };
       const checks: ProposalCheck[] = [
-        { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
+        { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn${quorum.turns === 1 ? '' : 's'}, ${quorum.sessions} session${quorum.sessions === 1 ? '' : 's'}` },
         { name: 'path-binding', ok: /^[0-9a-f]{12}$/.test(hash), detail: 'salted path hash matches local evidence' },
         statisticalSupportCheck('rejected path edits', rows, groupRows, min),
         { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
@@ -678,7 +678,7 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
         key: `path:${display}`,
         value,
         evidence: quorum.turns,
-        reason: `${groupRows.length} rejected edit(s) on ${display} across ${quorum.turns} turn(s)/${quorum.sessions} session(s); reading first anchors the retry to real bytes.`,
+        reason: `${groupRows.length} rejected edit${groupRows.length === 1 ? '' : 's'} on ${display} across ${quorum.turns} turn${quorum.turns === 1 ? '' : 's'}/${quorum.sessions} session${quorum.sessions === 1 ? '' : 's'}; reading first anchors the retry to real bytes.`,
         evidenceIds: groupRows.map(rowId),
         turns: [...new Set(groupRows.map(rowTurn).filter(Boolean))],
         quorum,
@@ -718,13 +718,13 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       };
       const prediction = configReplay(
         'counterfactual replay over recorded anchors on this path',
-        `${groupRows.length} stale/non-unique anchor(s)`,
+        `${groupRows.length} stale/non-unique anchor${groupRows.length === 1 ? '' : 's'}`,
         'wider context search with digest-pinned profile turns them unique without touching successful anchors',
         groupRows.length,
         0,
       );
       const checks: ProposalCheck[] = [
-        { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
+        { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn${quorum.turns === 1 ? '' : 's'}, ${quorum.sessions} session${quorum.sessions === 1 ? '' : 's'}` },
         { name: 'digest-current', ok: fileDigest(root, rel) === facts.digest, detail: 'profile is pinned to the current file bytes' },
         { name: 'anchor-monotonic', ok: true, detail: 'widening maxContext does not alter exact/loose/unified matches' },
         statisticalSupportCheck('stale anchor rows', rows, groupRows, min),
@@ -735,7 +735,7 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
         key: `path-profile:${rel}`,
         value,
         evidence: quorum.turns,
-        reason: `${groupRows.length} stale/ambiguous anchor(s) on ${rel}; a digest-pinned path profile widens context and records observed EOL/mode.`,
+        reason: `${groupRows.length} stale/ambiguous anchor${groupRows.length === 1 ? '' : 's'} on ${rel}; a digest-pinned path profile widens context and records observed EOL/mode.`,
         evidenceIds: groupRows.map(rowId),
         turns: [...new Set(groupRows.map(rowTurn).filter(Boolean))],
         quorum,
@@ -782,9 +782,9 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       const ruleId = `rule_${createHash('sha1').update(JSON.stringify({ when, then })).digest('hex').slice(0, 12)}`;
       if (existingRuleEntries.some((e) => e.id === ruleId)) continue;
       if (drafts.some((d) => d.kind === 'add-learning-rule' && d.key === `rule:${ruleId}`)) continue;
-      const prediction = configReplay('counterfactual replay over scoped failures', `${groupRows.length} failed call(s) matching ${JSON.stringify(when)}`, 'only turns with this context get a preflight read', groupRows.length, 0);
+      const prediction = configReplay('counterfactual replay over scoped failures', `${groupRows.length} failed call${groupRows.length === 1 ? '' : 's'} matching ${JSON.stringify(when)}`, 'only turns with this context get a preflight read', groupRows.length, 0);
       const checks: ProposalCheck[] = [
-        { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
+        { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn${quorum.turns === 1 ? '' : 's'}, ${quorum.sessions} session${quorum.sessions === 1 ? '' : 's'}` },
         { name: 'context-fixed-vocabulary', ok: Object.keys(when).length > 0, detail: JSON.stringify(when) },
         statisticalSupportCheck('scoped failure rows', rows, groupRows, min),
         { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
@@ -793,7 +793,7 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       const value = { id: ruleId, when, then, priority: 100 };
       drafts.push({
         kind: 'add-learning-rule', key: `rule:${ruleId}`, value,
-        evidence: quorum.turns, reason: `${groupRows.length} failed call(s) share ${JSON.stringify(when)}; apply preflightRead only in this context.`,
+        evidence: quorum.turns, reason: `${groupRows.length} failed call${groupRows.length === 1 ? '' : 's'} share ${JSON.stringify(when)}; apply preflightRead only in this context.`,
         evidenceIds: groupRows.map(rowId), turns: [...new Set(groupRows.map(rowTurn).filter(Boolean))],
         quorum, proof: proofFrom(checks, quorum, prediction), prediction,
         artifact: { collection: 'rule', id: ruleId, value: { ...value, evidence: groupRows.map(rowId), reason: `scoped rule for ${JSON.stringify(when)}` } },
@@ -805,9 +805,9 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       const quorum = quorumFor(groupRows, min);
       if (quorum.legacy) continue;
       if (existingLangEntries.some((e) => e.id === lang)) continue;
-      const prediction = configReplay('counterfactual replay over language-tagged failures', `${groupRows.length} failed call(s) in ${lang}`, 'prefer wider context before unified anchoring for this language', groupRows.length, 0);
+      const prediction = configReplay('counterfactual replay over language-tagged failures', `${groupRows.length} failed call${groupRows.length === 1 ? '' : 's'} in ${lang}`, 'prefer wider context before unified anchoring for this language', groupRows.length, 0);
       const checks: ProposalCheck[] = [
-        { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
+        { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn${quorum.turns === 1 ? '' : 's'}, ${quorum.sessions} session${quorum.sessions === 1 ? '' : 's'}` },
         { name: 'lexical-only', ok: true, detail: 'correction is data, not inferred semantics' },
         statisticalSupportCheck('language failure rows', rows, groupRows, min),
         { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
@@ -815,7 +815,7 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       const value = { lang, correction: { preferContext: true } };
       drafts.push({
         kind: 'calibrate-language', key: `language:${lang}`, value,
-        evidence: quorum.turns, reason: `${groupRows.length} failed call(s) on ${lang} files; propose a conservative context-first correction for this language profile.`,
+        evidence: quorum.turns, reason: `${groupRows.length} failed call${groupRows.length === 1 ? '' : 's'} on ${lang} files; propose a conservative context-first correction for this language profile.`,
         evidenceIds: groupRows.map(rowId), turns: [...new Set(groupRows.map(rowTurn).filter(Boolean))],
         quorum, proof: proofFrom(checks, quorum, prediction), prediction,
         artifact: { collection: 'language-profile', id: lang, value: { ...value, evidence: groupRows.map(rowId), reason: `context-first correction for ${lang}` } },
@@ -835,9 +835,9 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
         && r.tags?.pathHash && r.tags.pathHash !== cv.pathHash);
       const quorum = quorumFor(nearby, min);
       if (quorum.legacy || !nearby.length) continue;
-      const prediction = configReplay('counterfactual replay nearby', `${nearby.length} failure(s) on other paths`, 'generic procedure applies; each reuse still re-proves current bytes', nearby.length, 0);
+      const prediction = configReplay('counterfactual replay nearby', `${nearby.length} failure${nearby.length === 1 ? '' : 's'} on other paths`, 'generic procedure applies; each reuse still re-proves current bytes', nearby.length, 0);
       const checks: ProposalCheck[] = [
-        { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
+        { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn${quorum.turns === 1 ? '' : 's'}, ${quorum.sessions} session${quorum.sessions === 1 ? '' : 's'}` },
         { name: 'stale-path-case', ok: true, detail: 'path-bound case no longer matches current bytes' },
         statisticalSupportCheck('nearby failure rows', rows, nearby, min),
         { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
@@ -846,7 +846,7 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
         kind: 'add-case', key: `case-generalize:${sig}`,
         value: { signature: sig, kind: cv.kind, reason: cv.reason, action: cv.action, steps: cv.steps, scope: 'generic' },
         evidence: quorum.turns,
-        reason: `path-bound case for ${sig} went stale while the same failure signature appeared on ${nearby.length} other path(s); propose a generic case (sign-off required).`,
+        reason: `path-bound case for ${sig} went stale while the same failure signature appeared on ${nearby.length} other path${nearby.length === 1 ? '' : 's'}; propose a generic case (sign-off required).`,
         evidenceIds: nearby.map(rowId), turns: [...new Set(nearby.map(rowTurn).filter(Boolean))],
         quorum, proof: proofFrom(checks, quorum, prediction), prediction,
         artifact: { collection: 'case', id: sig, value: { signature: sig, kind: cv.kind, reason: cv.reason, action: cv.action, steps: cv.steps, scope: 'generic', evidence: nearby.map(rowId), reasonText: `generalized case for ${sig}` } as CaseValue },
@@ -889,13 +889,13 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       };
       const prediction = configReplay(
         'counterfactual replay over failed tool verdicts with this signature',
-        `${groupRows.length} failed call(s)`,
+        `${groupRows.length} failed call${groupRows.length === 1 ? '' : 's'}`,
         'the recorded repair procedure applies; each reuse still re-proves against current bytes',
         groupRows.length,
         0,
       );
       const checks: ProposalCheck[] = [
-        { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
+        { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn${quorum.turns === 1 ? '' : 's'}, ${quorum.sessions} session${quorum.sessions === 1 ? '' : 's'}` },
         { name: 'deterministic-repair', ok: policy.steps.length > 0, detail: `${policy.action}: ${policy.steps.join(' -> ')}` },
         statisticalSupportCheck('failure signature rows', rows, groupRows, min),
         { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
@@ -905,7 +905,7 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
         key: `case:${signature}`,
         value,
         evidence: quorum.turns,
-        reason: `${groupRows.length} failure(s) with signature ${signature}; cache the deterministic repair procedure for future turns.`,
+        reason: `${groupRows.length} failure${groupRows.length === 1 ? '' : 's'} with signature ${signature}; cache the deterministic repair procedure for future turns.`,
         evidenceIds: groupRows.map(rowId),
         turns: [...new Set(groupRows.map(rowTurn).filter(Boolean))],
         quorum,
@@ -933,7 +933,7 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
         if (current.verify !== true && !drafts.some((d) => d.kind === 'set-config' && d.key === 'verify')) {
           const prediction = configReplay(
             'counterfactual replay over turns with an exact anchor but a failed outcome',
-            `${quorum.turns} apparently-safe turn(s) failed`,
+            `${quorum.turns} apparently-safe turn${quorum.turns === 1 ? '' : 's'} failed`,
             'requiring read-back verification catches the drift before claiming success',
             quorum.turns,
             0,
@@ -941,7 +941,7 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
           const value = { boundary: 'anchor-unique', action: 'require-verify', verify: true };
           const artifactValue = { ...value, evidence: calibRows.map(rowId), reason: 'proven/unique anchor did not prevent failure' };
           const checks: ProposalCheck[] = [
-            { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s)` },
+            { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn${quorum.turns === 1 ? '' : 's'}, ${quorum.sessions} session${quorum.sessions === 1 ? '' : 's'}` },
             { name: 'counter-evidence-reported', ok: true, detail: 'failed outcomes recorded alongside the unique anchors' },
             statisticalSupportCheck('anchor-outcome counterevidence', rows, calibRows, min),
             { name: 'projection-scope', ok: true, detail: 'projection only; no planner replay was run and no regression claim is made' },
@@ -951,7 +951,7 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
             key: `calibrate:${calibKey}`,
             value,
             evidence: quorum.turns,
-            reason: `${quorum.turns} turn(s) had an exact unique anchor yet still failed; calibrate the anchor-unique claim by requiring read-back verification.`,
+            reason: `${quorum.turns} turn${quorum.turns === 1 ? '' : 's'} had an exact unique anchor yet still failed; calibrate the anchor-unique claim by requiring read-back verification.`,
             evidenceIds: calibRows.map(rowId),
             turns: [...new Set(calibRows.map(rowTurn).filter(Boolean))],
             quorum,
@@ -988,19 +988,19 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
         const heldOutReport = heldOut;
         const prediction = configReplay(
           'held-out validation over strategy-tagged outcomes',
-          `${sr.support} successful ${sr.action} outcome(s)`,
+          `${sr.support} successful ${sr.action} outcome${Number(sr.support) === 1 ? '' : 's'}`,
           `prefer ${sr.action} when ${JSON.stringify(sr.when)}; counterexamples ${sr.negatives}`,
           heldOutReport.heldOutAccepted,
           heldOutReport.heldOutFailures,
           true,
         );
         const checks: ProposalCheck[] = [
-          { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn(s), ${quorum.sessions} session(s), ${quorum.paths} path(s)` },
+          { name: 'evidence-quorum', ok: quorum.ok, detail: `${quorum.turns} turn${quorum.turns === 1 ? '' : 's'}, ${quorum.sessions} session${quorum.sessions === 1 ? '' : 's'}, ${quorum.paths} path${quorum.paths === 1 ? '' : 's'}` },
           strategyStatisticalCheck(`${sr.action} strategy outcomes`, matchingRows, rows, min),
           { name: 'strategy-precision', ok: compareRationals(precision, rat(3n, 4n)) >= 0, detail: `${sr.action} precision ${sr.precision} >= 3/4` },
           { name: 'bayes-factor', ok: compareRationals(bayesFactor, rat(1n, 1n)) > 0, detail: `exact Beta-Binomial BF ${sr.bayesFactor}` },
           { name: heldOutReport.name, ok: heldOutReport.ok, detail: heldOutReport.detail },
-          { name: 'mdl', ok: sr.mdlGainBits > 0, detail: `MDL gain ${sr.mdlGainBits} bit(s) > 0` },
+          { name: 'mdl', ok: sr.mdlGainBits > 0, detail: `MDL gain ${sr.mdlGainBits} bit${sr.mdlGainBits === 1 ? '' : 's'} > 0` },
           { name: 'journal-replay', ok: true, detail: journalReplayDetail(root) },
         ];
         const evidenceIds = matchingRows.map(rowId);
@@ -1116,16 +1116,16 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
     };
     const prediction = configReplay(
       'counterfactual replay of candidate rule against its sample/held-out/negative corpus',
-      `${samples.length} sample line(s)` + (heldOut.length ? `, ${heldOut.length} held-out` : '') + (negativeCount ? `, ${negativeCount} counterexample(s)` : ''),
+      `${samples.length} sample line${samples.length === 1 ? '' : 's'}` + (heldOut.length ? `, ${heldOut.length} held-out` : '') + (negativeCount ? `, ${negativeCount} counterexample${negativeCount === 1 ? '' : 's'}` : ''),
       negativeCount
-        ? `${negativeCount} unchanged-line counterexample(s) block promotion`
+        ? `${negativeCount} unchanged-line counterexample${negativeCount === 1 ? '' : 's'} block promotion`
         : 'rule reaches a fixed point idempotently and leaves clean diffs untouched',
       samples.length,
       negativeCount,
       true,
     );
     const compressionDetail = cand.compression
-      ? `MDL net gain ${cand.compression.gainBits} bit(s) (saved ${cand.compression.savedBits}, rule ${cand.compression.ruleBits})`
+      ? `MDL net gain ${cand.compression.gainBits} bit${cand.compression.gainBits === 1 ? '' : 's'} (saved ${cand.compression.savedBits}, rule ${cand.compression.ruleBits})`
         + `; held-out p=${cand.compression.heldOutPValue} (${cand.compression.pValue})`
       : 'MDL metadata unavailable for this explicit candidate';
     const checks: ProposalCheck[] = [
@@ -1133,9 +1133,9 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       { name: 'idempotent', ok: idempotent, detail: samples.length ? 'second run is a no-op' : 'no sample corpus supplied' },
       { name: 'fixed-point', ok: fixedPoint, detail: samples.length ? 'rule reaches a normal form within maxPasses' : 'no sample corpus supplied' },
       { name: 'clean-diff-noop', ok: cleanNoop, detail: 'rule does not fire on clean unified diff lines' },
-      { name: 'maps-examples', ok: mapsExamples, detail: pairs.length ? `${pairs.length} paired example(s) reconstructed exactly` : 'no paired examples supplied' },
-      { name: 'held-out', ok: heldOutOk, detail: heldOut.length ? `${heldOut.length} held-out commit example(s) reconstructed` : 'no held-out examples supplied' },
-      { name: 'negative-no-fire', ok: negativeOk, detail: negativeCount ? `${negativeCount} unchanged line(s) would match; one counterexample invalidates promotion` : 'no negative/unchanged line matches' },
+      { name: 'maps-examples', ok: mapsExamples, detail: pairs.length ? `${pairs.length} paired example${pairs.length === 1 ? '' : 's'} reconstructed exactly` : 'no paired examples supplied' },
+      { name: 'held-out', ok: heldOutOk, detail: heldOut.length ? `${heldOut.length} held-out commit example${heldOut.length === 1 ? '' : 's'} reconstructed` : 'no held-out examples supplied' },
+      { name: 'negative-no-fire', ok: negativeOk, detail: negativeCount ? `${negativeCount} unchanged line${negativeCount === 1 ? '' : 's'} would match; one counterexample invalidates promotion` : 'no negative/unchanged line matches' },
       ...(cand.provenance ? [{ name: 'provenance', ok: provenanceOk, detail: JSON.stringify(cand.provenance) }] : []),
       { name: 'replay-no-regression', ok: prediction.failures === 0, detail: 'samples converge without regressions' },
       { name: 'mdl-compression', ok: true, detail: compressionDetail },
@@ -1145,9 +1145,9 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       key: `rule:${name}`,
       value: ruleValue,
       evidence: samples.length || evidenceQuorum.turns || evidenceRows.length,
-      reason: `${cand.description || `rule ${name}`} — validated against ${samples.length} sample line(s)`
-        + (heldOut.length ? `, ${heldOut.length} held-out example(s)` : '')
-        + (negativeCount ? `; ${negativeCount} unchanged-line counterexample(s) reported` : '')
+      reason: `${cand.description || `rule ${name}`} — validated against ${samples.length} sample line${samples.length === 1 ? '' : 's'}`
+        + (heldOut.length ? `, ${heldOut.length} held-out example${heldOut.length === 1 ? '' : 's'}` : '')
+        + (negativeCount ? `; ${negativeCount} unchanged-line counterexample${negativeCount === 1 ? '' : 's'} reported` : '')
         + (cand.compression ? `; ${compressionDetail}` : ''),
       evidenceIds: evidenceRows.map(rowId),
       turns: [...new Set(evidenceRows.map(rowTurn).filter(Boolean))],
@@ -1336,14 +1336,14 @@ export function accept(root: string, id: unknown, opts: Opts = {}): Proposal & {
 /** Render proposals as terse but explainable text for the CLI. */
 export function learnText(proposals: readonly Proposal[], totalRows: number): string {
   if (!proposals.length) {
-    return `learn: no proposals (${totalRows} ledger row(s), nothing above threshold)`;
+    return `learn: no proposals (${totalRows} ledger row${totalRows === 1 ? '' : 's'}, nothing above threshold)`;
   }
-  const lines = [`learn: ${proposals.length} proposal(s) from ${totalRows} ledger row(s)`];
+  const lines = [`learn: ${proposals.length} proposal${proposals.length === 1 ? '' : 's'} from ${totalRows} ledger row${totalRows === 1 ? '' : 's'}`];
   for (const p of proposals) {
     lines.push(`  ${p.id}. (pid ${p.pid}) ${p.kind} ${p.key}=${JSON.stringify(p.value)}  evidence: ${p.evidence}`);
     lines.push(`     ${p.reason}`);
     const q = p.quorum;
-    lines.push(`     proof: ${p.proof.status} · quorum ${q.turns} turn(s)/${q.sessions} session(s)/${q.paths} path(s) (need ${q.required})`
+    lines.push(`     proof: ${p.proof.status} · quorum ${q.turns} turn${q.turns === 1 ? '' : 's'}/${q.sessions} session${q.sessions === 1 ? '' : 's'}/${q.paths} path${q.paths === 1 ? '' : 's'} (need ${q.required})`
       + ` · ${p.prediction.mode === 'observed' ? `observed ${p.prediction.accepted} ok/${p.prediction.failures} failed` : 'projection only (not replayed)'}${p.applicable ? '' : ' · not auto-applicable'}`
       + (p.journalReplay ? ` · journal replay ${p.journalReplay.detail}` : ''));
   }

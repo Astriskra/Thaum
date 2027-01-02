@@ -729,7 +729,7 @@ export function compose(a: Op, b: Op, state?: CalculusState): ComposeResult {
               return {
                 status: 'unknown',
                 ops: [a, b],
-                claim: unknown(`cannot reduce the replace chain on ${path}: the intermediate text already occurs ${bCount} time(s)`, { about: [path] }),
+                claim: unknown(`cannot reduce the replace chain on ${path}: the intermediate text already occurs ${bCount} time${bCount === 1 ? '' : 's'}`, { about: [path] }),
                 reason: 'the intermediate text is not unique in the pre-image, so the second replace is ambiguous',
               };
             }
@@ -746,7 +746,7 @@ export function compose(a: Op, b: Op, state?: CalculusState): ComposeResult {
               kind: 'composition',
               id: 'replace-chain',
               digest: sha256(pairs.map((p) => `${p.ra.old}\u0000${p.rb.next}`).join('\u0001')),
-              note: `${path}: A→B→C reduces to A→C with a unique A and no intermediate B in the pre-image for ${pairs.length} hunk(s)`,
+              note: `${path}: A→B→C reduces to A→C with a unique A and no intermediate B in the pre-image for ${pairs.length} hunk${pairs.length === 1 ? '' : 's'}`,
             }], { about: [path] }),
           };
         }

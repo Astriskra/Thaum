@@ -339,7 +339,7 @@ export function learnBinaryDecisionList(
       ok: false, reason: 'decision-list learning needs both positive and negative examples', rules: [],
       defaultLabel: posAll.length ? positiveLabel : negativeLabel,
       positiveLabel, negativeLabel, totalExamples: clean.length, positives: posAll.length, negatives: negAll.length,
-      explanation: `cannot learn a decision list with ${posAll.length} positive and ${negAll.length} negative example(s)`,
+      explanation: `cannot learn a decision list with ${posAll.length} positive and ${negAll.length} negative example${negAll.length === 1 ? '' : 's'}`,
     };
   }
   const maxRules = Math.max(1, Math.min(64, Math.floor(opts.maxRules ?? 12)));
@@ -415,7 +415,7 @@ export function learnBinaryDecisionList(
       mdlGainBits: chosen.mdlGainBits,
       evidence: positives.map((e) => e.id).sort(),
       counterexamples: negatives.map((e) => e.id).sort().slice(0, 20),
-      reason: `${positives.length} positive vs ${negatives.length} negative example(s); precision ${chosen.precision.num}/${chosen.precision.den}, BF ${chosen.bayesFactor.num}/${chosen.bayesFactor.den}`,
+      reason: `${positives.length} positive vs ${negatives.length} negative example${negatives.length === 1 ? '' : 's'}; precision ${chosen.precision.num}/${chosen.precision.den}, BF ${chosen.bayesFactor.num}/${chosen.bayesFactor.den}`,
     });
     remainingPosMask &= ~posMatchMask;
     remainingNegMask &= ~negMatchMask;
@@ -435,7 +435,7 @@ export function learnBinaryDecisionList(
     totalExamples: clean.length,
     positives: posAll.length,
     negatives: negAll.length,
-    explanation: `${rules.length} rule(s) learned over ${clean.length} example(s) (${posAll.length} ${positiveLabel}, ${negAll.length} ${negativeLabel}); default=${defaultLabel}`,
+    explanation: `${rules.length} rule${rules.length === 1 ? '' : 's'} learned over ${clean.length} example${clean.length === 1 ? '' : 's'} (${posAll.length} ${positiveLabel}, ${negAll.length} ${negativeLabel}); default=${defaultLabel}`,
   };
 }
 
@@ -586,7 +586,7 @@ export function learnStrategyRules(
         support: bitCount(posMatchMask),
         negatives: bitCount(negMatchMask),
         evidence,
-        reason: `when ${JSON.stringify(chosen.when)} prefer ${strategy}: ${bitCount(posMatchMask)} success(es), ${bitCount(negMatchMask)} counterexample(s), precision ${chosen.precision.num}/${chosen.precision.den}, BF ${chosen.bayesFactor.num}/${chosen.bayesFactor.den}`,
+        reason: `when ${JSON.stringify(chosen.when)} prefer ${strategy}: ${bitCount(posMatchMask)} success(es), ${bitCount(negMatchMask)} counterexample${bitCount(negMatchMask) === 1 ? '' : 's'}, precision ${chosen.precision.num}/${chosen.precision.den}, BF ${chosen.bayesFactor.num}/${chosen.bayesFactor.den}`,
       });
       remainingPosMask &= ~posMatchMask;
       remainingNegMask &= ~negMatchMask;
@@ -605,7 +605,7 @@ export function learnStrategyRules(
     rules: capped,
     examples: base.length,
     strategies,
-    explanation: `${capped.length} strategy rule(s) learned from ${base.length} strategy-tagged outcome(s) across ${strategies.length} strategy(ies)`,
+    explanation: `${capped.length} strategy rule${capped.length === 1 ? '' : 's'} learned from ${base.length} strategy-tagged outcome${base.length === 1 ? '' : 's'} across ${strategies.length} strategy(ies)`,
   };
 }
 

@@ -226,7 +226,7 @@ export function describeOptimizations(findings: readonly OptimizeFinding[]): str
     lines.push(`  before: ${f.before}`);
     lines.push(`  after:  ${f.after}`);
   }
-  if (findings.length > 4) lines.push(`- …and ${findings.length - 4} more optional suggestion(s)`);
+  if (findings.length > 4) lines.push(`- …and ${findings.length - 4} more optional suggestion${findings.length - 4 === 1 ? '' : 's'}`);
   return lines.join('\n');
 }
 

@@ -8,6 +8,7 @@
 // or applying an incompatible change. No call-site edits are invented here.
 
 import { existsSync, readFileSync } from 'node:fs';
+import { plural } from './plural.js';
 import { relative, resolve } from 'node:path';
 import { applyOpsToText } from './anchors.js';
 import { hunkOld } from './diff-parser.js';
@@ -518,7 +519,7 @@ function callSiteImpactRanking(
       centrality,
       reason: `transitive callers=${transitive}, direct callers=${centrality}, outgoing calls=${outDegree}`,
       probability,
-      probabilityReason: `direct ${formatRational(direct, 4)} noisy-or transitive ${formatRational(transitiveProb, 4)} over ${ancestors} ancestor(s)`,
+      probabilityReason: `direct ${formatRational(direct, 4)} noisy-or transitive ${formatRational(transitiveProb, 4)} over ${plural(ancestors, 'ancestor')}`,
     });
   }
   return result;
@@ -783,9 +784,9 @@ export function describeApiImpact(report: ApiImpactReport, limit = 3): string {
     const sites = c.callSites.slice(0, 3).map(siteLabel).join(', ');
     const more = c.callSites.length > 3 ? `, +${c.callSites.length - 3} more` : '';
     const arrow = c.newSymbol ? ` → \`${c.newSymbol}\`` : '';
-    parts.push(`${c.kind} \`${c.symbol}\`${arrow} in \`${c.file}\`: ${c.details.join('; ')} — ${c.callSites.length} call site(s) (${sites}${more})`);
+    parts.push(`${c.kind} \`${c.symbol}\`${arrow} in \`${c.file}\`: ${c.details.join('; ')} — ${plural(c.callSites.length, 'call site')} (${sites}${more})`);
   }
-  if (interesting.length > limit) parts.push(`+${interesting.length - limit} more API change(s)`);
+  if (interesting.length > limit) parts.push(`+${interesting.length - limit} more ${interesting.length - limit === 1 ? 'API change' : 'API changes'}`);
   return parts.join(' | ');
 }
 
@@ -806,15 +807,15 @@ export function buildApiImpactQuestion(
     const more = c.callSites.length > 4 ? `, +${c.callSites.length - 4} more` : '';
     lines.push(`  Call sites: ${sites}${more}`);
   }
-  if (interesting.length > 4) lines.push(`- …and ${interesting.length - 4} more API change(s)`);
+  if (interesting.length > 4) lines.push(`- …and ${interesting.length - 4} more ${interesting.length - 4 === 1 ? 'API change' : 'API changes'}`);
   if (forcedSyncCount > 0) {
-    lines.push(`${forcedSyncCount} call-site edit(s) are uniquely forced by the signature change (for example, removed trailing parameters).`);
+    lines.push(`${plural(forcedSyncCount, 'call-site edit')} are uniquely forced by the signature change (for example, removed trailing parameters).`);
   }
   const question = [
-    `This change alters ${interesting.length} API declaration(s) with ${totalSites} existing call site(s) in the repository:`,
+    `This change alters ${plural(interesting.length, 'API declaration')} with ${plural(totalSites, 'existing call site')} in the repository:`,
     ...lines,
     forcedSyncCount > 0
-      ? `Call sites are not updated automatically (arguments are not invented). Apply the change with the ${forcedSyncCount} forced call-site edit(s), apply the change only, or cancel?`
+      ? `Call sites are not updated automatically (arguments are not invented). Apply the change with the ${plural(forcedSyncCount, 'forced call-site edit')}, apply the change only, or cancel?`
       : 'Call sites are not updated automatically (arguments are not invented). Apply the diff without syncing call sites, or cancel to update them first?',
   ].join('\n');
   const options = forcedSyncCount > 0

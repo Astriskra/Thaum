@@ -84,7 +84,7 @@ export function preflightVoi(
   const positive = compareRationals(value, rat(0n, 1n)) > 0;
   const shouldRead = rejections > 0 && positive;
   const reason = rejections > 0
-    ? `${rejections} recorded rejection(s) on ${path}: P(failure)=${formatRational(pFailure, 4)}, `
+    ? `${rejections} recorded rejection${rejections === 1 ? '' : 's'} on ${path}: P(failure)=${formatRational(pFailure, 4)}, `
       + `VoI=${formatRational(value, 4)} = ${formatRational(pFailure, 4)}*${formatRational(costs.failureLoss, 4)}-${formatRational(costs.readCost, 4)}`
     : `no recorded rejections on ${path}; prior P(failure)=0.5000 is not evidence to spend a read`;
   return {

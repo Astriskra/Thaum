@@ -80,7 +80,7 @@ export function calibrateTierWeights(rows: readonly PlacementVerdictEvidence[] =
     if (ok) c.successes += 1;
     counts.set(tier, c);
   }
-  if (invalid > 0) warnings.push(`${invalid} placement_verdict row(s) ignored (missing tier/outcome)`);
+  if (invalid > 0) warnings.push(`${invalid} placement_verdict row${invalid === 1 ? '' : 's'} ignored (missing tier/outcome)`);
   if (![...counts.values()].some((c) => c.trials > 0)) {
     warnings.push('no placement_verdict rows measured; every tier keeps its default weight');
   }

@@ -19,6 +19,7 @@
 // error rather than a silent fallthrough.
 
 import { createHash } from 'node:crypto';
+import { plural } from './plural.js';
 import { hunkOld, hunkNew } from './diff-parser.js';
 import {
   type FileIndex, indexOf, keyFns, locateIn, tierCount, tokenIndicesOf, lead,
@@ -750,9 +751,9 @@ export function applyResolution(
       return { ok: true, text, changed: false };
     case 'stale':
       return { ok: false, reason: resolution.conflict != null
-        ? `the three-way merge against the pre-image conflicted in ${resolution.conflict} region(s)`
+        ? `the three-way merge against the pre-image conflicted in ${plural(resolution.conflict, 'region')}`
           + ((resolution.conflictWitnesses || []).some((w) => w.lines.length)
-            ? ` (base line(s) ${(resolution.conflictWitnesses || []).flatMap((w) => w.lines).join(', ')})`
+            ? ` (base ${plural((resolution.conflictWitnesses || []).flatMap((w) => w.lines).length, 'line')} ${(resolution.conflictWitnesses || []).flatMap((w) => w.lines).join(', ')})`
             : '')
         : 'oldString not found' };
     case 'ambiguous':

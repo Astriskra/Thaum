@@ -21,6 +21,7 @@ import { resolve, dirname, relative, isAbsolute, basename, join, sep } from 'nod
 import { uptime as osUptime } from 'node:os';
 import { createHash } from 'node:crypto';
 import { applyOpsToText } from './anchors.js';
+import { plural } from './plural.js';
 import { resolveContainedPath } from './automata.js';
 import { simulateUpdate } from './update-oracle.js';
 import { validateOpShape } from './calculus.js';
@@ -1049,10 +1050,10 @@ export function replayJournal(root: string): ReplayReport {
   const noChecked = groups.length > 0 && checked === 0;
   const ok = read.errors.length === 0 && chain && rowsOk && drift.length === 0 && !noChecked;
   let reason: string | undefined;
-  if (read.errors.length) reason = `journal has ${read.errors.length} unreadable line(s); first at line ${read.errors[0]!.line}: ${read.errors[0]!.reason}`;
+  if (read.errors.length) reason = `journal has ${plural(read.errors.length, 'unreadable line')}; first at line ${read.errors[0]!.line}: ${read.errors[0]!.reason}`;
   else if (!chain) reason = 'journal hash chain does not verify';
-  else if (!rowsOk) reason = `${rows.filter((r) => !r.ok).length} journal row(s) failed replay`;
-  else if (drift.length) reason = `${drift.length} file(s) drifted from the journal`;
+  else if (!rowsOk) reason = `${plural(rows.filter((r) => !r.ok).length, 'journal row')} failed replay`;
+  else if (drift.length) reason = `${plural(drift.length, 'file')} drifted from the journal`;
   else if (noChecked) reason = 'journal has transactions but no row could be checked';
   return {
     ok,
@@ -1178,7 +1179,7 @@ export function recoverLast(root: string, opts: Opts = {}): {
   const entries = read.entries;
   const drift: Array<{ path: string; expected: string | null; actual: string | null; modeExpected?: number | null; modeActual?: number | null; unreadable?: string }> = [];
   if (read.errors.length && !force) {
-    const detail = `the journal could not be read (${read.errors.length} bad line(s), first at line ${read.errors[0].line}); refusing to recover rather than restore from a log with holes in it — run \`thaum audit\`, then re-run with force if you are sure`;
+    const detail = `the journal could not be read (${plural(read.errors.length, 'bad line')}, first at line ${read.errors[0].line}); refusing to recover rather than restore from a log with holes in it — run \`thaum audit\`, then re-run with force if you are sure`;
     return {
       restored: 0,
       results: [],
@@ -2564,7 +2565,7 @@ interface PlanRow {
       }
       commitFailure = unrestored.length
         ? `${(err as Error).message}; could not restore ${unrestored.join(', ')} — run \`thaum recover\` to restore from the journal`
-        : `${(err as Error).message}; rolled back ${committed.length} file(s), nothing was left half-applied`;
+        : `${(err as Error).message}; rolled back ${plural(committed.length, 'file')}, nothing was left half-applied`;
     }
   });
   } catch (err) {

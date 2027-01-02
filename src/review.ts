@@ -237,9 +237,9 @@ export function reviewOps(ops: readonly Op[], opts: Opts = {}): ReviewReport {
 /** Render a review report as terse text a harness (or a human) can read. */
 export function reviewText(report: ReviewReport | null | undefined): string {
   if (!report || !report.issues?.length) {
-    return `review: clean (${report?.counts?.ops ?? 0} op(s), ${report?.counts?.hunks ?? 0} hunk(s))`;
+    return `review: clean (${report?.counts?.ops ?? 0} ${(report?.counts?.ops ?? 0) === 1 ? 'op' : 'ops'}, ${report?.counts?.hunks ?? 0} ${(report?.counts?.hunks ?? 0) === 1 ? 'hunk' : 'hunks'})`;
   }
-  const lines = [`review: ${report.ok ? 'ok with warnings' : 'problems found'} (${report.counts.errors} error(s), ${report.counts.warnings} warning(s))`];
+  const lines = [`review: ${report.ok ? 'ok with warnings' : 'problems found'} (${report.counts.errors} error${report.counts.errors === 1 ? '' : 's'}, ${report.counts.warnings} warning${report.counts.warnings === 1 ? '' : 's'})`];
   for (const i of report.issues) {
     const where = i.path ? `${i.path}: ` : '';
     const calibrated = i.calibration

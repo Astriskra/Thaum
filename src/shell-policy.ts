@@ -90,8 +90,8 @@ export function shellVerdict(command: string, cfg: Opts = config): string | null
   }
 
   if (e.network && !cfg.shellAllowNetwork) return 'command uses the network';
-  if ((e.deletes || []).length && !cfg.shellAllowDeletes) return `command deletes ${e.deletes.length} path(s)`;
-  if ((e.writes || []).length && !cfg.shellAllowWrites) return `command writes ${e.writes.length} path(s)`;
+  if ((e.deletes || []).length && !cfg.shellAllowDeletes) return `command deletes ${e.deletes.length} path${e.deletes.length === 1 ? '' : 's'}`;
+  if ((e.writes || []).length && !cfg.shellAllowWrites) return `command writes ${e.writes.length} path${e.writes.length === 1 ? '' : 's'}`;
   return null;
 }
 

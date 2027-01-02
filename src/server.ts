@@ -18,6 +18,7 @@ import { planCalls, canonicalPatch } from './tool-adapter.js';
 import { config, MODELS, mergeRequestConfig } from './config.js';
 import { answerCodeQuestion, codeAnswerCacheStats, codeAnswerJson, codeIndexCacheStats } from './code-intel.js';
 import { answerCodeQuestionOffloaded } from './worker-pool.js';
+import { eraseEchoedInterrupt } from './terminal.js';
 import { runCausalQuery } from './causal.js';
 import { workingChangesJson } from './changes.js';
 import { reviewWorkingChangesJson } from './change-review.js';
@@ -1463,7 +1464,7 @@ if (isMain) {
       console.log(logText('info', `  Ready — dashboard http://${config.host}:${bound}/ui · press Ctrl+C to stop`));
     });
   })();
-  const shutdown = (): void => { server.close(() => process.exit(0)); };
+  const shutdown = (): void => { eraseEchoedInterrupt(); server.close(() => process.exit(0)); };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 }

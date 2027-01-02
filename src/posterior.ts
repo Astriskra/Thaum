@@ -415,7 +415,7 @@ export function measure(
   if (trials < minTrials) {
     return withJson({
       status: 'unknown', bucket,
-      reason: `only ${trials} recorded verdict(s); the policy asks for at least ${minTrials}`,
+      reason: `only ${trials} recorded verdict${trials === 1n ? '' : 's'}; the policy asks for at least ${minTrials}`,
     });
   }
   return measureFromCounts(bucket, { successes, trials }, {
@@ -504,13 +504,13 @@ export function decide(post: Posterior, policy: Policy = DEFAULT_POLICY): Decisi
   if (post.counts.trials < minTrials) {
     return {
       action: 'unknown', bucket: post.bucket, p: null, trials: post.counts.trials,
-      why: `only ${post.counts.trials} trial(s); the policy requires ${minTrials}`, policyDigest: digest,
+      why: `only ${post.counts.trials} trial${post.counts.trials === 1n ? '' : 's'}; the policy requires ${minTrials}`, policyDigest: digest,
     };
   }
   if (compareRationals(post.p, policy.autoAbove) >= 0) {
     return {
       action: 'auto', bucket: post.bucket, p: post.p, trials: post.counts.trials,
-      why: `${formatRational(post.p)} >= ${formatRational(policy.autoAbove)} over ${post.counts.trials} trial(s)`,
+      why: `${formatRational(post.p)} >= ${formatRational(policy.autoAbove)} over ${post.counts.trials} trial${post.counts.trials === 1n ? '' : 's'}`,
       policyDigest: digest,
       certificate: decisionCertificate(post.counts),
     };
@@ -518,13 +518,13 @@ export function decide(post: Posterior, policy: Policy = DEFAULT_POLICY): Decisi
   if (compareRationals(post.p, policy.declineBelow) <= 0) {
     return {
       action: 'decline', bucket: post.bucket, p: post.p, trials: post.counts.trials,
-      why: `${formatRational(post.p)} <= ${formatRational(policy.declineBelow)} over ${post.counts.trials} trial(s)`,
+      why: `${formatRational(post.p)} <= ${formatRational(policy.declineBelow)} over ${post.counts.trials} trial${post.counts.trials === 1n ? '' : 's'}`,
       policyDigest: digest,
     };
   }
   return {
     action: 'ask', bucket: post.bucket, p: post.p, trials: post.counts.trials,
-    why: `${formatRational(policy.declineBelow)} < ${formatRational(post.p)} < ${formatRational(policy.autoAbove)} over ${post.counts.trials} trial(s)`,
+    why: `${formatRational(policy.declineBelow)} < ${formatRational(post.p)} < ${formatRational(policy.autoAbove)} over ${post.counts.trials} trial${post.counts.trials === 1n ? '' : 's'}`,
     policyDigest: digest,
   };
 }

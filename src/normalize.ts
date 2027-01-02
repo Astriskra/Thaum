@@ -11,6 +11,7 @@
 // `opts.rules` (thaum.json `rules`), which run after the built-ins.
 
 import { runRules } from './rewrite.js';
+import { plural } from './plural.js';
 import type {
   CustomRuleInput, NormalizeResult, NormalizeStats, Opts, RewriteRule,
 } from './types.js';
@@ -303,7 +304,7 @@ export function normalizeText(input: unknown, opts: Opts = {}): NormalizeResult 
     const shown = stats.trimmedLines.slice(0, 5).join(', ');
     const more = stats.trimmedLines.length > 5 ? ` and ${stats.trimmedLines.length - 5} more` : '';
     warnings.push(
-      `trimmed trailing spaces on ${stats.trimmedLines.length} pasted line(s) (input line ${shown}${more}) — `
+      `trimmed trailing spaces on ${plural(stats.trimmedLines.length, 'pasted line')} (input line ${shown}${more}) — `
       + 'harmless for matching; SYMBOLIC_KEEP_TRAILING_WS=1 keeps them byte-exact',
     );
   }

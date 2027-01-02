@@ -3,7 +3,8 @@
 // edit into a repair turn instead of a dead end.
 
 import { calcExpression, evaluateArithmeticExpr, looksLikeCalc } from './calc.js';
-import { detectTitleRequest, buildConversationTitle } from './title.js';
+import { buildConversationTitle, detectTitleRequest } from './title.js';
+import { plural } from './plural.js';
 import { normalizeText, isDiffLike, firstFencedDiff, stripHarnessRef } from './normalize.js';
 import { parseAny, sanitizeOps, hunkOld, hunkNew } from './diff-parser.js';
 import { parseIntent, isGreeting, greetingStreak, repeatStreak, repeatInputNote, NO_PROJECT_ROOT } from './intents.js';
@@ -1194,7 +1195,7 @@ function recognizedDiffFailureReply(format: string, warnings: readonly string[],
   if (ambiguousInsertion) {
     return zh
       ? `我识别出这是一个 ${label} diff，但插入位置不明确：省略号标记之间的新增行没有可锚定的真实上下文行，我无法确定它应该插到哪里。请在新增内容的上方或下方补一行文件中确实存在的上下文（或把省略号注释换成真实相邻行），再发一次；这次没有修改任何文件。`
-      : `I recognized this as a ${label} diff, but the insertion point is ambiguous: the added line(s) between ellipsis markers have no real context line to anchor against, so I can't tell where they belong. Add an existing line above or below the insertion (or replace one ellipsis comment with the real neighboring line) and send it again — nothing was changed.`;
+      : `I recognized this as a ${label} diff, but the insertion point is ambiguous: the added lines between ellipsis markers have no real context line to anchor against, so I can't tell where they belong. Add an existing line above or below the insertion (or replace one ellipsis comment with the real neighboring line) and send it again — nothing was changed.`;
   }
   if (warnings.some((w) => /omission marker/i.test(w))) {
     return zh
@@ -1482,7 +1483,7 @@ function handleAskAnswer({
   }
   settlePending(askTurn.id, 'applied');
   noteApiOutcome('applied');
-  warnings.push(`resolved ${picked} operation(s) from your answer`);
+  warnings.push(`resolved ${plural(picked, 'operation')} from your answer`);
   return { ops: applied.ops, texts: record.texts };
 }
 
@@ -1778,8 +1779,8 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
       const checkedCount = checked.confirmed.length;
       const skipped = Math.max(0, parsed.ops.length - checkedCount);
       const verifiedText = checkedCount
-        ? `Verified ${checkedCount} change(s) against the file on disk.${skipped > 0 ? ` ${skipped} operation(s) had no read-back to check.` : ''}`
-        : `Nothing could be verified yet: no read-back covered the ${parsed.ops.length} operation(s).`;
+        ? `Verified ${plural(checkedCount, 'change')} against the file on disk.${skipped > 0 ? ` ${plural(skipped, 'operation')} had no read-back to check.` : ''}`
+        : `Nothing could be verified yet: no read-back covered the ${plural(parsed.ops.length, 'operation')}.`;
       return textResult(verifiedText, {
         ...meta, format: 'verified', ops: parsed.ops.length,
       }, inTokens);
@@ -1929,7 +1930,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
       );
     }
     if (stalePaths.length) {
-      warnings.push(`left ${stalePaths.length} stale hunk(s) out of the repair on ${[...new Set(stalePaths)].join(', ')}: the removed lines are still not in the freshly read file`);
+      warnings.push(`left ${plural(stalePaths.length, 'stale hunk')} out of the repair on ${[...new Set(stalePaths)].join(', ')}: the removed lines are still not in the freshly read file`);
     }
     const plan = planCalls(usable, tools, { ...opts, idPrefix: CallIdPrefix.repairEdit });
     warnings.push(...plan.notes);
@@ -2099,7 +2100,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
         rememberApplied(revertKey, reversed.ops);
         recordLandings(revertKey, plan.landings);
         attachCertificates(meta, reversed.ops);
-        warnings.push(`test-after-edit regression confirmed: reverting ${landed.length} landed change(s)`);
+        warnings.push(`test-after-edit regression confirmed: reverting ${plural(landed.length, 'landed change')}`);
         return toolsResult(plan.calls, {
           ...meta,
           format: 'test-revert',
@@ -2159,7 +2160,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
       remember({
         kind: 'edit',
         key: `edit:${paths.join(',')}`,
-        text: `applied ${hist.successfulMutations} change(s) to ${paths.join(', ') || 'no path'}`,
+        text: `applied ${plural(hist.successfulMutations ?? 0, 'change')} to ${paths.join(', ') || 'no path'}`,
         path: paths.length ? String(paths[0]) : undefined,
         session: opts.sessionId,
       });
@@ -2204,7 +2205,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     // beats emitting a patch that names the file "null".
     const renderable = filteredOps.filter((o) => !isPendingOp(o));
     const pathless = parsed.ops.length - renderable.length;
-    if (pathless) warnings.push(`${pathless} hunk(s) have no path and were not rendered; add a \`File: <path>\` header`);
+    if (pathless) warnings.push(`${plural(pathless, 'hunk')} have no path and were not rendered; add a \`File: <path>\` header`);
     if (renderable.length) {
       rememberApplied(norm.text, renderable);
       meta.intent = 'apply';
@@ -2378,7 +2379,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     ops = res.ops;
     anchorTexts = mergeAnchorTexts(hist.fileTexts, res.texts);
     const resolvedCount = res.ops.filter((o) => o.resolved).length;
-    if (resolvedCount) warnings.push(`located ${resolvedCount} operation(s) by content (${res.stats.scanned} files scanned)`);
+    if (resolvedCount) warnings.push(`located ${plural(resolvedCount, 'operation')} by content (${res.stats.scanned} files scanned)`);
     if (!ops.length) {
       return textResult(
         `I couldn't tell which file to edit: ${res.unresolved.map((u) => u.reason).join('; ') || 'no file matched'}. Add a \`File: <path>\` header (or name the file) and I'll try again.`,
@@ -2435,7 +2436,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
       const confirmQuestion: Question = {
         kind: 'confirm',
         header: 'Confirm change',
-        question: `Apply ${listed.length} destructive file operation(s): ${listed.join(', ')}?`,
+        question: `Apply ${plural(listed.length, 'destructive file operation')}: ${listed.join(', ')}?`,
         options: [
           { label: 'Apply', description: 'apply the delete/move', value: { apply: true } },
           { label: 'Cancel', description: 'leave files unchanged', value: { apply: false } },

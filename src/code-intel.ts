@@ -9,6 +9,7 @@
 // unresolved rather than guessed.
 
 import { createHash } from 'node:crypto';
+import { plural } from './plural.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { walkTextFileStamps, repoRoot } from './resolve.js';
@@ -2991,7 +2992,7 @@ function modifiersOf(sym: IndexedSymbol): string[] {
 function scopeSummary(index: CodeIndex): string {
   const langs = Object.entries(index.languages).map(([k, v]) => `${k} ${v}`).join(', ');
   const folder = index.root ? ` under \`${index.root}\`` : '';
-  return `${index.filesRecognized} source file(s)${folder}${langs ? ` (${langs})` : ''}; ${index.filesScanned} text file(s) scanned${index.unsupportedFiles ? `, ${index.unsupportedFiles} non-indexed` : ''}${index.truncated ? ', walk truncated' : ''}`;
+  return `${plural(index.filesRecognized, 'source file')}${folder}${langs ? ` (${langs})` : ''}; ${plural(index.filesScanned, 'text file')} scanned${index.unsupportedFiles ? `, ${index.unsupportedFiles} non-indexed` : ''}${index.truncated ? ', walk truncated' : ''}`;
 }
 
 function kindHintFromText(text: string): Set<SymbolKind> | null {
@@ -3334,7 +3335,7 @@ function selectSymbol(index: CodeIndex, q: CodeQuestion, opts: CodeIntelContext,
     return {
       candidates: [], ambiguous: false, notes,
       unresolvedReason: found.unresolvedReason
-        ?? `no declaration named \`${q.symbol ?? '(unspecified)'}\` was found${q.file ? ` in \`${q.file}\`` : ''} among ${index.filesRecognized} indexed source file(s)`,
+        ?? `no declaration named \`${q.symbol ?? '(unspecified)'}\` was found${q.file ? ` in \`${q.file}\`` : ''} among ${plural(index.filesRecognized, 'indexed source file')}`,
     };
   }
   if (candidates.length === 1) {
@@ -3416,7 +3417,7 @@ function formatAmbiguous(index: CodeIndex, q: CodeQuestion, candidates: IndexedS
     return item;
   });
   const list = candidates.slice(0, 20).map(candidateLine).join('\n');
-  const more = candidates.length > 20 ? `\n- …and ${candidates.length - 20} more declaration(s).` : '';
+  const more = candidates.length > 20 ? `\n- …and ${candidates.length - 20} more declaration${candidates.length - 20 === 1 ? '' : 's'}.` : '';
   const text = [
     `I found ${candidates.length} separate declarations matching \`${q.symbol}\`; the question does not determine which one you mean, so I am listing the candidates instead of picking one:`,
     list + more,
@@ -3504,7 +3505,7 @@ function answerDefinition(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCont
   // Overload signatures are part of the same logical declaration.
   const overloads = (sym.overloadIds ?? []).map((id) => index.symbolById.get(id)).filter((s): s is IndexedSymbol => !!s).sort((a, b) => a.line - b.line);
   if (overloads.length) {
-    lines.push(`It has ${overloads.length} overload signature(s) in the same scope:`);
+    lines.push(`It has ${plural(overloads.length, 'overload signature')} in the same scope:`);
     for (const ov of overloads) {
       lines.push(`- ${locationOf(ov)} — \`${signatureText(ov) || excerptOf(ov)}\``);
       pushEvidence(evidence, ov, 'declaration', 'overload signature');
@@ -3512,7 +3513,7 @@ function answerDefinition(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCont
   }
   if (sym.mergedWith?.length) {
     const merged = sym.mergedWith.map((id) => index.symbolById.get(id)).filter((s): s is IndexedSymbol => !!s);
-    lines.push(`This ${kindLabel(sym)} declaration merges with ${merged.length} other declaration(s):`);
+    lines.push(`This ${kindLabel(sym)} declaration merges with ${plural(merged.length, 'other declaration')}:`);
     for (const m of merged) {
       lines.push(`- ${locationOf(m)} — \`${excerptOf(m)}\``);
       pushEvidence(evidence, m, 'declaration', 'merged declaration');
@@ -3657,7 +3658,7 @@ function answerTypeSignature(index: CodeIndex, q: CodeQuestion, opts: CodeIntelC
     else lines.push('No return type annotation is present; the return type is not statically declared.');
     if (sig.typeParams) lines.push(`Type parameters: \`${sig.typeParams}\`.`);
     if (sym.overloadIds?.length) {
-      lines.push(`The implementation is accompanied by ${sym.overloadIds.length} overload signature(s); overload selection for a specific call is not modelled, so these are listed rather than guessed:`);
+      lines.push(`The implementation is accompanied by ${plural(sym.overloadIds.length, 'overload signature')}; overload selection for a specific call is not modelled, so these are listed rather than guessed:`);
     }
   }
   const overloads = (sym.overloadIds ?? []).map((id) => index.symbolById.get(id)).filter((s): s is IndexedSymbol => !!s).sort((a, b) => a.line - b.line);
@@ -3795,7 +3796,7 @@ function answerReferences(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCont
   if (!refs.length) {
     lines.push(`No resolved ${q.kind === 'references' ? 'references' : 'usages'} to this declaration were found in the indexed files.`);
     if (unresolvedSameName.length) {
-      lines.push(`There are ${unresolvedSameName.length} unresolved occurrence(s) of the same spelling that could not be proven to refer to it, e.g. ${unresolvedSameName.slice(0, 4).map((r) => `${locationOf(r)} (${relationshipOf(r)})`).join(', ')}.`);
+      lines.push(`There are ${plural(unresolvedSameName.length, 'unresolved occurrence')} of the same spelling that could not be proven to refer to it, e.g. ${unresolvedSameName.slice(0, 4).map((r) => `${locationOf(r)} (${relationshipOf(r)})`).join(', ')}.`);
       for (const r of unresolvedSameName.slice(0, 4)) {
         evidence.push({ kind: 'note', file: r.file, line: r.line, column: r.column, detail: `unresolved same-name occurrence (${r.reason ?? 'no symbol resolved'})` });
       }
@@ -3818,7 +3819,7 @@ function answerReferences(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCont
   }
   const files = [...byFile.keys()].sort();
   const callCount = refs.filter((r) => r.isCall).length;
-  lines.push(`I found ${refs.length} resolved reference(s) to \`${sym.name}\`${callCount ? `, including ${callCount} call site(s)` : ''}${refs.length === 1 ? '' : ''} across ${files.length} file(s). They are references resolved by scope/import analysis, not raw text matches:`);
+  lines.push(`I found ${plural(refs.length, 'resolved reference')} to \`${sym.name}\`${callCount ? `, including ${plural(callCount, 'call site')}` : ''}${refs.length === 1 ? '' : ''} across ${plural(files.length, 'file')}. They are references resolved by scope/import analysis, not raw text matches:`);
   let shown = 0;
   const maxShown = 60;
   for (const file of files) {
@@ -3838,7 +3839,7 @@ function answerReferences(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCont
   }
   if (otherSameName.length) {
     lines.push('');
-    lines.push(`Excluded ${otherSameName.length} other occurrence(s) of the same spelling that resolve elsewhere or remain unresolved (not references to this symbol).`);
+    lines.push(`Excluded ${plural(otherSameName.length, 'other occurrence')} of the same spelling that resolve elsewhere or remain unresolved (not references to this symbol).`);
   }
   // Export/import alias sites.
   if (sym.exported || sym.defaultExport) {
@@ -3907,7 +3908,7 @@ function answerCallers(index: CodeIndex, q: CodeQuestion, opts: CodeIntelContext
   const lines: string[] = [];
   lines.push(`The declaration of \`${sym.name}\` is in ${describeLocation(sym)} (${kindLabel(sym)}).`);
   if (!callEdges.length) {
-    lines.push(`No call sites resolving to \`${sym.name}\` were found in the indexed files.${refOnly.length ? ` There are ${refOnly.length} non-call reference(s) (e.g. value/type references), which are not callers.` : ''}`);
+    lines.push(`No call sites resolving to \`${sym.name}\` were found in the indexed files.${refOnly.length ? ` There are ${plural(refOnly.length, 'non-call reference')} (e.g. value/type references), which are not callers.` : ''}`);
     lines.push('');
     const status: EpistemicStatus = index.truncated ? 'incomplete' : 'confirmed';
     lines.push(`${epistemicLine(status, index.truncated ? undefined : 'Confirmed: no resolved call edge targets this symbol in the indexed code.')} Index scope: ${scopeSummary(index)}.`);
@@ -3924,13 +3925,13 @@ function answerCallers(index: CodeIndex, q: CodeQuestion, opts: CodeIntelContext
     groups.set(key, g);
   }
   const directCallerIds = new Set<string>([...groups.values()].map((g) => g.id).filter((id): id is string => !!id));
-  lines.push(`I found ${callEdges.length} call site(s) to \`${sym.name}\` from ${groups.size} caller(s):`);
+  lines.push(`I found ${plural(callEdges.length, 'call site')} to \`${sym.name}\` from ${plural(groups.size, 'caller')}:`);
   const sorted = [...groups.values()].sort((a, b) => (a.file === b.file ? (a.id ?? '' < (b.id ?? '') ? -1 : 1) : (a.file < b.file ? -1 : 1)));
   for (const g of sorted) {
     const caller = g.id ? index.symbolById.get(g.id) : undefined;
     const label = caller ? `\`${caller.qualifiedName ?? caller.name}\` (${kindLabel(caller)}) at ${locationOf(caller)}` : `module-level code in \`${g.file}\``;
     lines.push(`- ${label} — ${g.refs.length} call${g.refs.length === 1 ? '' : 's'} at ${g.refs.map((r) => `${r.file}:${r.line}:${r.column}`).join(', ')}`);
-    if (caller) pushEvidence(evidence, caller, 'declaration', `caller (${g.refs.length} call site(s))`);
+    if (caller) pushEvidence(evidence, caller, 'declaration', `caller (${plural(g.refs.length, 'call site')})`);
     for (const r of g.refs.slice(0, 3)) {
       const code = lineOfRef(index, r.file, r.line);
       if (code) lines.push(`  \`${code}\``);
@@ -4002,7 +4003,7 @@ function answerCallees(index: CodeIndex, q: CodeQuestion, opts: CodeIntelContext
   if (!refs.length) {
     lines.push(`No call sites inside \`${sym.name}\` were found in the indexed code.`);
   } else {
-    lines.push(`Inside \`${sym.name}\` there are ${refs.length} call site(s): ${resolved.length} resolve to indexed symbols, ${external.length} call external/builtin APIs, and ${unresolved.length} could not be resolved.`);
+    lines.push(`Inside \`${sym.name}\` there are ${plural(refs.length, 'call site')}: ${resolved.length} resolve to indexed symbols, ${external.length} call external/builtin APIs, and ${unresolved.length} could not be resolved.`);
     if (resolved.length) {
       const grouped = new Map<string, IndexedRef[]>();
       for (const r of resolved) {
@@ -4016,7 +4017,7 @@ function answerCallees(index: CodeIndex, q: CodeQuestion, opts: CodeIntelContext
         const target = index.symbolById.get(targetId);
         if (!target) continue;
         const rel = list[0]!.isNew ? 'constructs' : 'calls';
-        lines.push(`- ${rel} \`${target.qualifiedName ?? target.name}\` (${kindLabel(target)}) declared at ${locationOf(target)} — ${list.length} call site(s) at ${list.map((r) => `${r.file}:${r.line}:${r.column}`).join(', ')}`);
+        lines.push(`- ${rel} \`${target.qualifiedName ?? target.name}\` (${kindLabel(target)}) declared at ${locationOf(target)} — ${plural(list.length, 'call site')} at ${list.map((r) => `${r.file}:${r.line}:${r.column}`).join(', ')}`);
         pushEvidence(evidence, target, 'call', `${rel} at ${list.map((r) => `${r.file}:${r.line}`).join(', ')}`);
       }
     }
@@ -4029,7 +4030,7 @@ function answerCallees(index: CodeIndex, q: CodeQuestion, opts: CodeIntelContext
       for (const r of unresolved.slice(0, 12)) {
         lines.push(`- ${locationOf(r)} — \`${r.name}\`${r.member ? ` via receiver \`${r.member.objectText}\`` : ''}: ${r.reason ?? 'could not resolve'}`);
       }
-      if (unresolved.length > 12) lines.push(`- …and ${unresolved.length - 12} more unresolved call site(s).`);
+      if (unresolved.length > 12) lines.push(`- …and ${unresolved.length - 12} more unresolved call site${unresolved.length - 12 === 1 ? '' : 's'}.`);
     }
   }
   lines.push('');
@@ -4078,7 +4079,7 @@ function answerDependencies(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCo
       g.refs.push(e.ref);
       grouped.set(e.toId, g);
     }
-    lines.push(`It depends on ${grouped.size} indexed symbol(s):`);
+    lines.push(`It depends on ${plural(grouped.size, 'indexed symbol')}:`);
     for (const g of [...grouped.values()].sort((a, b) => (a.target.file < b.target.file ? -1 : a.target.file > b.target.file ? 1 : a.target.line - b.target.line))) {
       lines.push(`- \`${g.target.qualifiedName ?? g.target.name}\` (${kindLabel(g.target)}) at ${locationOf(g.target)} — ${[...g.relations].join(', ')} (${g.refs.map((r) => `${r.file}:${r.line}:${r.column}`).join(', ')})`);
       pushEvidence(evidence, g.target, 'reference', [...g.relations].join(', '));
@@ -4250,7 +4251,7 @@ function answerDuplicates(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCont
     return makeAnswer(index, q, 'duplicates', 'unresolved', lines.join('\n'), evidence, { symbol: name, declarations: [] }, warnings);
   }
   if (!real.length && imports.length) {
-    lines.push(`\`${name}\` has no declaration of its own in the indexed code; it appears as ${imports.length} import binding(s):`);
+    lines.push(`\`${name}\` has no declaration of its own in the indexed code; it appears as ${plural(imports.length, 'import binding')}:`);
     for (const s of imports) {
       const f = index.fileByPath.get(s.file);
       const target = f ? (s.importTarget ?? resolveImportBinding(index, f, s)) : undefined;
@@ -4315,7 +4316,7 @@ function answerDuplicates(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCont
     lines.push(`No — \`${name}\` is declared in exactly one location${fileFilter ? ` in \`${fileFilter}\`` : ''}: ${describeLocation(sym)}, as a ${kindLabel(sym)}.`);
     pushEvidence(evidence, sym);
     if (overloadSigs.length) {
-      lines.push(`It also has ${overloadSigs.length} overload signature declaration(s) (not separate competing definitions): ${overloadSigs.map((s) => locationOf(s)).join(', ')}.`);
+      lines.push(`It also has ${plural(overloadSigs.length, 'overload signature declaration')} (not separate competing definitions): ${overloadSigs.map((s) => locationOf(s)).join(', ')}.`);
       for (const s of overloadSigs) pushEvidence(evidence, s, 'declaration', 'overload signature');
     }
     lines.push('');
@@ -4325,7 +4326,7 @@ function answerDuplicates(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCont
       declarations: [{ file: sym.file, line: sym.line, column: sym.column, kind: sym.kind }],
     }, warnings);
   }
-  lines.push(`Yes — \`${name}\` is declared in multiple locations: ${primary.length} declaration(s) across ${distinctScopes.size} scope(s) in ${distinctFiles.length} file(s).`);
+  lines.push(`Yes — \`${name}\` is declared in multiple locations: ${plural(primary.length, 'declaration')} across ${plural(distinctScopes.size, 'scope')} in ${plural(distinctFiles.length, 'file')}.`);
   if (sameScopeDuplicateGroups.length) {
     lines.push('');
     lines.push('Conflicting duplicates in the same scope (the engine does not pick one):');
@@ -4359,7 +4360,7 @@ function answerDuplicates(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCont
   }
   if (fileFilter) {
     const elsewhere = index.symbols.filter((s) => s.name === simple && s.file !== fileFilter && s.kind !== 'import' && !s.implementationId).length;
-    if (elsewhere) lines.push(`Note: this answer is restricted to \`${fileFilter}\`; ${elsewhere} further declaration(s) of the same name exist in other indexed files.`);
+    if (elsewhere) lines.push(`Note: this answer is restricted to \`${fileFilter}\`; ${plural(elsewhere, 'further declaration')} of the same name exist in other indexed files.`);
   }
   lines.push('');
   const status: EpistemicStatus = index.truncated ? 'incomplete' : 'confirmed';
@@ -4501,14 +4502,14 @@ function answerExports(index: CodeIndex, q: CodeQuestion, opts: CodeIntelContext
     lines.push(`\`${file.path}\` has no exports that resolve to a declaration in the indexed code.`);
     return makeAnswer(index, q, 'exports', 'confirmed', lines.join('\n'), evidence, { file: file.path, exports: [] }, warnings);
   }
-  lines.push(`\`${file.path}\` exports ${entries.length} name(s)${stars.length ? ` plus ${stars.length} star re-export(s)` : ''}:`);
+  lines.push(`\`${file.path}\` exports ${plural(entries.length, 'name')}${stars.length ? ` plus ${plural(stars.length, 'star re-export')}` : ''}:`);
   for (const entry of entries.slice(0, 80)) {
     const desc = exportEntryDescription(index, file, entry);
     if (!desc) continue;
     lines.push(`- ${desc.sentence}`);
     evidence.push(desc.evidence);
   }
-  if (entries.length > 80) lines.push(`- …and ${entries.length - 80} more export(s).`);
+  if (entries.length > 80) lines.push(`- …and ${entries.length - 80} more export${entries.length - 80 === 1 ? '' : 's'}.`);
   for (const star of stars) {
     const mod = file.lang === 'python'
       ? resolvePythonModule(index, file, star.fromSpecifier ?? '')
@@ -4559,8 +4560,8 @@ function answerImports(index: CodeIndex, q: CodeQuestion, opts: CodeIntelContext
     lines.push(`${epistemicLine(status)} Index scope: ${scopeSummary(index)}.`);
     return makeAnswer(index, q, 'imports', status, lines.join('\n'), evidence, { imports: [] }, warnings);
   }
-  if (symbolName && !fileFilter) lines.push(`Import bindings matching \`${symbolName}\`: ${records.length} record(s) across ${new Set(records.map((r) => r.file.path)).size} file(s):`);
-  else lines.push(`\`${fileFilter}\` imports from ${new Set(records.map((r) => r.record.specifier)).size} module(s):`);
+  if (symbolName && !fileFilter) lines.push(`Import bindings matching \`${symbolName}\`: ${plural(records.length, 'record')} across ${new Set(records.map((r) => r.file.path)).size} file(s):`);
+  else lines.push(`\`${fileFilter}\` imports from ${new Set(records.map((r) => r.record.specifier)).size} module${new Set(records.map((r) => r.record.specifier)).size === 1 ? '' : 's'}:`);
   for (const { file, record } of records) {
     const mod = file.lang === 'python'
       ? resolvePythonModule(index, file, record.specifier)
@@ -4643,7 +4644,7 @@ function answerFileSymbols(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCon
     lines.push(`${epistemicLine('confirmed')} Index scope: ${scopeSummary(index)}.`);
     return makeAnswer(index, q, 'file-symbols', 'confirmed', lines.join('\n'), evidence, { file: file.path, symbols: [] }, warnings);
   }
-  lines.push(`\`${file.path}\` (${file.lang}) declares ${primary.length} symbol(s)${hint ? ' matching the requested kind' : ''}:`);
+  lines.push(`\`${file.path}\` (${file.lang}) declares ${plural(primary.length, 'symbol')}${hint ? ' matching the requested kind' : ''}:`);
   for (const s of primary.slice(0, 120)) {
     const mods = modifiersOf(s);
     const exportText = mods.length ? ` [${mods.join(', ')}]` : '';
@@ -4715,7 +4716,11 @@ function answerFileOverview(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCo
     else if (s.kind === 'variable') counts.variables! += 1;
     else counts.other! += 1;
   }
-  const summaryParts = Object.entries(counts).filter(([, n]) => n > 0).map(([k, n]) => `${n} ${k}`);
+  const summaryLabels: Record<string, string> = {
+    functions: 'function', classes: 'class', types: 'type', constants: 'constant', variables: 'variable', other: 'other',
+  };
+  const summaryParts = Object.entries(counts).filter(([, n]) => n > 0)
+    .map(([k, n]) => plural(n, summaryLabels[k] ?? k, k));
   const entries = [...file.exportMap.values()]
     .sort((a, b) => (a.line - b.line) || (a.exportedName < b.exportedName ? -1 : 1));
   const stars = file.starExports ?? [];
@@ -4751,21 +4756,21 @@ function answerFileOverview(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCo
   }
   importedBy.sort();
 
-  lines.push(`\`${file.path}\` is a ${file.lang} source file with ${lineCount} line(s).`);
+  lines.push(`\`${file.path}\` is a ${file.lang} source file with ${plural(lineCount, 'line')}.`);
   if (top.length) {
-    lines.push(`It has ${top.length} top-level declaration(s): ${summaryParts.join(', ')}.`);
+    lines.push(`It has ${plural(top.length, 'top-level declaration')}: ${summaryParts.join(', ')}.`);
   } else {
     lines.push('It has no top-level declarations in the indexed structure.');
   }
   if (entries.length || stars.length) {
-    lines.push(`Exports: ${entries.length} name(s)${stars.length ? ` plus ${stars.length} star re-export(s)` : ''}${exportNames.length ? ` — ${exportNames.slice(0, 16).map((n) => `\`${n}\``).join(', ')}${exportNames.length > 16 ? `, +${exportNames.length - 16} more` : ''}` : ''}.`);
+    lines.push(`Exports: ${plural(entries.length, 'name')}${stars.length ? ` plus ${plural(stars.length, 'star re-export')}` : ''}${exportNames.length ? ` — ${exportNames.slice(0, 16).map((n) => `\`${n}\``).join(', ')}${exportNames.length > 16 ? `, +${exportNames.length - 16} more` : ''}` : ''}.`);
     for (const entry of entries.slice(0, 12)) {
       const desc = exportEntryDescription(index, file, entry);
       if (!desc) continue;
       lines.push(`- ${desc.sentence}`);
       evidence.push(desc.evidence);
     }
-    if (entries.length > 12) lines.push(`- …and ${entries.length - 12} more export(s).`);
+    if (entries.length > 12) lines.push(`- …and ${entries.length - 12} more export${entries.length - 12 === 1 ? '' : 's'}.`);
     for (const star of stars.slice(0, 8)) {
       const mod = file.lang === 'python'
         ? resolvePythonModule(index, file, star.fromSpecifier ?? '')
@@ -4784,12 +4789,12 @@ function answerFileOverview(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCo
       const target = i.status === 'local' ? `local \`${i.target}\`` : i.status === 'external' ? 'external package' : 'unresolved';
       return `\`${i.specifier}\` (${target})`;
     });
-    lines.push(`Imports ${importDetails.length} module(s): ${formatted.join(', ')}${importDetails.length > 10 ? `, +${importDetails.length - 10} more` : ''}.`);
+    lines.push(`Imports ${plural(importDetails.length, 'module')}: ${formatted.join(', ')}${importDetails.length > 10 ? `, +${importDetails.length - 10} more` : ''}.`);
   } else {
     lines.push('It has no import statements in the indexed structure.');
   }
   if (importedBy.length) {
-    lines.push(`Imported by ${importedBy.length} indexed file(s): ${importedBy.slice(0, 10).map((p) => `\`${p}\``).join(', ')}${importedBy.length > 10 ? `, +${importedBy.length - 10} more` : ''}.`);
+    lines.push(`Imported by ${plural(importedBy.length, 'indexed file')}: ${importedBy.slice(0, 10).map((p) => `\`${p}\``).join(', ')}${importedBy.length > 10 ? `, +${importedBy.length - 10} more` : ''}.`);
     for (const p of importedBy.slice(0, 10)) {
       evidence.push({ kind: 'reference', file: p, line: 1, detail: `imports \`${file.path}\`` });
     }
@@ -4829,7 +4834,7 @@ function formatCallRefResolution(index: CodeIndex, q: CodeQuestion, ref: Indexed
       pushEvidence(evidence, target, 'declaration', 'resolved call target');
       const overloads = (target.overloadIds ?? []).map((id) => index.symbolById.get(id)).filter((s): s is IndexedSymbol => !!s).sort((a, b) => a.line - b.line);
       if (overloads.length) {
-        lines.push(`The symbol has ${overloads.length} overload signature(s); the call resolves to the implementation, and overload selection for these argument types is not performed (no argument type-checker).`);
+        lines.push(`The symbol has ${plural(overloads.length, 'overload signature')}; the call resolves to the implementation, and overload selection for these argument types is not performed (no argument type-checker).`);
         for (const ov of overloads) {
           lines.push(`- ${locationOf(ov)} — \`${signatureText(ov) || excerptOf(ov)}\``);
           pushEvidence(evidence, ov, 'declaration', 'overload signature');
@@ -4938,12 +4943,12 @@ function answerCallResolution(index: CodeIndex, q: CodeQuestion, opts: CodeIntel
       if (targets.size === 1) {
         const answer = formatCallRefResolution(index, q, first);
         if (candidates.length > 1) {
-          answer.text += `\n(${candidates.length} call site(s) with the same callee name resolve the same way; showing the first at ${locationOf(first)}.)`;
+          answer.text += `\n(${plural(candidates.length, 'call site')} with the same callee name resolve the same way; showing the first at ${locationOf(first)}.)`;
         }
         return answer;
       }
       // Multiple different targets: list each call site's result.
-      lines.push(`The callee expression \`${calleeExpr || first.name}\` appears at ${withTarget.length} call site(s) and does not resolve to a single implementation:`);
+      lines.push(`The callee expression \`${calleeExpr || first.name}\` appears at ${plural(withTarget.length, 'call site')} and does not resolve to a single implementation:`);
       for (const r of withTarget.slice(0, 20)) {
         const target = r.targetId ? index.symbolById.get(r.targetId) : undefined;
         const result = target ? `→ \`${target.qualifiedName ?? target.name}\` at ${locationOf(target)}` : `→ ${r.resolution ?? 'unresolved'}${r.reason ? ` (${r.reason})` : ''}`;
@@ -4983,7 +4988,7 @@ function answerCallResolution(index: CodeIndex, q: CodeQuestion, opts: CodeIntel
   const overloads = (sym.overloadIds ?? []).map((id) => index.symbolById.get(id)).filter((s): s is IndexedSymbol => !!s).sort((a, b) => a.line - b.line);
   lines.push(`No call site was found for \`${targetName}\`, so I resolved the declaration itself: \`${sym.qualifiedName ?? sym.name}\` is a ${kindLabel(sym)} at ${describeLocation(sym)}.`);
   if (overloads.length) {
-    lines.push(`This is the implementation for ${overloads.length} overload signature(s):`);
+    lines.push(`This is the implementation for ${plural(overloads.length, 'overload signature')}:`);
     for (const ov of overloads) {
       lines.push(`- ${locationOf(ov)} — \`${signatureText(ov) || excerptOf(ov)}\``);
       pushEvidence(evidence, ov, 'declaration', 'overload signature');
@@ -5223,7 +5228,7 @@ function answerCallGraph(index: CodeIndex, q: CodeQuestion, opts: CodeIntelConte
   if (!reachable.length) {
     lines.push(`No statically resolved outgoing calls are reachable from \`${sym.name}\` in the indexed code.`);
   } else {
-    lines.push(`From \`${sym.name}\`, ${reachable.length} symbol(s) are reachable via resolved calls:`);
+    lines.push(`From \`${sym.name}\`, ${plural(reachable.length, 'symbol')} are reachable via resolved calls:`);
     const byDepth = new Map<number, ReachEntry[]>();
     for (const r of reachable) {
       const list = byDepth.get(r.depth) ?? [];
@@ -5233,7 +5238,7 @@ function answerCallGraph(index: CodeIndex, q: CodeQuestion, opts: CodeIntelConte
     let shown = 0;
     for (const depth of [...byDepth.keys()].sort((a, b) => a - b)) {
       for (const entry of byDepth.get(depth)!) {
-        if (shown >= 80) { lines.push(`- …and ${reachable.length - shown} more reachable symbol(s).`); break; }
+        if (shown >= 80) { lines.push(`- …and ${reachable.length - shown} more reachable symbol${reachable.length - shown === 1 ? '' : 's'}.`); break; }
         shown += 1;
         const target = index.symbolById.get(entry.id);
         if (!target) continue;
@@ -5261,7 +5266,7 @@ function answerCallGraph(index: CodeIndex, q: CodeQuestion, opts: CodeIntelConte
     for (const r of unresolved.slice(0, 12)) {
       lines.push(`- ${locationOf(r)} — \`${calleeDisplay(r)}\`: ${r.reason ?? 'receiver/type could not be proved'}`);
     }
-    if (unresolved.length > 12) lines.push(`- …and ${unresolved.length - 12} more unresolved call site(s).`);
+    if (unresolved.length > 12) lines.push(`- …and ${unresolved.length - 12} more unresolved call site${unresolved.length - 12 === 1 ? '' : 's'}.`);
   }
   lines.push('');
   const status: EpistemicStatus = index.truncated ? 'incomplete' : (unresolved.length ? 'partial' : 'statically-derived');
@@ -5357,7 +5362,7 @@ function answerDataFlow(index: CodeIndex, q: CodeQuestion, opts: CodeIntelContex
       lines.push(`- ${locationOf(r)} — ${rel} from ${callerLabel(index, r)}${r.callArgsText !== undefined ? `: \`${sym.name}(${r.callArgsText})\`` : ''}`);
       evidence.push({ kind: r.isCall ? 'call' : 'reference', file: r.file, line: r.line, column: r.column, symbol: sym.name, code: lineOfRef(index, r.file, r.line), detail: rel });
     }
-    if (readRefs.length > 30) lines.push(`- …and ${readRefs.length - 30} more reference(s).`);
+    if (readRefs.length > 30) lines.push(`- …and ${readRefs.length - 30} more reference${readRefs.length - 30 === 1 ? '' : 's'}.`);
   } else {
     lines.push('- No resolved read/reference sites were found.');
   }
@@ -5368,7 +5373,7 @@ function answerDataFlow(index: CodeIndex, q: CodeQuestion, opts: CodeIntelContex
     outgoingTargets.set(e.toId, list);
   }
   if (outgoingTargets.size) {
-    lines.push(`Values derived from \`${sym.name}\` (outgoing references) (${outgoingTargets.size} symbol(s)):`);
+    lines.push(`Values derived from \`${sym.name}\` (outgoing references) (${plural(outgoingTargets.size, 'symbol')}):`);
     for (const [targetId, refs] of [...outgoingTargets.entries()].slice(0, 20)) {
       const t = index.symbolById.get(targetId);
       if (!t) continue;
@@ -5411,12 +5416,12 @@ function answerTestCoverage(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCo
   if (!mapping.tests.length) {
     lines.push(`No test files/declarations in the indexed code reach \`${sym.name}\` through statically resolved references or calls.`);
     if (testFiles.length) {
-      lines.push(`(${testFiles.length} test file(s) were indexed; a test could still exercise this symbol dynamically, via external test frameworks, or through unresolved calls — that is not claimed here.)`);
+      lines.push(`(${plural(testFiles.length, 'test file')} were indexed; a test could still exercise this symbol dynamically, via external test frameworks, or through unresolved calls — that is not claimed here.)`);
     } else {
       lines.push('No test files were identified in the indexed tree (patterns: *.test.*, *.spec.*, __tests__/, test_*.py, *_test.py, tests/).');
     }
   } else {
-    lines.push(`Static test mapping: ${mapping.tests.length} test entry point(s) reach \`${sym.name}\` through resolved references/calls:`);
+    lines.push(`Static test mapping: ${plural(mapping.tests.length, 'test entry point')} reach \`${sym.name}\` through resolved references/calls:`);
     for (const t of mapping.tests.slice(0, 60)) {
       const label = t.name ? `\`${t.name}\` in \`${t.file}\`` : `test/module code in \`${t.file}\``;
       lines.push(`- ${label} — path: ${pathLabels(index, t.path)}`);
@@ -5427,7 +5432,7 @@ function answerTestCoverage(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCo
         evidence.push({ kind: 'note', file: t.file, line: 1, detail: `test entry point (depth ${t.depth})` });
       }
     }
-    if (mapping.tests.length > 60) lines.push(`- …and ${mapping.tests.length - 60} more test entry point(s).`);
+    if (mapping.tests.length > 60) lines.push(`- …and ${mapping.tests.length - 60} more test entry point${mapping.tests.length - 60 === 1 ? '' : 's'}.`);
   }
   const reachedUntested = new Map<string, IndexedRef[]>();
   for (const id of ids) {
@@ -5478,7 +5483,7 @@ function answerDeadCode(index: CodeIndex, q: CodeQuestion, opts: CodeIntelContex
     const exported = !!(sym.exported || sym.defaultExport);
     lines.push(`\`${sym.name}\` is a ${kindLabel(sym)} declared in ${describeLocation(sym)}.`);
     if (incoming.length || refs.length) {
-      lines.push(`No — it has ${refs.length} resolved reference(s) (${incoming.length} graph edge(s)) inside the indexed code, so it is not statically unreferenced.`);
+      lines.push(`No — it has ${plural(refs.length, 'resolved reference')} (${plural(incoming.length, 'graph edge')}) inside the indexed code, so it is not statically unreferenced.`);
       for (const r of refs.slice(0, 8)) {
         lines.push(`- ${locationOf(r)} — ${relationshipOf(r)} in ${callerLabel(index, r)}`);
       }
@@ -5539,12 +5544,12 @@ function answerDeadCode(index: CodeIndex, q: CodeQuestion, opts: CodeIntelContex
   if (!candidates.length) {
     lines.push('None found: every non-exported declaration of function/class/variable/etc. kind has at least one resolved reference in the indexed files.');
   } else {
-    lines.push(`${candidates.length} candidate(s) across ${groupCandidates.size} file(s) (not declared dead if referenced dynamically or intended as entry points):`);
+    lines.push(`${plural(candidates.length, 'candidate')} across ${plural(groupCandidates.size, 'file')} (not declared dead if referenced dynamically or intended as entry points):`);
     for (const s of candidates.slice(0, 80)) {
       lines.push(`- ${locationOf(s)} — ${kindLabel(s)} \`${s.qualifiedName ?? s.name}\` (not exported; no resolved references)`);
       if (evidence.length < 40) pushEvidence(evidence, s, 'declaration', 'dead-code candidate');
     }
-    if (candidates.length > 80) lines.push(`- …and ${candidates.length - 80} more candidate(s).`);
+    if (candidates.length > 80) lines.push(`- …and ${candidates.length - 80} more candidate${candidates.length - 80 === 1 ? '' : 's'}.`);
   }
   if (exportedUnreferenced.length) {
     lines.push('');
@@ -5552,7 +5557,7 @@ function answerDeadCode(index: CodeIndex, q: CodeQuestion, opts: CodeIntelContex
     for (const s of exportedUnreferenced.slice(0, 40)) {
       lines.push(`- ${locationOf(s)} — ${kindLabel(s)} \`${s.qualifiedName ?? s.name}\` (exported${s.defaultExport ? ' default' : ''}, no internal references)`);
     }
-    if (exportedUnreferenced.length > 40) lines.push(`- …and ${exportedUnreferenced.length - 40} more exported declaration(s).`);
+    if (exportedUnreferenced.length > 40) lines.push(`- …and ${exportedUnreferenced.length - 40} more exported declaration${exportedUnreferenced.length - 40 === 1 ? '' : 's'}.`);
   }
   lines.push('');
   const status: EpistemicStatus = index.truncated ? 'incomplete' : 'statically-derived';
@@ -5685,7 +5690,7 @@ function answerChangeImpact(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCo
       lines.push(`- \`${s.qualifiedName ?? s.name}\` (${kindLabel(s)}) at ${locationOf(s)} — ${[...g.relations].join(', ')} at ${g.refs.map((r) => `${r.file}:${r.line}:${r.column}`).join(', ')}`);
       pushEvidence(evidence, s, 'declaration', `direct impact (${[...g.relations].join(', ')})`);
     }
-    if (directSymbols.length > 30) lines.push(`- …and ${directSymbols.length - 30} more directly affected symbol(s).`);
+    if (directSymbols.length > 30) lines.push(`- …and ${directSymbols.length - 30} more directly affected symbol${directSymbols.length - 30 === 1 ? '' : 's'}.`);
   } else if (moduleRefs.length) {
     lines.push('No directly affected enclosing symbols; module-level code references it.');
   } else {
@@ -5707,7 +5712,7 @@ function answerChangeImpact(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCo
       lines.push(`- depth ${item.depth}: \`${s.qualifiedName ?? s.name}\` (${kindLabel(s)}) at ${locationOf(s)} — ${[...item.relations].join(', ')}`);
       if (evidence.length < 50) pushEvidence(evidence, s, 'declaration', `indirect impact at depth ${item.depth}`);
     }
-    if (indirect.length > 30) lines.push(`- …and ${indirect.length - 30} more indirectly affected symbol(s).`);
+    if (indirect.length > 30) lines.push(`- …and ${indirect.length - 30} more indirectly affected symbol${indirect.length - 30 === 1 ? '' : 's'}.`);
   }
   lines.push('');
   const fileList = [...affectedFiles.entries()].sort((a, b) => a[1].depth - b[1].depth || a[0].localeCompare(b[0]));
@@ -5717,7 +5722,7 @@ function answerChangeImpact(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCo
     lines.push(`- depth ${info.depth}: \`${file}\`${tag} — ${[...info.reasons].join('; ')}${info.via ? ` (via \`${info.via}\`)` : ''}`);
     evidence.push({ kind: 'note', file, line: 1, detail: `affected file (depth ${info.depth}): ${[...info.reasons].join('; ')}` });
   }
-  if (fileList.length > 60) lines.push(`- …and ${fileList.length - 60} more file(s).`);
+  if (fileList.length > 60) lines.push(`- …and ${fileList.length - 60} more file${fileList.length - 60 === 1 ? '' : 's'}.`);
   if (testFiles.size) {
     lines.push('');
     lines.push(`Potentially affected test files (static reachability, ${testFiles.size}):`);
@@ -5728,7 +5733,7 @@ function answerChangeImpact(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCo
   }
   if (outgoing.length) {
     lines.push('');
-    lines.push(`Note: \`${sym.name}\` itself has ${outgoing.length} outgoing resolved reference/call edge(s); changing its internals may also affect behaviour it depends on.`);
+    lines.push(`Note: \`${sym.name}\` itself has ${outgoing.length} outgoing resolved reference/call edge${outgoing.length === 1 ? '' : 's'}; changing its internals may also affect behaviour it depends on.`);
   }
   lines.push('');
   const status: EpistemicStatus = index.truncated ? 'incomplete' : 'statically-derived';

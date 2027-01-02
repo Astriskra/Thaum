@@ -22,7 +22,7 @@ export function jointFromModel(model: BayesModel): { ok: true; joint: JointTable
   for (const v of model.variables) {
     cells *= v.values.length;
     if (cells > 65536) {
-      return { ok: false, reason: `the joint over ${names.length} variable(s) has more than 65536 cells` };
+      return { ok: false, reason: `the joint over ${names.length} variable${names.length === 1 ? '' : 's'} has more than 65536 cells` };
     }
   }
   const res = inferJoint(model, names, {});
@@ -280,7 +280,7 @@ export function orientVStructures(
       }
     }
   }
-  return { directed, reason: `${directed.size} arrow(s) oriented from v-structures` };
+  return { directed, reason: `${directed.size} arrow${directed.size === 1 ? '' : 's'} oriented from v-structures` };
 }
 
 /** Meek's R1-R3, applied to a fixed point, deterministically using bitsets. */

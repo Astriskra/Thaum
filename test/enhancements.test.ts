@@ -203,9 +203,9 @@ test('local grep/glob fallbacks are bounded, filename-aware and root-fail-closed
     { type: 'function', function: { name: 'bash', parameters: { type: 'object', properties: { command: {} }, required: ['command'] } } },
   ];
   const grepCall = buildDirectToolCall({ kind: 'grep', values: { pattern: 'TODO', path: 'a.ts' } }, tools, [], { root: dir });
-  assert.match(String(grepCall!.args.command), /local scan for "TODO" — 1 file\(s\)/);
+  assert.match(String(grepCall!.args.command), /local scan for "TODO" — 1 file/);
   const globCall = buildDirectToolCall({ kind: 'glob', values: { pattern: '*.ts' } }, tools, [], { root: dir });
-  assert.match(String(globCall!.args.command), /local glob scan for "\*\.ts" — 2 file\(s\)/);
+  assert.match(String(globCall!.args.command), /local glob scan for "\*\.ts" — 2 files/);
   const blocked = buildDirectToolCall({ kind: 'grep', values: { pattern: 'TODO' } }, tools, [], { rootUnavailable: true });
   assert.match(String(blocked!.args.command), /unavailable: no project directory/);
 });

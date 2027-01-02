@@ -199,7 +199,7 @@ export function buildArgs(
       else unresolved.push(param);
     }
     if (unresolved.length) {
-      notes.push(`tool ${tool.name}: missing required parameter(s) ${unresolved.join(', ')}`);
+      notes.push(`tool ${tool.name}: missing required parameters ${unresolved.join(', ')}`);
       return null;
     }
   }
@@ -514,7 +514,7 @@ export function planCalls(ops: readonly Op[], tools: unknown[] = [], opts: Opts 
     };
     const missing = tool.required.filter((r) => !(r in args));
     if (missing.length) {
-      notes.push(`tool ${tool.name}: missing required parameter(s) ${missing.join(', ')}`);
+      notes.push(`tool ${tool.name}: missing required parameters ${missing.join(', ')}`);
       return false;
     }
     const id = `${opts.idPrefix || 'call'}_${randPart()}`;
@@ -721,7 +721,7 @@ export function buildAskCalls(questions: readonly Question[], tools: unknown[] =
     const args = { [nestedProp]: items };
     const missing = tool.required.filter((r) => !(r in args));
     if (missing.length) {
-      notes.push(`tool ${tool.name}: missing required parameter(s) ${missing.join(', ')}`);
+      notes.push(`tool ${tool.name}: missing required parameters ${missing.join(', ')}`);
       return [];
     }
     return [call(args)];
@@ -737,11 +737,11 @@ export function buildAskCalls(questions: readonly Question[], tools: unknown[] =
 
   return plan.map((q) => {
     const numbered = q.options.map((o: QuestionOption, i: number) => `  ${i + 1}. ${o.label} — ${o.description}`).join('\n');
-    const args: Record<string, unknown> = { [promptKey]: `${q.question}\n${numbered}\nReply with the number(s), the path, or "all".` };
+    const args: Record<string, unknown> = { [promptKey]: `${q.question}\n${numbered}\nReply with the number, the path, or "all".` };
     if (optKey) args[optKey] = askOptions(q, shape ?? 'object');
     const missing = tool.required.filter((r) => !(r in args));
     if (missing.length) {
-      notes.push(`tool ${tool.name}: missing required parameter(s) ${missing.join(', ')}`);
+      notes.push(`tool ${tool.name}: missing required parameters ${missing.join(', ')}`);
       return null;
     }
     return call(args);
@@ -928,7 +928,7 @@ function runLocalSearch(
       return `local scan unavailable (no readable files to search for "${pattern}")`;
     }
     const hits = scan.hits.filter((h) => scopeMatches(h.path, scope, include));
-    out.push(`local scan for "${pattern}" — ${hits.length} file(s), ${scan.files} scanned`);
+    out.push(`local scan for "${pattern}" — ${hits.length} file${hits.length === 1 ? '' : 's'}, ${scan.files} scanned`);
     for (const h of hits) out.push(`  ${h.path}:${h.lines.join(':')}  (${h.count} match(es))`);
     if (!hits.length) out.push('  (no matches in the scanned files)');
     if (scan.truncated) out.push('  (scan hit its file or byte budget; results may be incomplete)');
@@ -940,7 +940,7 @@ function runLocalSearch(
     return `local scan unavailable (no readable files to list matching "${pattern}")`;
   }
   const files = scan.files.filter((rel) => scopeMatches(rel, scope, include));
-  out.push(`local glob scan for "${pattern}" — ${files.length} file(s), ${scan.scanned} scanned`);
+  out.push(`local glob scan for "${pattern}" — ${files.length} file${files.length === 1 ? '' : 's'}, ${scan.scanned} scanned`);
   for (const rel of files) out.push(`  ${rel}`);
   if (!files.length) out.push('  (no files matched)');
   if (scan.truncated) out.push('  (scan hit its file or byte budget; results may be incomplete)');

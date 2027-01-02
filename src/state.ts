@@ -214,18 +214,18 @@ export function describeState(snapshot: StateSnapshot): string {
   for (const r of m.pending.records) {
     lines.push(`  - ${String(r.id).slice(0, 16)} ${r.state}${r.outcome ? ` (${r.outcome})` : ''} · ops ${r.ops} · questions ${(r.questions as unknown[]).length}`);
   }
-  lines.push(`memory: ${m.memory.size}/${m.memory.maxEntries} item(s) in session`);
+  lines.push(`memory: ${m.memory.size}/${m.memory.maxEntries} item${m.memory.maxEntries === 1 ? '' : 's'} in session`);
   for (const e of m.memory.entries.slice(-5)) {
     lines.push(`  - [${e.kind}] ${String(e.text).slice(0, 100)}`);
   }
   lines.push(`history: ${m.history.size} patch(es), last planned ${m.history.lastPlanned ?? '-'}, last confirmed ${m.history.lastConfirmed ?? '-'}`);
   for (const e of m.history.entries.slice(-5)) {
     const paths = (e.paths as string[]).join(', ');
-    lines.push(`  - ${e.key} ${e.status} (${e.landedOutcome}) · ${e.ops} op(s)${paths ? ` · ${paths}` : ''}`);
+    lines.push(`  - ${e.key} ${e.status} (${e.landedOutcome}) · ${e.ops} op${e.ops === 1 ? '' : 's'}${paths ? ` · ${paths}` : ''}`);
   }
   lines.push(`responses sessions: ${m.responses.sessions}`);
   lines.push(`session flags: ${m.sessionFlags.pendingForSession ? 'pending' : 'idle'} · ${m.sessionFlags.flaggedSessions} flagged (states: ${m.sessionFlags.states.join(' / ')}; ${m.sessionFlags.transitions.length} transitions)`);
-  lines.push(`metrics: ${m.metrics.counters} counter(s), ${m.metrics.histograms} histogram(s), ring ${m.metrics.ring}, counted calls ${m.metrics.counted}`);
+  lines.push(`metrics: ${m.metrics.counters} counter${m.metrics.counters === 1 ? '' : 's'}, ${m.metrics.histograms} histogram${m.metrics.histograms === 1 ? '' : 's'}, ring ${m.metrics.ring}, counted calls ${m.metrics.counted}`);
   lines.push(`dial: ${snapshot.config.variant} (${Object.entries(snapshot.config.gates).filter(([, v]) => v).map(([k]) => k).join(', ')})`);
   return lines.join('\n');
 }

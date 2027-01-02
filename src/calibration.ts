@@ -84,10 +84,10 @@ export function calibrationReport(forecasts: readonly Forecast[], binCount = 10)
   }
   if (!clean.length) {
     return {
-      ok: false, reason: `all ${n} forecast(s) invalid`, n: 0, skipped,
+      ok: false, reason: `all ${n} forecast${n === 1 ? '' : 's'} invalid`, n: 0, skipped,
       brier: rat(0n, 1n), brierDecimal: 0, baseRate: rat(0n, 1n),
       logLossBits: null, ece: rat(0n, 1n), eceDecimal: 0, bins: [],
-      explanation: `calibration unavailable: all ${n} forecast(s) invalid (skipped ${skipped})`,
+      explanation: `calibration unavailable: all ${n} forecast${n === 1 ? '' : 's'} invalid (skipped ${skipped})`,
     };
   }
   const N = BigInt(clean.length);

@@ -402,7 +402,7 @@ test('duplicate declarations are reported as candidates, not resolved arbitraril
 
   const across = ask(root, 'Is dup declared in multiple locations?');
   assert.equal(across.status, 'confirmed');
-  assert.match(across.text, /2 declaration\(s\) across 2 scope\(s\) in 2 file\(s\)/);
+  assert.match(across.text, /2 declarations across 2 scopes in 2 files/);
   assert.match(across.text, /c\.ts:1:17/);
   assert.match(across.text, /d\.ts:1:17/);
   assert.doesNotMatch(across.text, /Conflicting duplicates/);

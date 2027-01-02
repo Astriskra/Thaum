@@ -158,7 +158,7 @@ export class ClassicalConditioning {
       const prediction = this.sumV(compound, us);
       return {
         prediction, error: subR(lambda, prediction), delta: ZERO, strengths: {},
-        explanation: `R-W 0 trial(s): no change (P=${fraction(prediction)} λ=${fraction(lambda)})`,
+        explanation: `R-W 0 trials: no change (P=${fraction(prediction)} λ=${fraction(lambda)})`,
       };
     }
     let last: ConditionResult = {
@@ -206,7 +206,7 @@ export class ClassicalConditioning {
       const prediction = this.sumV(compound, us);
       return {
         prediction, error: subR(ZERO, prediction), delta: ZERO, strengths: {},
-        explanation: `extinction 0 trial(s): no change (P=${fraction(prediction)})`,
+        explanation: `extinction 0 trials: no change (P=${fraction(prediction)})`,
       };
     }
     let last: ConditionResult = { prediction: ZERO, error: ZERO, delta: ZERO, strengths: {}, explanation: '' };
@@ -355,7 +355,7 @@ export class ClassicalConditioning {
     options: ConditioningOptions = {},
   ): { plus: ConditionResult[]; minus: ConditionResult[]; explanation: string } {
     const n = trialCount(trials);
-    if (n === 0) return { plus: [], minus: [], explanation: 'discrimination 0 trial(s): no change' };
+    if (n === 0) return { plus: [], minus: [], explanation: 'discrimination 0 trials: no change' };
     const plus: ConditionResult[] = [];
     const minus: ConditionResult[] = [];
     for (let i = 0; i < n; i += 1) {
@@ -364,7 +364,7 @@ export class ClassicalConditioning {
     }
     return {
       plus, minus,
-      explanation: `discrimination ${n} trial(s): CS+→US+ conditioned, CS−→US− extinguished`,
+      explanation: `discrimination ${n} trial${n === 1 ? '' : 's'}: CS+→US+ conditioned, CS−→US− extinguished`,
     };
   }
 
@@ -692,7 +692,7 @@ export class OperantConditioning {
         spent,
         tokens: rec.tokens,
         record: res.record,
-        explanation: `response cost ${fraction(spent)}/${fraction(want)} token(s); ${res.explanation}`,
+        explanation: `response cost ${fraction(spent)}/${fraction(want)} token${want.num === 1n && want.den === 1n ? '' : 's'}; ${res.explanation}`,
       };
     }
     return { spent: ZERO, tokens: rec.tokens, record: rec, explanation: 'response cost 0: no change' };

@@ -259,8 +259,8 @@ export function compact(options: CompactOptions = {}): CompactionReport {
   if (kept.length) sessions.set(session, kept);
   else sessions.delete?.(session);
   const text = removed.length
-    ? `Compacted ${removed.length} memory item(s): ${expired} expired, ${superseded} superseded, ${evicted} evicted; ${kept.length} kept.`
-    : `Memory already tight: ${kept.length} item(s), nothing to compact.`;
+    ? `Compacted ${removed.length} memory item${removed.length === 1 ? '' : 's'}: ${expired} expired, ${superseded} superseded, ${evicted} evicted; ${kept.length} kept.`
+    : `Memory already tight: ${kept.length} item${kept.length === 1 ? '' : 's'}, nothing to compact.`;
   return { removed, kept: kept.length, text };
 }
 
@@ -275,8 +275,8 @@ export function describeMemory(session?: string, limit = 10): string {
   if (!list.length || limit <= 0) return 'Nothing remembered yet for this conversation.';
   const shown = list.slice(-limit);
   const lines = shown.map((e) => `- [${e.kind}] ${e.text}${e.path ? ` (${e.path})` : ''}`);
-  const more = list.length > shown.length ? `\n(+${list.length - shown.length} older item(s))` : '';
-  return `${list.length} item(s) remembered:\n${lines.join('\n')}${more}`;
+  const more = list.length > shown.length ? `\n(+${list.length - shown.length} older item${list.length - shown.length === 1 ? '' : 's'})` : '';
+  return `${list.length} item${list.length === 1 ? '' : 's'} remembered:\n${lines.join('\n')}${more}`;
 }
 
 export function memorySize(session?: string): number {
@@ -433,8 +433,8 @@ export function describeRepoFacts(root: string, opts: Opts = {}): string {
     const stale = facts.filter((f) => f.status === 'stale');
     if (!facts.length) return 'No repo facts learned yet.';
     const lines = active.slice(-10).map((f) => `- [${f.status}] ${f.text}${f.path ? ` (${f.path})` : ''}`);
-    const staleLine = stale.length ? `\n(${stale.length} stale fact(s) withheld until re-verified)` : '';
-    return `${active.length} active repo fact(s):\n${lines.join('\n')}${staleLine}`;
+    const staleLine = stale.length ? `\n(${stale.length} stale fact${stale.length === 1 ? '' : 's'} withheld until re-verified)` : '';
+    return `${active.length} active repo fact${active.length === 1 ? '' : 's'}:\n${lines.join('\n')}${staleLine}`;
   } catch (err) {
     return `Repo facts unavailable: ${(err as Error).message}`;
   }

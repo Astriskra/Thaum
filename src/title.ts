@@ -7,6 +7,7 @@
 
 import { stripHarnessRef } from './normalize.js';
 import { isCompactionPrompt } from './compaction.js';
+import { generate as generateFrontier } from './title-frontier.js';
 
 export interface TitleMessage {
   role?: unknown;
@@ -297,22 +298,28 @@ function trivialTitle(text: string): string | null {
 }
 
 /**
- * Deterministic session title derived from the conversation itself. The title
- * prompt/instruction text is never used as the title, and output is always a
- * single plain line capped at 48 characters.
+ * Deterministic session title derived from the conversation itself. The
+ * title-frontier label compiler handles envelope classification, technical
+ * span protection, deletion scoring, CJK copy-through and display-width gates;
+ * the original trivial labels are kept for greetings and acknowledgements so
+ * those sessions remain distinguishable instead of all sharing one fallback.
  */
 export function buildConversationTitle(messages: readonly TitleMessage[]): string {
   const seeds = conversationSeeds(messages);
-  // Prefer the first substantive user turn; fall back to any non-trivial turn.
+  let inspectFallback: string | null = null;
   for (const seed of seeds) {
     if (isTrivialTurn(seed)) continue;
-    const title = titleFromText(seed);
-    if (title) return title;
+    const generated = generateFrontier(seed);
+    if (generated.title && generated.title !== 'New session' && generated.title !== 'Inspect input') {
+      return generated.title;
+    }
+    if (generated.title === 'Inspect input') inspectFallback = generated.title;
   }
   for (const seed of seeds) {
     const title = trivialTitle(seed);
     if (title) return title;
   }
+  if (inspectFallback) return inspectFallback;
   for (const seed of seeds) {
     const title = titleFromText(seed);
     if (title) return title;

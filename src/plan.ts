@@ -199,7 +199,7 @@ export function evaluateCondition(cond: PlanCondition, state?: CalculusState): C
     const ok = typeof want === 'number' ? count === want : count >= 1;
     if (!ok) {
       const reason = typeof want === 'number'
-        ? `${path} contains the requested text ${count} time(s), expected ${want}`
+        ? `${path} contains the requested text ${count} time${count === 1 ? '' : 's'}, expected ${want}`
         : `${path} does not contain the requested text`;
       return contradicted(false, reason, conditionEvidence(cond, label('content-contains'), snap.digest), { about });
     }
@@ -214,7 +214,7 @@ export function evaluateCondition(cond: PlanCondition, state?: CalculusState): C
     if (snap.text === undefined) return unknown<boolean>(`only the hash of ${path} is known, not its content`, { about });
     const count = snap.text.split(text).length - 1;
     if (count > 0) {
-      return contradicted(false, `${path} still contains the text ${count} time(s)`, conditionEvidence(cond, label('content-not-contains'), snap.digest), { about });
+      return contradicted(false, `${path} still contains the text ${count} time${count === 1 ? '' : 's'}`, conditionEvidence(cond, label('content-not-contains'), snap.digest), { about });
     }
     return proven(true, [conditionEvidence(cond, label('content-not-contains'), snap.digest)], { about });
   }

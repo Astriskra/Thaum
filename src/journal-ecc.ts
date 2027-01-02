@@ -202,11 +202,11 @@ function repairFile(text: string, meta: EccFile): { repaired: boolean; text: str
     }
     if (!bad.length) continue;
     if (bad.length > M) {
-      errors.push(`stripe ${s}: ${bad.length} damaged row(s) > ${M} parity shard(s)`);
+      errors.push(`stripe ${s}: ${bad.length} damaged row${bad.length === 1 ? '' : 's'} > ${M} parity shards`);
       continue;
     }
     if (stripe.parity.length < bad.length) {
-      errors.push(`stripe ${s}: ${stripe.parity.length} parity shard(s) cannot cover ${bad.length} damaged row(s)`);
+      errors.push(`stripe ${s}: ${stripe.parity.length} parity shard${stripe.parity.length === 1 ? '' : 's'} cannot cover ${bad.length} damaged row${bad.length === 1 ? '' : 's'}`);
       continue;
     }
     const expectedHexLen = stripe.shardLen * 2;

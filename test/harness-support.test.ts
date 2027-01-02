@@ -233,7 +233,7 @@ test('Claude Code: Anthropic tools, AskUserQuestion, WebFetch and title JSON', (
   assert.equal(detectTitleRequest(titleMessages)?.format, 'json');
   const title = decide({ model: 'claude-x', messages: titleMessages });
   assert.equal(title.meta.format, 'title');
-  assert.deepEqual(JSON.parse(title.text), { title: 'Fix login button on mobile' });
+  assert.deepEqual(JSON.parse(title.text), { title: 'Fix login button mobile' });
 
   const compact = 'Your task is to create a detailed summary of the conversation so far, paying close attention to the user\'s explicit requests.';
   assert.equal(compactionPromptKind(compact), 'claude');

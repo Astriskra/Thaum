@@ -108,7 +108,7 @@ test('review my changes combines deterministic reviewer, optimizations and untra
   assert.match(review.text, /review: clean/);
   assert.match(review.text, /Optional optimization suggestions \(not applied, 1\)/);
   assert.match(review.text, /Use `\.includes\(\)`/);
-  assert.match(review.text, /Untracked file\(s\).*notes\.txt/);
+  assert.match(review.text, /Untracked file[s]?.*notes\.txt/);
   assert.equal((review.optimizations[0] as any).rule, 'use-includes');
   assert.equal(reviewJson(root).ok, true);
 

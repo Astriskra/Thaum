@@ -608,7 +608,7 @@ export function counterfactual(
     distribution,
     worlds,
     consistency: { ok: violations.length === 0, violations },
-    explanation: `${worlds.length} exogenous world(s) carry the evidence; the query is their exact weighted sum`,
+    explanation: `${worlds.length} exogenous world${worlds.length === 1 ? '' : 's'} carry the evidence; the query is their exact weighted sum`,
   };
 }
 

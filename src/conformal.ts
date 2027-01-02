@@ -53,7 +53,7 @@ export function conformalSet(
   const included = cmpR(pValue, alpha) > 0;
   return {
     pValue, included, alpha, calibrationSize: calibration.length,
-    explanation: `conformal p=${pValue.num}/${pValue.den} ${included ? '>' : '<='} alpha=${alpha.num}/${alpha.den} over ${calibration.length} calibration score(s)`,
+    explanation: `conformal p=${pValue.num}/${pValue.den} ${included ? '>' : '<='} alpha=${alpha.num}/${alpha.den} over ${calibration.length} calibration score${calibration.length === 1 ? '' : 's'}`,
   };
 }
 
@@ -171,7 +171,7 @@ export function vennAbers(
   const upper = cmpR(p0, p1) <= 0 ? p1 : p0;
   return {
     lower, upper, p0, p1,
-    explanation: `Venn-Abers [${formatRational(lower, 6)}, ${formatRational(upper, 6)}] (p0=${formatRational(p0, 6)}, p1=${formatRational(p1, 6)}) over ${base.length} calibration point(s)`,
+    explanation: `Venn-Abers [${formatRational(lower, 6)}, ${formatRational(upper, 6)}] (p0=${formatRational(p0, 6)}, p1=${formatRational(p1, 6)}) over ${base.length} calibration point${base.length === 1 ? '' : 's'}`,
   };
 }
 

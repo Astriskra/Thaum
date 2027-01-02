@@ -892,7 +892,7 @@ export function formatModelSwitchAdvice(info: ModelSwitchInfo, locale: ReplyLoca
   } else if (info.symbolicModels.length) {
     lines.push(zh
       ? `你的 harness 配置目前只列出了 Thaum 的符号模型：${listCap(info.symbolicModels.map(modelLabel))}（配置：${listCap(info.configFiles, 2)}）。`
-      : `Your harness config only lists Thaum's symbolic model(s): ${listCap(info.symbolicModels.map(modelLabel))} (config: ${listCap(info.configFiles, 2)}).`);
+      : `Your harness config only lists Thaum's symbolic ${info.symbolicModels.length === 1 ? 'model' : 'models'}: ${listCap(info.symbolicModels.map(modelLabel))} (config: ${listCap(info.configFiles, 2)}).`);
     lines.push(zh
       ? `在 harness 配置中添加联结主义 provider，并用 \`/model\` 切换；不错的选择包括 ${family}。`
       : `Add a connectionist provider in your harness config and switch to it with \`/model\`; good choices include ${family}.`);

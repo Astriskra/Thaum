@@ -69,7 +69,7 @@ export function checkExplicitAny(root: string, baseline = EXPLICIT_ANY_BASELINE)
   const ok = found <= baseline;
   const message = ok
     ? `explicit-any policy ok: ${found} <= baseline ${baseline}`
-    : `explicit-any policy failed: ${found} occurrence(s) > baseline ${baseline}; replace new casts with typed/unknown-safe code\n`
+    : `explicit-any policy failed: ${found} occurrence${found === 1 ? '' : 's'} > baseline ${baseline}; replace new casts with typed/unknown-safe code\n`
       + occurrences.slice(-20).map((o) => `  ${o.file}:${o.line}: ${o.text}`).join('\n');
   return { ok, found, baseline, occurrences, message };
 }

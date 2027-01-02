@@ -262,7 +262,7 @@ export function resolvePreference<T = unknown>(
     return {
       ok: true, chosen: winner.chosen, claim: winner.claim,
       candidates: candidates.map(({ claim: _claim, ...rest }) => rest),
-      reason: `chosen by ${candidates.length} aligned preference claim(s)`,
+      reason: `chosen by ${candidates.length} aligned preference claim${candidates.length === 1 ? '' : 's'}`,
     };
   }
   const best = Math.max(...candidates.map((c) => c.evidence));
@@ -278,7 +278,7 @@ export function resolvePreference<T = unknown>(
   return {
     ok: false,
     candidates: candidates.map(({ claim: _claim, ...rest }) => rest),
-    reason: `ambiguous preference for ${subject}: ${top.length} claims tie with ${best} evidence item(s)`,
+    reason: `ambiguous preference for ${subject}: ${top.length} claims tie with ${best} evidence item${best === 1 ? '' : 's'}`,
   };
 }
 

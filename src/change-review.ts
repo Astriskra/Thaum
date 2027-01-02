@@ -6,6 +6,7 @@
 // collects optional optimization suggestions. It is strictly read-only.
 
 import { spawnSync } from 'node:child_process';
+import { plural } from './plural.js';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseAny } from './diff-parser.js';
@@ -181,7 +182,7 @@ export function reviewWorkingChanges(root: string, opts: Opts = {}, userText?: u
     : review.counts.warnings > 0 ? (zh ? '有警告' : 'ok with warnings') : (zh ? '干净' : 'clean');
   lines.push(zh
     ? `工作区审查（只读）${branch}：${fileCount} 个路径有改动，解析出 ${ops.length} 个操作；审阅结果：${reviewState}（${review.counts.errors} 个错误，${review.counts.warnings} 个警告）${untracked.length ? `；另有 ${untracked.length} 个未跟踪文件不在 diff 中` : ''}。`
-    : `Working-tree review (read-only)${branch}: ${fileCount} changed path${fileCount === 1 ? '' : 's'}, ${ops.length} parsed operation${ops.length === 1 ? '' : 's'} from the diff; review: ${reviewState} (${review.counts.errors} error${review.counts.errors === 1 ? '' : 's'}, ${review.counts.warnings} warning${review.counts.warnings === 1 ? '' : 's'})${untracked.length ? `; ${untracked.length} untracked file(s) are not in the diff` : ''}.`);
+    : `Working-tree review (read-only)${branch}: ${fileCount} changed path${fileCount === 1 ? '' : 's'}, ${ops.length} parsed operation${ops.length === 1 ? '' : 's'} from the diff; review: ${reviewState} (${review.counts.errors} error${review.counts.errors === 1 ? '' : 's'}, ${review.counts.warnings} warning${review.counts.warnings === 1 ? '' : 's'})${untracked.length ? `; ${plural(untracked.length, 'untracked file')} ${untracked.length === 1 ? 'is' : 'are'} not in the diff` : ''}.`);
   if (review.issues.length) {
     lines.push('');
     lines.push(zh ? '审阅问题：' : 'Review findings:');
@@ -189,16 +190,16 @@ export function reviewWorkingChanges(root: string, opts: Opts = {}, userText?: u
       const where = issue.path ? `${issue.path}${issue.line ? `:${issue.line}` : ''}: ` : '';
       lines.push(`- [${issue.level}] ${issue.code}: ${where}${issue.message}`);
     }
-    if (review.issues.length > 12) lines.push(zh ? `- …还有 ${review.issues.length - 12} 条问题。` : `- …and ${review.issues.length - 12} more finding(s).`);
+    if (review.issues.length > 12) lines.push(zh ? `- …还有 ${review.issues.length - 12} 条问题。` : `- …and ${review.issues.length - 12} more ${review.issues.length - 12 === 1 ? 'finding' : 'findings'}.`);
   }
   lines.push('');
   if (apiImpact) {
     lines.push(zh ? 'API 影响：' : 'API impact:');
     for (const c of apiImpact.changes.slice(0, 6)) {
       const arrow = c.newSymbol ? ` → \`${String(c.newSymbol)}\`` : '';
-      lines.push(`- ${String(c.kind)} \`${String(c.symbol)}\`${arrow} in \`${String(c.file)}:${String(c.line)}\` — ${Array.isArray(c.details) ? c.details.join('; ') : String(c.details)} (${apiImpact.callSiteCount} call site(s))`);
+      lines.push(`- ${String(c.kind)} \`${String(c.symbol)}\`${arrow} in \`${String(c.file)}:${String(c.line)}\` — ${Array.isArray(c.details) ? c.details.join('; ') : String(c.details)} (${plural(apiImpact.callSiteCount, 'call site')})`);
     }
-    if (apiImpact.changes.length > 6) lines.push(`- …and ${apiImpact.changes.length - 6} more API change(s).`);
+    if (apiImpact.changes.length > 6) lines.push(`- …and ${apiImpact.changes.length - 6} more ${apiImpact.changes.length - 6 === 1 ? 'API change' : 'API changes'}.`);
     if (apiImpact.summary) lines.push(`  ${apiImpact.summary}`);
   } else {
     lines.push(zh ? 'API 影响：未发现带现有调用点的导出 API 签名变化。' : 'API impact: no exported API signature changes with existing call sites were detected.');
@@ -211,7 +212,7 @@ export function reviewWorkingChanges(root: string, opts: Opts = {}, userText?: u
       lines.push(`  before: ${f.before}`);
       lines.push(`  after:  ${f.after}`);
     }
-    if (optimization.findings.length > 6) lines.push(zh ? `- …还有 ${optimization.findings.length - 6} 条建议。` : `- …and ${optimization.findings.length - 6} more suggestion(s).`);
+    if (optimization.findings.length > 6) lines.push(zh ? `- …还有 ${optimization.findings.length - 6} 条建议。` : `- …and ${optimization.findings.length - 6} more ${optimization.findings.length - 6 === 1 ? 'suggestion' : 'suggestions'}.`);
   } else {
     lines.push(zh ? '可选优化建议：无。' : 'Optional optimization suggestions: none.');
   }
@@ -219,7 +220,7 @@ export function reviewWorkingChanges(root: string, opts: Opts = {}, userText?: u
     lines.push('');
     lines.push(zh
       ? `未跟踪文件（未包含在 diff 审查中）：${untracked.slice(0, 12).map((p) => `\`${p}\``).join(', ')}${untracked.length > 12 ? `，还有 ${untracked.length - 12} 个` : ''}。`
-      : `Untracked file(s) (not included in the diff review): ${untracked.slice(0, 12).map((p) => `\`${p}\``).join(', ')}${untracked.length > 12 ? `, +${untracked.length - 12} more` : ''}.`);
+      : `${untracked.length === 1 ? 'Untracked file' : 'Untracked files'} (not included in the diff review): ${untracked.slice(0, 12).map((p) => `\`${p}\``).join(', ')}${untracked.length > 12 ? `, +${untracked.length - 12} more` : ''}.`);
   }
   if (notes.length) {
     lines.push('');

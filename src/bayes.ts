@@ -320,7 +320,7 @@ function inferAdd(
   const planMeta = { width: plan.width, maxBucket: plan.maxBucket.toString() };
   const order = plan.order;
   const steps: string[] = [
-    `compression: exact ADD (${model.factors.length} factor(s))`,
+    `compression: exact ADD (${model.factors.length} factor${model.factors.length === 1 ? '' : 's'})`,
     `evidence: ${Object.keys(evidence).sort().map((k) => `${k}=${evidence[k]}`).join(', ') || '(none)'}`,
   ];
   try {
@@ -336,7 +336,7 @@ function inferAdd(
         scope: combined.scope.filter((name) => name !== v),
         root: manager.sumOut(combined.root, v),
       };
-      steps.push(`eliminate ${v}: multiply ${incident.length} ADD factor(s), sum out`);
+      steps.push(`eliminate ${v}: multiply ${incident.length} ADD factor${incident.length === 1 ? '' : 's'}, sum out`);
       factors = factors.filter((f) => !f.scope.includes(v));
       factors.push(summed);
     }
@@ -553,7 +553,7 @@ export function infer(
     let combined: InternalFactor = { scope: [], table: new Map([['', rat(1n, 1n)]]) };
     for (const f of incident) combined = multiply(combined, f);
     const summed = sumOut(combined, v);
-    steps.push(`eliminate ${v}: multiply ${incident.length} factor(s) (${incident.map((f) => `[${f.scope.join(',')}]`).join(' ')}), sum out`);
+    steps.push(`eliminate ${v}: multiply ${incident.length} factor${incident.length === 1 ? '' : 's'} (${incident.map((f) => `[${f.scope.join(',')}]`).join(' ')}), sum out`);
     factors = factors.filter((f) => !f.scope.includes(v));
     factors.push(summed);
   }

@@ -43,6 +43,8 @@ import { pickFreePort, portCandidates } from './ports.js';
 import { parseReleaseRequest } from './release.js';
 import { friendlyCliFailure, friendlySnag, logText, statusLine } from './voice.js';
 import { auditLearning } from './learn-store.js';
+import { plural } from './plural.js';
+import { eraseEchoedInterrupt } from './terminal.js';
 
 /**
  * The command modules are loaded on demand.
@@ -292,9 +294,9 @@ function describeCall(name: string, args: Record<string, unknown>): string {
   const where = path ? String(path) : '(no path)';
   switch (name) {
     case 'edit':
-      return `edit ${where} — replace ${countLines(args.oldString)} line(s) with ${countLines(args.newString)}`;
+      return `edit ${where} — replace ${plural(countLines(args.oldString), 'line')} with ${countLines(args.newString)}`;
     case 'write':
-      return `write ${where} — ${countLines(args.content)} line(s)`;
+      return `write ${where} — ${plural(countLines(args.content), 'line')}`;
     case 'read':
       return `read ${where}`;
     case 'list':
@@ -307,7 +309,7 @@ function describeCall(name: string, args: Record<string, unknown>): string {
       return `bash: ${oneLine(args.command)}`;
     case 'patch':
     case 'apply_patch':
-      return `patch — ${countLines(args.patchText ?? args.patch)} line(s) of unified diff`;
+      return `patch — ${plural(countLines(args.patchText ?? args.patch), 'line')} of unified diff`;
     default:
       return `${name} ${oneLine(JSON.stringify(args), 120)}`;
   }
@@ -521,7 +523,7 @@ function cmdRecover(opts: ParsedArgs) {
     }
     for (const e of result.errors) process.stderr.write(`${statusLine('error', `  could not recover: ${e}`, process.stderr)}\n`);
     if (result.errors.length) process.stderr.write(`${statusLine('info', '  Try: inspect the files above, then re-run with `--force` or choose the exact transaction with `--txn <id>`.', process.stderr)}\n`);
-    process.stdout.write(`${statusLine(result.errors.length ? 'info' : 'ok', `recovered ${result.restored} file(s)${result.txn ? ` from transaction ${result.txn}` : ''}${result.rollForward ? ' (rolled forward)' : ''}${result.forced ? ' (forced)' : ''}`, process.stdout)}\n`);
+    process.stdout.write(`${statusLine(result.errors.length ? 'info' : 'ok', `recovered ${plural(result.restored, 'file')}${result.txn ? ` from transaction ${result.txn}` : ''}${result.rollForward ? ' (rolled forward)' : ''}${result.forced ? ' (forced)' : ''}`, process.stdout)}\n`);
   }
   if (result.errors.length) process.exit(1);
 }
@@ -549,19 +551,19 @@ async function cmdAudit(opts: ParsedArgs) {
     process.stdout.write(`${JSON.stringify({ ...journal, journal, metrics, learning, ok, lastTxn, ...(repair ? { repair } : {}) }, null, 2)}\n`);
   } else {
     if (repair) {
-      process.stdout.write(`repair: ${repair.ok ? 'ok' : 'incomplete'} (${repair.repaired} row(s) restored in ${repair.files.length} file(s))${repair.errors.length ? ` — ${repair.errors.join('; ')}` : ''}\n`);
+      process.stdout.write(`repair: ${repair.ok ? 'ok' : 'incomplete'} (${plural(repair.repaired, 'row')} restored in ${plural(repair.files.length, 'file')})${repair.errors.length ? ` — ${repair.errors.join('; ')}` : ''}\n`);
     }
     const readErrors = journal.errors?.length || 0;
     process.stdout.write(`journal: ${journal.ok
       ? `ok (${journal.entries} entries${journal.truncatedTail ? ', torn final line ignored' : ''})`
       : readErrors
-        ? `UNREADABLE (${readErrors} bad line(s), first at ${journal.errors?.[0]?.file}:${journal.errors?.[0]?.line})`
+        ? `UNREADABLE (${plural(readErrors, 'bad line')}, first at ${journal.errors?.[0]?.file}:${journal.errors?.[0]?.line})`
         : `BROKEN at entry ${journal.at}`}\n`);
     process.stdout.write(`metrics: ${metrics.ok ? `ok (${metrics.entries} entries)` : `BROKEN at entry ${metrics.at}`}\n`);
     process.stdout.write(`learning: ${learning.ok ? `ok (${learning.entries} entries)` : `BROKEN (${learning.error || 'corrupt learning store'})`}\n`);
     if (lastTxn) {
       const request = lastTxn.request ? ` for ${lastTxn.request}` : '';
-      process.stdout.write(`last txn: ${lastTxn.txn} by ${lastTxn.actor}${request} (${lastTxn.files} file(s), ${lastTxn.at})\n`);
+      process.stdout.write(`last txn: ${lastTxn.txn} by ${lastTxn.actor}${request} (${plural(lastTxn.files, 'file')}, ${lastTxn.at})\n`);
     }
   }
   if (!ok) {
@@ -588,7 +590,7 @@ function cmdReplay(opts: ParsedArgs) {
   }
   const chain = report.chain ? 'chain ok' : 'CHAIN BROKEN';
   process.stdout.write(
-    `${chain}; ${report.txns} transaction(s), ${report.checked} replayed, `
+    `${chain}; ${plural(report.txns, 'transaction')}, ${report.checked} replayed, `
     + `${report.skipped} skipped, ${report.drift.length} drifted\n`,
   );
   if (!report.ok) {
@@ -606,7 +608,7 @@ async function cmdStats(opts: ParsedArgs) {
     process.stdout.write(`${JSON.stringify({ summary, audit }, null, 2)}\n`);
     return;
   }
-  process.stdout.write(`metrics: ${summary.entries} row(s) in .thaum/metrics.jsonl (chain ${audit.ok ? 'ok' : 'BROKEN'})\n`);
+  process.stdout.write(`metrics: ${plural(summary.entries, 'row')} in .thaum/metrics.jsonl (chain ${audit.ok ? 'ok' : 'BROKEN'})\n`);
   for (const row of summary.counts) process.stdout.write(`  ${row.count}\t${row.key}\n`);
 }
 
@@ -651,7 +653,7 @@ async function cmdPosterior(opts: ParsedArgs) {
     return;
   }
   if (batch.badLines > 0) {
-    process.stderr.write(`${statusLine('warn', `  ${batch.badLines} damaged metrics line(s) were counted and skipped.`, process.stderr)}\n`);
+    process.stderr.write(`${statusLine('warn', `  ${plural(batch.badLines, 'damaged metrics line')} were counted and skipped.`, process.stderr)}\n`);
   }
   if (!rows.length) {
     process.stdout.write(`no tool verdicts recorded in ${batch.file} yet\n`);
@@ -692,7 +694,7 @@ async function cmdLearn(opts: ParsedArgs) {
     try {
       const bundle = exportLearningBundle(root, learnOpts);
       writeFileSync(String(opts.exportFile), `${JSON.stringify(bundle, null, 2)}\n`);
-      process.stdout.write(`exported ${bundle.entries.length} signed lesson(s) to ${opts.exportFile} (fingerprint ${bundle.fingerprint}, chain head ${bundle.chainHead || 'empty'})\n`);
+      process.stdout.write(`exported ${plural(bundle.entries.length, 'signed lesson')} to ${opts.exportFile} (fingerprint ${bundle.fingerprint}, chain head ${bundle.chainHead || 'empty'})\n`);
     } catch (err) {
       fail(`I couldn't export the learning bundle (${(err as Error).message})`, 1, 'Run `thaum audit --root .` to check the learning store, then try again.');
     }
@@ -710,7 +712,7 @@ async function cmdLearn(opts: ParsedArgs) {
     const imported = importLearningBundle(root, bundle, learnOpts);
     if (opts.json) process.stdout.write(`${JSON.stringify(imported, null, 2)}\n`);
     else if (!imported.ok) fail(`I couldn't import that lesson bundle: ${imported.errors.join('; ')}`, 1, 'Make sure the bundle was exported by `thaum learn --export` and was not modified.');
-    else process.stdout.write(`imported ${imported.accepted} lesson(s), skipped ${imported.skipped} already-present; signature verified (fingerprint ${imported.fingerprint})${imported.txn ? ` · transaction ${imported.txn}` : ''}\n`);
+    else process.stdout.write(`imported ${plural(imported.accepted, 'lesson')}, skipped ${imported.skipped} already-present; signature verified (fingerprint ${imported.fingerprint})${imported.txn ? ` · transaction ${imported.txn}` : ''}\n`);
     if (!imported.ok) process.exitCode = 1;
     return;
   }
@@ -729,7 +731,7 @@ async function cmdLearn(opts: ParsedArgs) {
     }
     process.stdout.write(`accepted proposal ${signed.id}: ${signed.key}=${JSON.stringify(signed.value)} -> ${signed.file}\n`);
     if (signed.txn) {
-      process.stdout.write(`transaction ${signed.txn} recorded by learn (${signed.inverse?.length || 0} inverse op(s); \`thaum recover --root .\` can roll it back)\n`);
+      process.stdout.write(`transaction ${signed.txn} recorded by learn (${plural(signed.inverse?.length || 0, 'inverse op')}; \`thaum recover --root .\` can roll it back)\n`);
     }
     return;
   }
@@ -789,7 +791,7 @@ async function cmdBehavior(opts: ParsedArgs) {
     } else if (!r.ok) {
       process.stderr.write(`behavior train failed: ${r.error || 'unknown error'}\n`);
     } else {
-      process.stdout.write(`behavior trained from ${r.events} ledger event(s)\n${r.summary ? behaviorText(r.summary) : ''}\n`);
+      process.stdout.write(`behavior trained from ${plural(r.events, 'ledger event')}\n${r.summary ? behaviorText(r.summary) : ''}\n`);
     }
     if (!r.ok) process.exitCode = 1;
     return;
@@ -1318,7 +1320,7 @@ async function cmdServe(opts: ParsedArgs): Promise<void> {
       process.stdout.write(`${statusLine('info', `  Ready — model ${config.modelId} · dashboard http://${host}:${bound}/ui · press Ctrl+C to stop`, process.stdout)}\n`);
     });
   })();
-  const shutdown = (): void => { server.close(() => process.exit(0)); };
+  const shutdown = (): void => { eraseEchoedInterrupt(); server.close(() => process.exit(0)); };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 }
@@ -1339,6 +1341,9 @@ async function main(): Promise<void> {
     return;
   }
   const cmd = opts._[0];
+  if (cmd !== 'serve') {
+    process.once('SIGINT', () => { eraseEchoedInterrupt(); process.exit(130); });
+  }
   switch (cmd) {
     case 'serve': return cmdServe(opts);
     case 'apply': return cmdApply(opts);

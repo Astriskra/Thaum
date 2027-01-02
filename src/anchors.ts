@@ -23,6 +23,7 @@
 
 import { createHash } from 'node:crypto';
 import { hunkOld, hunkNew } from './diff-parser.js';
+import { plural } from './plural.js';
 import {
   type FileIndex, indexOf, locateIn, countPlacements,
 } from './file-index.js';
@@ -440,7 +441,7 @@ function projectResolution(
       // A prior that picked one of several matches is worth saying out loud, and
       // it is said before whatever the grower then had to do.
       if (loc.prior === true && (loc.candidates ?? 0) > 1) {
-        warnings.push(`used the @@ header as a prior on ${path}: ${loc.candidates} content matches, picked the one ${loc.drift} line(s) from the header, and grew context so the edit is unique`);
+        warnings.push(`used the @@ header as a prior on ${path}: ${loc.candidates} content matches, picked the one ${plural(loc.drift ?? 0, 'line')} from the header, and grew context so the edit is unique`);
       }
       if (res.kind === 'reanchored') {
         const tier = res.tier || loc.kind;
@@ -482,7 +483,7 @@ function projectResolution(
     case 'stale': {
       if (res.conflict != null) {
         const lines = (res.conflictWitnesses || []).flatMap((w) => w.lines);
-        warnings.push(`stale hunk on ${path}: the three-way merge against the pre-image conflicted in ${res.conflict} region(s)${lines.length ? ` (base line(s) ${lines.join(', ')})` : ''} — the paste and the file changed the same lines. Re-read ${path} and re-paste that region`);
+        warnings.push(`stale hunk on ${path}: the three-way merge against the pre-image conflicted in ${plural(res.conflict, 'region')}${lines.length ? ` (base ${plural(lines.length, 'line')} ${lines.join(', ')})` : ''} — the paste and the file changed the same lines. Re-read ${path} and re-paste that region`);
       }
       let drift: ReturnType<typeof explainDrift> | null = null;
       if (old) {

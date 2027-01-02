@@ -234,7 +234,7 @@ export function rankedRepairStrategies(
       samples: c.ok + c.bad,
       source: (c.ok + c.bad) > 0 ? 'case-posterior' as const : 'uniform-prior' as const,
       explanation: (c.ok + c.bad) > 0
-        ? `${action}: ${c.ok} success(es) out of ${c.ok + c.bad} trial(s) (Beta ${formatRational(est.p, 4)}, tier-weighted prior 1/1)`
+        ? `${action}: ${c.ok} ${c.ok === 1 ? 'success' : 'successes'} out of ${c.ok + c.bad} ${c.ok + c.bad === 1 ? 'trial' : 'trials'} (Beta ${formatRational(est.p, 4)}, tier-weighted prior 1/1)`
         : `${action}: no recorded trials; uniform 1/1 prior`,
       weighted: { ok: c.wOk.toString(), bad: c.wBad.toString() },
       gi,

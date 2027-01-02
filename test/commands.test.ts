@@ -90,7 +90,7 @@ test('memory, compact and context answer from the session', () => {
 
   remember({ kind: 'choice', key: 'target', text: 'picked src/b.js', session: 's1' });
   assert.match(parseIntent('what do you remember', { sessionId: 's1' }).reply!, /picked src\/b\.js/);
-  assert.match(parseIntent('memory', { sessionId: 's1' }).reply!, /1 item\(s\) remembered/);
+  assert.match(parseIntent('memory', { sessionId: 's1' }).reply!, /1 item remembered/);
 
   const compacted = parseIntent('compact memory', { sessionId: 's1' });
   assert.equal(compacted.intent, 'compact');

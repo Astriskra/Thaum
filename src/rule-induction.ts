@@ -355,7 +355,7 @@ export function mineHistoryRules(root: string, opts: MineOptions = {}): MineHist
       replace,
       flags,
       priority: 200,
-      description: `history anti-unification: ${JSON.stringify(g.removed)} -> ${JSON.stringify(g.added)} across ${sources.length} commit(s), ${allPairs.length} example(s)`,
+      description: `history anti-unification: ${JSON.stringify(g.removed)} -> ${JSON.stringify(g.added)} across ${sources.length} commit${sources.length === 1 ? '' : 's'}, ${allPairs.length} example${allPairs.length === 1 ? '' : 's'}`,
       samples: trainLines,
       pairs: allPairs.map((s) => ({ before: s.before, after: s.after, source: s.commit })),
       heldOut: heldOut.map((s) => ({ before: s.before, after: s.after, source: s.commit })),

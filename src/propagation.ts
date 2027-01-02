@@ -492,7 +492,7 @@ export function classifyCallSite(
     return result('requires-decision', 'spread arguments make exact arity adjustment undecidable from the call text', {
       constraint: {
         kind: 'spread-args',
-        detail: `call at ${hit.file}:${hit.line} uses spread arguments; the new signature requires ${newParams.length} parameter(s)`,
+        detail: `call at ${hit.file}:${hit.line} uses spread arguments; the new signature requires ${newParams.length} parameter${newParams.length === 1 ? '' : 's'}`,
         options: ['inspect the runtime argument list and update manually', 'revert the signature change'],
         evidence,
       },
@@ -533,8 +533,8 @@ export function classifyCallSite(
         },
       });
     }
-    return result('forced', `${removed.length} trailing parameter(s) removed; surplus trailing argument(s) are uniquely removable`, {
-      candidate: lineReplacement(hit, 'replace-args', newLine, `drop ${args.args.length - keep} trailing argument(s)`),
+    return result('forced', `${removed.length} trailing parameter${removed.length === 1 ? '' : 's'} removed; surplus trailing arguments are uniquely removable`, {
+      candidate: lineReplacement(hit, 'replace-args', newLine, `drop ${args.args.length - keep} trailing argument${args.args.length - keep === 1 ? '' : 's'}`),
       oracleRequired: false,
     });
   }
@@ -543,12 +543,12 @@ export function classifyCallSite(
   // emit a constraint instead of inventing an argument.
   const addedRequired = added.filter((p) => p.required);
   if (addedRequired.length > 0) {
-    return result('requires-decision', `new required parameter(s) ${addedRequired.map((p) => p.name).join(', ')} need a value that the signature does not provide`, {
+    return result('requires-decision', `new required parameter${addedRequired.length === 1 ? '' : 's'} ${addedRequired.map((p) => p.name).join(', ')} need a value that the signature does not provide`, {
       constraint: {
         kind: 'new-required-parameter',
-        detail: `call at ${hit.file}:${hit.line} needs ${addedRequired.map((p) => p.name).join(', ')} after adding ${addedRequired.length} required parameter(s)`,
+        detail: `call at ${hit.file}:${hit.line} needs ${addedRequired.map((p) => p.name).join(', ')} after adding ${addedRequired.length} required parameter${addedRequired.length === 1 ? '' : 's'}`,
         options: [
-          `supply value(s) for ${addedRequired.map((p) => p.name).join(', ')} at the call site`,
+          `supply value${addedRequired.length === 1 ? '' : 's'} for ${addedRequired.map((p) => p.name).join(', ')} at the call site`,
           'give the new parameter(s) a default/optional value',
           'revert the signature change',
         ],
@@ -878,7 +878,7 @@ function oracleTypecheck(
     const evidence: EvidenceRef[] = [
       {
         kind: 'typecheck', id: 'tsc --noEmit baseline',
-        digest: sha256(beforeRun.output), note: `${baseDiags.length} diagnostic(s) in baseline`,
+        digest: sha256(beforeRun.output), note: `${baseDiags.length} diagnostic${baseDiags.length === 1 ? '' : 's'} in baseline`,
       },
       {
         kind: 'typecheck', id: 'tsc --noEmit predicted',
@@ -886,8 +886,8 @@ function oracleTypecheck(
       },
     ];
     const detail = fresh.length
-      ? `tsc --noEmit reported ${fresh.length} new diagnostic(s), fixed ${fixed.length} (baseline ${baseDiags.length})`
-      : `tsc --noEmit passed with 0 regressions (baseline ${baseDiags.length} diagnostic(s), fixed ${fixed.length})`;
+      ? `tsc --noEmit reported ${fresh.length} new diagnostic${fresh.length === 1 ? '' : 's'}, fixed ${fixed.length} (baseline ${baseDiags.length})`
+      : `tsc --noEmit passed with 0 regressions (baseline ${baseDiags.length} diagnostic${baseDiags.length === 1 ? '' : 's'}, fixed ${fixed.length})`;
     return {
       status: fresh.length ? 'failed' : 'passed',
       regressions: fresh.length,

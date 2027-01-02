@@ -100,7 +100,7 @@ test('repair strategies are ranked by Beta posterior from cases and ledger', () 
   assert.ok(ranked.length >= 2);
   assert.equal(ranked[0]!.action, 'reread');
   assert.equal(ranked[0]!.successes, 1);
-  assert.match(ranked[0]!.explanation, /1 success\(es\) out of 1 trial/);
+  assert.match(ranked[0]!.explanation, /1 success out of 1 trial/);
   const ask = ranked.find((r) => r.action === 'ask');
   assert.ok(ask && ask.failures === 1 && ask.probability < ranked[0]!.probability);
 });

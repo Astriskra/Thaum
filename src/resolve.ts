@@ -588,7 +588,7 @@ export function candidatePosterior<T extends { path: string; tier?: string; coun
     ...(top ? { top } : {}),
     ...(top ? { topConfidence, topProbability: top.probability } : {}),
     explanation: top
-      ? `top path ${top.path} P=${formatRational(top.p, 4)}; entropy=${entropy.toFixed(4)} bits over ${rows.length} candidate(s)`
+      ? `top path ${top.path} P=${formatRational(top.p, 4)}; entropy=${entropy.toFixed(4)} bits over ${rows.length} candidate${rows.length === 1 ? '' : 's'}`
       : 'no candidates to score',
   };
 }
@@ -788,7 +788,7 @@ function resolveSymbolScoped(
     return { lost: `no occurrence of "${clip(old, 40)}" inside ${kind} ${scope.name}` };
   }
   if (hits.length > 1) {
-    warnings.push(`symbol scope proved ${hits.length} occurrence(s) of "${clip(old, 40)}" inside ${kind} ${scope.name}; asking which one`);
+    warnings.push(`symbol scope proved ${hits.length} occurrence${hits.length === 1 ? '' : 's'} of "${clip(old, 40)}" inside ${kind} ${scope.name}; asking which one`);
     return { ask: [symbolQuestion(opIndex, hits, scope.name, kind)], texts };
   }
   const hit = hits[0]!;
@@ -1105,7 +1105,7 @@ function resolveOne(op: Op, opIndex: number, scan: ScanResult, opts: Opts): Reso
   const candsFor = (needle: string): Candidate[] => {
     const { candidates, dropped } = bestTier(scan.hits.get(needle) || []);
     const inScope = candidates.filter((c) => matcher(c.path));
-    if (dropped) warnings.push(`${dropped} file(s) matched "${clip(needle.split('\n')[0], 40)}" only with whitespace drift and were ignored`);
+    if (dropped) warnings.push(`${dropped} file${dropped === 1 ? '' : 's'} matched "${clip(needle.split('\n')[0], 40)}" only with whitespace drift and were ignored`);
     if (candidates.length && !inScope.length) warnings.push(`matches for this hunk are all outside the requested scope; ignoring it`);
     return inScope;
   };
@@ -1122,7 +1122,7 @@ function resolveOne(op: Op, opIndex: number, scan: ScanResult, opts: Opts): Reso
       const where = op.scope
         ? `in ${typeof op.scope === 'string' ? op.scope : JSON.stringify(op.scope)}`
         : 'in the repository';
-      const scanned = scan.files ? `scanned ${scan.files} file(s)` : 'nothing readable to scan';
+      const scanned = scan.files ? `scanned ${scan.files} file${scan.files === 1 ? '' : 's'}` : 'nothing readable to scan';
       return {
         lost: `no file ${where} contains "${probe}" (${scanned} under ${scan.root || repoRoot(opts)})`
           + ' — add a `File: <path>` header, name the path in the sentence,'
@@ -1138,7 +1138,7 @@ function resolveOne(op: Op, opIndex: number, scan: ScanResult, opts: Opts): Reso
       if (typeof t === 'string') texts.set(c.path, t);
       return resolvedOp(op, c.path, [{ ...h }], c.tier);
     });
-    warnings.push(`replace all: ${ops.length} file(s) contain that text`);
+    warnings.push(`replace all: ${ops.length} file${ops.length === 1 ? '' : 's'} contain that text`);
     return { ops, texts, warnings };
   }
 

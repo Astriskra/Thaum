@@ -299,10 +299,10 @@ export function recordBehaviorEvents(root: string, inputs: readonly BehaviorEven
   for (const input of list) applied.push(applyBehaviorInput(state, input));
   const evidence = [...new Set(applied.flatMap((a) => a.evidence))];
   const reason = loaded.expired
-    ? `learning resumed after TTL expiry; batch ${list.length} behavior event(s)`
+    ? `learning resumed after TTL expiry; batch ${list.length} behavior event${list.length === 1 ? '' : 's'}`
     : list.length === 1
       ? applied[0]!.reason
-      : `batch ${list.length} behavior event(s): ${applied.slice(0, 3).map((a) => a.reason).join('; ')}${list.length > 3 ? '; ...' : ''}`;
+      : `batch ${list.length} behavior event${list.length === 1 ? '' : 's'}: ${applied.slice(0, 3).map((a) => a.reason).join('; ')}${list.length > 3 ? '; ...' : ''}`;
   const saved = saveBehavior(root, state.classical, state.operant, opts, {
     reason,
     evidence,
@@ -453,7 +453,7 @@ export function behaviorSummary(root: string, opts: Opts = {}, now = Date.now())
     classical: { associations, habituation },
     operant: { contexts },
     ...(strongest ? { strongest } : {}),
-    explanation: `${state.loaded ? 'loaded' : 'empty'} behavior state: ${associations.length} association(s), ${ops.records.length} operant record(s); ${strongestText}`,
+    explanation: `${state.loaded ? 'loaded' : 'empty'} behavior state: ${associations.length} association${associations.length === 1 ? '' : 's'}, ${ops.records.length} operant record${ops.records.length === 1 ? '' : 's'}; ${strongestText}`,
   };
 }
 

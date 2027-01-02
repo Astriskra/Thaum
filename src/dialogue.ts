@@ -351,6 +351,6 @@ export function dialogueBelief(session = 'default'): DialogueBelief {
     } : {}),
     topState: top,
     confidence,
-    explanation: `HMM ${DIALOGUE_HMM.name}: top state ${top} (${confidence}) over ${observations.length} observation(s); next likely state ${predict.nextState || 'unknown'}`,
+    explanation: `HMM ${DIALOGUE_HMM.name}: top state ${top} (${confidence}) over ${observations.length} observation${observations.length === 1 ? '' : 's'}; next likely state ${predict.nextState || 'unknown'}`,
   };
 }

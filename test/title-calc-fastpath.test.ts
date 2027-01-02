@@ -63,7 +63,7 @@ test('a user title prompt with an embedded conversation is not answered as an un
     }],
   }, { sessionId: 'title-embedded-test' });
   assert.equal(r.meta.format, 'title');
-  assert.equal(r.text, 'Fix the login bug');
+  assert.equal(r.text, 'Fix login bug');
   assert.ok(r.text.length <= 48);
   assert.equal(r.text.includes('\n'), false);
   assert.doesNotMatch(r.text, /I didn't understand/i);
@@ -161,7 +161,7 @@ test('OpenCode v1 title request keeps the original user message and skips framin
   }, { sessionId: 'opencode-title-v1' });
   assert.equal(r.meta.format, 'title');
   assert.equal(r.meta.intent, 'title');
-  assert.equal(r.text, 'Fix the login bug');
+  assert.equal(r.text, 'Fix login bug');
   assert.equal(r.meta.inTokens, 0);
 
   reset();
@@ -190,7 +190,7 @@ test('OpenCode v2 bare and framed title requests are recognized and unwrapped', 
     ],
   }, { sessionId: 'opencode-title-v2-bare' });
   assert.equal(bare.meta.format, 'title');
-  assert.equal(bare.text, 'Improve error handling in parser');
+  assert.equal(bare.text, 'Improve error handling parser');
 
   reset();
   const framed = decide({
@@ -205,7 +205,7 @@ test('OpenCode v2 bare and framed title requests are recognized and unwrapped', 
     ],
   }, { sessionId: 'opencode-title-v2-framed' });
   assert.equal(framed.meta.format, 'title');
-  assert.equal(framed.text, 'Debug the failing build');
+  assert.equal(framed.text, 'Debug failing build');
   assert.doesNotMatch(framed.text, /Here is the first message|Reply with only/i);
 
   reset();
@@ -221,7 +221,7 @@ test('OpenCode v2 bare and framed title requests are recognized and unwrapped', 
     ],
   }, { sessionId: 'opencode-title-v2-regen' });
   assert.equal(regen.meta.format, 'title');
-  assert.equal(regen.text, 'Fix the login bug');
+  assert.equal(regen.text, 'Fix login bug');
   assert.doesNotMatch(regen.text, /also add tests|Old title/i);
 });
 

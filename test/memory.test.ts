@@ -42,7 +42,7 @@ test('compaction drops expired one-off notes and keeps conclusions', () => {
   assert.equal(report.removed.length, 1);
   assert.equal(report.removed[0].text, 'one-off');
   assert.equal(report.kept, 1);
-  assert.match(report.text, /Compacted 1 memory item\(s\): 1 expired, 0 superseded, 0 evicted; 1 kept/);
+  assert.match(report.text, /Compacted 1 memory item: 1 expired, 0 superseded, 0 evicted; 1 kept/);
   assert.deepEqual(recall('default').map((e) => e.text), ['durable']);
 });
 
@@ -156,7 +156,7 @@ test('empty or blank session names normalise to default everywhere', () => {
   assert.equal(memorySize('  '), 1);
   assert.equal(recall('')[0].text, 'fact');
   assert.equal(shouldCompact(''), false);
-  assert.match(describeMemory(''), /1 item\(s\) remembered/);
+  assert.match(describeMemory(''), /1 item remembered/);
   compact({ session: '', now: 1 });
   assert.equal(memorySize(undefined), 1);
 });
@@ -192,7 +192,7 @@ test('shouldCompact fires at the threshold, and describeMemory lists entries', (
   remember({ kind: 'fact', text: 'one' });
   remember({ kind: 'fact', text: 'two' });
   assert.equal(shouldCompact('default', 2), true);
-  assert.match(describeMemory('default'), /2 item\(s\) remembered:/);
+  assert.match(describeMemory('default'), /2 items remembered:/);
   assert.match(describeMemory('default'), /\[fact\] one/);
   assert.match(describeMemory('nobody'), /Nothing remembered yet/);
 });

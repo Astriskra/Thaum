@@ -162,7 +162,7 @@ test('propagated API-impact rows feed a safe verify=true proposal', () => {
     const proposals = propose(root, { minEvidence: 2 });
     const verify = proposals.find((p) => p.kind === 'set-config' && p.key === 'verify');
     assert.ok(verify, 'expected verify proposal from propagated API-impact rows');
-    assert.match(verify!.reason, /API declaration change\(s\) propagated call-site edits automatically/);
+    assert.match(verify!.reason, /API declaration change[s]? propagated call-site edits automatically/);
     assert.equal(verify!.proof.status, 'proven');
     assert.equal(verify!.applicable, true);
     assert.equal(verify!.evidenceIds.length, 2);
