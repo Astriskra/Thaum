@@ -6,7 +6,7 @@
 // No model, no corpus, no randomness, no I/O.
 
 import { WIDE, ZERO } from './title-width.js';
-import { analyzeKeyboardNoise, parseCanonicalImperative, parseNegativeImperative } from './title-linguistics.js';
+import { analyzeKeyboardNoise, parseCanonicalImperative, parseNegativeImperative, parseDiscourseImperative, parseVocativeChangesTitle } from './title-linguistics.js';
 
 export const MAX_WORDS = 7;
 export const MIN_WORDS = 2;
@@ -94,6 +94,14 @@ export const VERBS: Record<string, string> = {
   calc: 'Calc', todo: 'Todo', display: 'Show', view: 'Show', grep: 'Search',
   edit: 'Edit',
 };
+
+const COMMON_STOP_WORDS = new Set([
+  'a', 'an', 'the', 'to', 'of', 'in', 'on', 'at', 'for', 'with', 'from', 'by', 'as', 'and', 'or',
+  'but', 'if', 'so', 'then', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'do', 'does',
+  'did', 'this', 'that', 'these', 'those', 'my', 'our', 'your', 'its', 'it', 'me', 'we', 'you',
+  'i', 'can', 'could', 'would', 'should', 'will', 'please', 'kindly', 'just', 'also', 'not',
+  'no', 'yes', 'ok', 'okay', 'hi', 'hello', 'hey', 'thanks', 'thank',
+]);
 
 export const CJK_CANONICAL = ['修复', '添加', '检查', '运行', '重构', '解释', '更新', '删除', '审查', '测试'] as const;
 const CJK_FROM_ENGLISH: Record<string, string> = {
@@ -516,7 +524,9 @@ function renderTitle(us: Unit[], intent: string = ''): string {
 export function cjkTitle(units: Unit[], intent: string = ''): string {
   const keep = units.filter((u) => u.kind === 'cjk' ||
     (u.protect && /^(?:url|code|flag|version|identifier|path|diffpath)$/.test(u.kind)) ||
-    (u.kind === 'word' && /^[A-Z]/.test(u.text)));
+    (u.kind === 'word' && /^[A-Z]/.test(u.text)) ||
+    ((u.kind === 'word' || u.kind === 'technoun') && /^[A-Za-z][A-Za-z0-9_.-]{1,}$/.test(u.text)
+      && !STOP.has(u.text.toLowerCase()) && (u.kind === 'technoun' || !COMMON_STOP_WORDS.has(u.text.toLowerCase()))));
   if (!keep.some((u) => /[\u3400-\u9fff]/.test(u.text))) return '';
   const pieces = keep.map((u) => u.kind === 'cjk'
     ? u.text.replace(/^(?:请|帮我|麻烦|能不能|可以|你好|谢谢|能否|劳驾|上的|在)+/u, '')
@@ -597,6 +607,20 @@ export function generate(raw: string, rawMessages?: unknown): Result {
   // verb table loses essential structure: negation scope, shorthand aliases,
   // leading-verb typos, and quantifier agreement ("all file" -> "all files").
   if (envelope !== 'diff' && envelope !== 'stack' && envelope !== 'jsonlike' && envelope !== 'chinese') {
+    const vocativeTitle = parseVocativeChangesTitle(cleaned);
+    if (vocativeTitle) {
+      return { title: vocativeTitle, envelope, intent: 'Check', trace: [`envelope:${envelope}`, 'vocative-changes'], score: 0 };
+    }
+    const discourse = parseDiscourseImperative(cleaned);
+    if (discourse) {
+      return {
+        title: discourse.title,
+        envelope,
+        intent: discourse.verb,
+        trace: [`envelope:${envelope}`, `intent:${discourse.verb}`, 'discourse-imperative', ...discourse.notes.slice(0, 5)],
+        score: 0,
+      };
+    }
     const canonical = parseCanonicalImperative(cleaned);
     if (canonical) {
       const wordCount = cleaned.split(/\s+/).filter(Boolean).length;

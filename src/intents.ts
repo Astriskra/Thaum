@@ -1083,6 +1083,76 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   // whole-message match reaches here, so a command that merely starts with
   // "do" or "make" is never captured.
   const trimmedText = text.trim();
+
+  // A leading filename/vocative followed by a real request must not make the
+  // filename the unknown command ("text.txt please check files changed?").
+  const leadingPath = /^([`"']?)((?:[\w.@+-]+\/)*[\w.@+-]+\.[A-Za-z][\w+-]{0,7})\1\s*[,:;—-]?\s*(?:please\s+|kindly\s+)?([\s\S]+)$/i.exec(trimmedText);
+  if (leadingPath && leadingPath[2] && leadingPath[3]) {
+    const tail = leadingPath[3].trim();
+    if (isChangesQuestion(tail)) {
+      const changesRoot = projectRootOf(opts);
+      if (!changesRoot) return noProjectRoot();
+      return { ops: [], directTool: null, intent: 'working-changes', reply: withRepeat(describeWorkingChanges(changesRoot, opts, tail)) };
+    }
+    if (/^(?:read|show|open|cat|display|view|create|add|make|write|delete|remove|rename|move|replace|change|apply|run|execute|exec|shell|grep|search|find|list|glob|ls|append|todo|plan|undo|revert|fetch|calc)\b/i.test(tail)) {
+      return parseIntent(tail, opts);
+    }
+  }
+
+  // "Now we can edit files" is an availability statement with an embedded
+  // action, not an unknown "Now"/"edit" command. Recognize readiness lead-ins
+  // and either route an actionable remainder or ask only for the missing target.
+  const readiness = /^(?:now\s+)?(?:(?:we|you)\s+(?:can|could|should|will|are\s+(?:ready|able)\s+to|need\s+to|have\s+to)|let(?:'s|\s+us)|it(?:'s|\s+is)\s+time\s+to|time\s+to)\s+([\s\S]+)$/i.exec(trimmedText);
+  if (readiness && readiness[1]) {
+    const actionTail = readiness[1].trim().replace(/[.!?。！？]+$/u, '').trim();
+    const action = /^(edit|change|modify|update|refactor|write|create|add|delete|remove|run|test|fix|read|open|review|check|inspect|search|find)\b/i.exec(actionTail);
+    if (action) {
+      // A concrete command after the lead-in can be routed normally.
+      if (/\b(?:src\/|\.\w+|diff\b|--)/i.test(actionTail)) {
+        const nested = parseIntent(actionTail, opts);
+        if (nested.intent !== 'unknown') return nested;
+      }
+      const verb = action[1]!.toLowerCase();
+      const editLike = /^(?:edit|change|modify|update|refactor|write|create|add|delete|remove)$/.test(verb);
+      const verbText = verb === 'modify' || verb === 'change' ? 'change' : verb;
+      const locale = replyLocale(opts, text);
+      return {
+        ops: [], directTool: null, intent: 'edit-ready',
+        reply: withRepeat(locale === 'zhcn'
+          ? (editLike
+            ? `准备好了。请告诉我要${verbText === 'edit' ? '修改' : verbText}哪个文件、具体改什么，或者直接贴 diff。`
+            : '准备好了。把要执行的具体命令或参数发给我即可。')
+          : (editLike
+            ? `Ready — tell me which file to ${verbText} and what should change (or paste a diff).`
+            : 'Ready — send the concrete command and arguments whenever you want me to run it.')),
+      };
+    }
+  }
+
+  // Strip a leading discourse filler ("now ...", "so ...", "well ...") when a
+  // real instruction follows it; otherwise fall through.
+  const discourseLead = /^(?:now|so|well|alright|all\s+right|then|next|finally|great|good|nice|cool)\b\s*[,;:!—–-]*\s+([\s\S]+)$/i.exec(trimmedText);
+  if (discourseLead && discourseLead[1]) {
+    const tail = discourseLead[1].trim();
+    if (tail && tail.toLowerCase() !== trimmedText.toLowerCase()) {
+      const nested = parseIntent(tail, opts);
+      if (nested.intent !== 'unknown') return nested;
+    }
+  }
+
+  // Chinese imperative request without a diff or concrete file: name the
+  // missing artifact instead of dumping a generic "didn't understand" reply.
+  const zhImperative = /^(?:请\s*)?(?:帮我\s*)?(?:修改|改一下|更改|调整|修复|实现|添加|新增|删除|移除|重构|优化|更新|创建|写|检查|审查|看看)\s*([\s\S]{2,})$/u.exec(trimmedText);
+  const zhInterrogative = /(?:为什么|怎么|如何|哪里|哪个|哪些|什么|是否|谁|几|吗[？?]?)/u.test(trimmedText);
+  if (zhImperative && /[\u3400-\u9fff]/u.test(trimmedText) && !zhInterrogative
+    && !isChangesQuestion(trimmedText) && !isReviewChangesQuestion(trimmedText) && !/[？?]$/.test(trimmedText)) {
+    const verb = /^(?:请\s*)?(?:帮我\s*)?(修改|改一下|更改|调整|修复|实现|添加|新增|删除|移除|重构|优化|更新|创建|写|检查|审查|看看)/u.exec(trimmedText)?.[1] ?? '';
+    const object = (zhImperative[1] ?? '').trim().slice(0, 80);
+    return {
+      ops: [], directTool: null, intent: 'edit-ready',
+      reply: withRepeat(`可以，我来帮你${verb}「${object}」。请贴出 diff，或者告诉我文件路径和具体改动，我会按真实文件校验后再生成补丁。`),
+    };
+  }
   if (IDENTITY_RE.test(trimmedText)) {
     return { ops: [], directTool: null, reply: IDENTITY_REPLY, intent: 'identity' };
   }

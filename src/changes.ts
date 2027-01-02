@@ -50,12 +50,24 @@ function cleanCommandText(input: unknown): string {
 export function isChangesQuestion(input: unknown): boolean {
   const s = cleanCommandText(input);
   if (!s || s.includes('\n')) return false;
-  if (/^(?:what|which)\b.*\b(?:change(?:d|s)?|diff|modif(?:y|ied))\b/i.test(s)
-    && !/\b(?:function|symbol|method|class|variable|constant|file\s+format|version)\b/i.test(s)) return true;
-  if (/^(?:show|list|summari[sz]e|give me|display)\s+(?:me\s+)?(?:the\s+)?(?:working[\s-]tree|uncommitted|staged|unstaged|current|my|local)?\s*(?:changes?|diff|diffs|status)\b/i.test(s)) return true;
+  const plain = s.replace(/^(?:(?:please|kindly)\s+|(?:can|could|would|will)\s+you\s+)+/i, '').trim();
+  // A leading filename/vocative ("text.txt please check files changed?") does
+  // not hide a working-tree question.
+  const candidates = [s, plain];
+  const noVocative = plain.replace(/^([`"']?)(?:[\w.@+-]+\/)*[\w.@+-]+\.[A-Za-z][\w+-]{0,7}\1\s*[,:;—-]?\s*/i, '').trim()
+    .replace(/^(?:(?:please|kindly)\s+|(?:can|could|would|will)\s+you\s+)+/i, '').trim();
+  if (noVocative && noVocative !== plain) candidates.push(noVocative);
+  for (const c of candidates) {
+    if (/^(?:what|which)\b.*\b(?:change(?:d|s)?|diff|modif(?:y|ied))\b/i.test(c)
+      && !/\b(?:function|symbol|method|class|variable|constant|file\s+format|version)\b/i.test(c)) return true;
+    if (/^(?:check|see|show|list|inspect|report|tell\s+me|find|look\s+at)\b/i.test(c)
+      && /\b(?:files?\s+(?:that\s+)?(?:changed?|modified)|changed?\s+files?|what\s+(?:files?\s+)?changed?|which\s+files?\s+(?:changed?|modified)|working[\s-]tree|uncommitted|changes?|diffs?)\b/i.test(c)
+      && !/\b(?:function|symbol|method|class|variable|constant|file\s+format|version)\b/i.test(c)) return true;
+    if (/^(?:show|list|summari[sz]e|give me|display)\s+(?:me\s+)?(?:the\s+)?(?:working[\s-]tree|uncommitted|staged|unstaged|current|my|local)?\s*(?:changes?|diff|diffs|status)\b/i.test(c)) return true;
+    if (/working[\s-]tree\s+(?:changes?|status|diff|summary)/i.test(c)) return true;
+    if (/(?:改了什么|改了哪些|有什么改动|有什么变更|有哪些变更|哪些文件(?:改|变更|修改|变化)了|文件(?:有)?(?:什么|哪些)?(?:改动|变更|变化)|(?:检查|查看|看看|看下|看一下|帮我看看|帮我检查)(?:一下)?(?:文件)?(?:改动|变更|变化)|工作区(?:有)?(?:什么)?(?:改动|变更|变化)|未提交(?:的)?(?:改动|变更)|查看(?:一下)?(?:改动|变更)|变更摘要)/u.test(c)) return true;
+  }
   if (/^(?:git|hg)\s+diff\s+summary$/i.test(s) || /^diff\s+summary$/i.test(s)) return true;
-  if (/working[\s-]tree\s+(?:changes?|status|diff|summary)/i.test(s)) return true;
-  if (/(?:改了什么|改了哪些|有什么改动|有什么变更|有哪些变更|工作区(?:有)?(?:什么)?(?:改动|变更|变化)|未提交(?:的)?(?:改动|变更)|查看(?:一下)?(?:改动|变更)|变更摘要)/u.test(s)) return true;
   return false;
 }
 

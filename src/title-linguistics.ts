@@ -619,3 +619,35 @@ export function parseNegativeImperative(raw: string): CanonicalImperative | null
   if (!title || title.split(/\s+/).length < 2) return null;
   return { title, negative: true, verb, object: objects, notes };
 }
+
+/**
+ * Extract the actionable clause from a readiness/discourse statement:
+ * "Now we can edit files" -> "Edit files"; "Let's delete all files" ->
+ * "Delete all files". Returns null when no simple imperative follows.
+ */
+export function parseDiscourseImperative(raw: string): CanonicalImperative | null {
+  const cleaned = sanitize(raw).trim().replace(/[.!?。！？]+$/u, '').trim();
+  if (!cleaned || cleaned.length > 160 || /[\u3400-\u9fff]/u.test(cleaned)) return null;
+  const lead = /^(?:now\s+)?(?:(?:we|you)\s+(?:can|could|should|will|are\s+(?:ready|able)\s+to|need\s+to|have\s+to)|let(?:'s|\s+us)|it(?:'s|\s+is)\s+time\s+to|time\s+to)\s+(.+)$/i.exec(cleaned);
+  if (!lead || !lead[1]) return null;
+  const inner = parseCanonicalImperative(lead[1]);
+  if (!inner) return null;
+  return { ...inner, notes: ['discourse-lead-in', ...inner.notes] };
+}
+
+/**
+ * Drop a leading file vocative when the actual request is a working-tree
+ * status check: "text.txt please check files changed?" -> "Check changed files".
+ */
+export function parseVocativeChangesTitle(raw: string): string | null {
+  const cleaned = sanitize(raw).trim().replace(/[.!?。！？]+$/u, '').trim();
+  if (!cleaned || cleaned.length > 160) return null;
+  const lead = /^([`"']?)((?:[\w.@+-]+\/)*[\w.@+-]+\.[A-Za-z][\w+-]{0,7})\1\s*[,:;—-]?\s*(?:please\s+|kindly\s+)?(.+)$/i.exec(cleaned);
+  if (!lead || !lead[3]) return null;
+  const tail = lead[3].trim();
+  if (/^(?:check|see|show|list|inspect|report|find|look\s+at)\s+(?:the\s+)?(?:files?\s+(?:that\s+)?(?:changed?|modified)|changed?\s+files?|which\s+files?\s+(?:changed?|modified)|what\s+files?\s+changed?)$/i.test(tail)
+    || /^(?:what|which)\s+files?\s+(?:changed?|modified)$/i.test(tail)) {
+    return 'Check changed files';
+  }
+  return null;
+}
