@@ -140,7 +140,6 @@ function isTrivialTurn(text: string): boolean {
     return true;
   }
   if (/^pong[.\s|]/i.test(t)) return true;
-  if (/^(?:asdf|qwer|zxcv)[a-z]*$/i.test(t)) return true;
   return false;
 }
 
@@ -293,7 +292,6 @@ function trivialTitle(text: string): string | null {
   if (/^(?:ok|okay|yes|no|sure|thanks|thank you|go ahead|continue|proceed)$/u.test(t)) return 'Quick check-in';
   if (/^(?:sorry|apologies|my bad)$/u.test(t)) return 'Apology';
   if (/^pong[.\s|]/i.test(t)) return 'Greeting';
-  if (/^(?:asdf|qwer|zxcv)[a-z]*$/i.test(t)) return 'Quick check-in';
   return null;
 }
 

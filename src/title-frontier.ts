@@ -6,6 +6,7 @@
 // No model, no corpus, no randomness, no I/O.
 
 import { WIDE, ZERO } from './title-width.js';
+import { analyzeKeyboardNoise, parseCanonicalImperative, parseNegativeImperative } from './title-linguistics.js';
 
 export const MAX_WORDS = 7;
 export const MIN_WORDS = 2;
@@ -572,6 +573,48 @@ export function generate(raw: string, rawMessages?: unknown): Result {
   const rawEnvelope = classifyEnvelope(rawClean, tokenize(rawClean));
   if (rawEnvelope === 'diff' || rawEnvelope === 'stack') envelope = rawEnvelope;
   const intent = detectIntent(cleaned, units, envelope);
+  if (envelope !== 'diff' && envelope !== 'stack' && envelope !== 'jsonlike' && envelope !== 'chinese') {
+    const negative = parseNegativeImperative(cleaned);
+    if (negative) {
+      return {
+        title: negative.title,
+        envelope,
+        intent: negative.verb,
+        trace: [`envelope:${envelope}`, `intent:${negative.verb}`, 'negative-imperative', ...negative.notes.slice(0, 6)],
+        score: 0,
+      };
+    }
+  }
+  // Hardware-trace keyboard noise is neither a greeting nor an inspectable
+  // request: name it honestly before trivial/diff/frontier scoring.
+  if (envelope !== 'diff' && envelope !== 'stack' && envelope !== 'jsonlike' && envelope !== 'shell' && envelope !== 'chinese') {
+    const noise = analyzeKeyboardNoise(cleaned);
+    if (noise.noise) {
+      return { title: 'Keyboard slip', envelope: 'noise', intent: '', trace: ['keyboard-noise', `score:${noise.score}`, ...noise.reasons.slice(0, 4)], score: 0 };
+    }
+  }
+  // Canonicalize short imperatives where the frontier's stop-word deletion or
+  // verb table loses essential structure: negation scope, shorthand aliases,
+  // leading-verb typos, and quantifier agreement ("all file" -> "all files").
+  if (envelope !== 'diff' && envelope !== 'stack' && envelope !== 'jsonlike' && envelope !== 'chinese') {
+    const canonical = parseCanonicalImperative(cleaned);
+    if (canonical) {
+      const wordCount = cleaned.split(/\s+/).filter(Boolean).length;
+      const trigger = wordCount <= 7 && (
+        canonical.negative
+        || canonical.notes.some((n) => n.startsWith('alias:') || n.startsWith('typo:') || n.startsWith('inverted-negation') || n.startsWith('gerund:') || n === 'quantifier')
+      );
+      if (trigger) {
+        return {
+          title: canonical.title,
+          envelope,
+          intent: canonical.verb,
+          trace: [`envelope:${envelope}`, `intent:${canonical.verb}`, 'canonical-imperative', ...canonical.notes.slice(0, 6)],
+          score: 0,
+        };
+      }
+    }
+  }
   const empty: Result = { title: 'New session', envelope: envelope === 'empty' ? 'empty' : envelope, intent, trace: ['fallback:new-session'], score: 0 };
   if (!cleaned || isTrivialTurn(cleaned)) return { ...empty, trace: ['trivial-turn'] };
   if (INJECTION.test(rawClean)) {
