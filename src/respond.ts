@@ -37,7 +37,7 @@ import { resolveCase, resolveNegativeCase, rankedRepairStrategies, recordCase } 
 import { deriveHarnessProfile, evaluateLearningRules } from './adaptation.js';
 import { languageInfoForPath } from './lang-profile.js';
 import {
-  readVerdict, mutationKind, structuredFlag, classifyFailure as verdictClassifyFailure,
+  readVerdict, mutationKind, structuredFlag, classifyFailure as verdictClassifyFailure, shellEdit,
   type ToolKind, type ToolVerdict,
 } from './verdict.js';
 import { analyzeFailures, type FailureInsight } from './feedback.js';
@@ -389,6 +389,24 @@ function verdictKindFor(call: WireMessage | undefined): ToolKind | null {
   return mutationKind(call.kind as ToolKind, call.args);
 }
 
+function mutationPathsOf(call: WireMessage | undefined): string[] {
+  if (!call) return [];
+  const out: string[] = [];
+  const add = (raw: unknown): void => {
+    const p = normalizePath(raw);
+    if (p && !out.includes(p)) out.push(p);
+  };
+  add(pathOf(call.args));
+  if (String(call.kind || '') === 'bash') {
+    const edit = shellEdit(commandOf(call.args));
+    if (edit) {
+      add(edit.path);
+      if (edit.to) add(edit.to);
+    }
+  }
+  return out;
+}
+
 /** What kind of failure does this tool result describe, if any? */
 export function classifyFailure(content: unknown): string | null {
   return verdictClassifyFailure(content);
@@ -523,7 +541,9 @@ function analyzeHistory(messages: readonly WireMessage[], opts: Opts = {}): Hist
     }
     // The harness's own verdict, read the way the harness meant it: a structured
     // flag first, and the text only for a tool whose output *is* a verdict.
-    const verdict = readVerdict(m, judgementKind, id, call.name, pathOf(call.args));
+    const callPaths = mutationPathsOf(call);
+    const mutationPath = callPaths[0] ?? null;
+    const verdict = readVerdict(m, judgementKind, id, call.name, mutationPath);
     Object.assign(verdict, verdictContext(call, id, String(call.kind || '')));
     verdicts.push(verdict);
     if (index > lastUserIdx) turnVerdicts.push(verdict);
@@ -531,7 +551,7 @@ function analyzeHistory(messages: readonly WireMessage[], opts: Opts = {}): Hist
       failures.push({
         id,
         kind: call.kind,
-        path: pathOf(call.args) ? normalizePath(pathOf(call.args)) : null,
+        path: mutationPath,
         reason: verdict.reason ?? 'unknown',
         ...(verdict.rule || verdict.shape || verdict.tier ? {
           context: {
@@ -554,8 +574,7 @@ function analyzeHistory(messages: readonly WireMessage[], opts: Opts = {}): Hist
     }
     successfulMutations += 1;
     okCalls.push(id);
-    const p = pathOf(call.args);
-    if (p) mutatedPaths.add(normalizePath(p));
+    for (const p of callPaths) mutatedPaths.add(p);
   }
 
   const hasResults = (ids: readonly string[]): boolean => ids.length > 0 && ids.every((id) => resultsById.has(id));

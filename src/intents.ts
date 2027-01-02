@@ -2,8 +2,8 @@
 // this service is symbolic, not a reasoning model. Anything ambiguous gets a
 // short clarification instead of a hallucinated plan.
 
-import { existsSync } from 'node:fs';
-import { resolve, relative, isAbsolute } from 'node:path';
+import { existsSync, readdirSync } from 'node:fs';
+import { resolve, relative, isAbsolute, basename, join } from 'node:path';
 import { shellVerdict } from './shell-policy.js';
 import { lastApplied, lastConfirmed, recentConfirmed, undoTargets } from './history.js';
 import { reverseOps } from './reverse.js';
@@ -32,6 +32,7 @@ import {
   parseReaction, inferReactionContext, reactionReply, fallbackClarification,
   type ReactionValue,
 } from './reactions.js';
+import { globMatches } from './automata.js';
 
 /**
  * A greeting, after stripping repeated letters ("hhiii") and trailing
@@ -1000,6 +1001,89 @@ function noProjectRoot(): IntentResult {
   return { ops: [], directTool: null, reply: NO_PROJECT_ROOT, intent: 'no-project' };
 }
 
+/** Words that quantify a request; they are never a literal path in a delete command. */
+const DELETE_QUANTIFIER = /^(?:all|everything|every|both|files?|those|these|them|it|any|anything|some|none|each|everyone)$/i;
+const BULK_DELETE_SKIP_DIRS = new Set(['.git', '.hg', '.svn', '.jj', '.thaum', 'node_modules']);
+const MAX_BULK_DELETE_FILES = 500;
+const MAX_BULK_DELETE_DEPTH = 16;
+
+function normalizeDeletePattern(raw: string): string {
+  return raw.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function parseDeleteExclusions(raw: string): string[] {
+  const out: string[] = [];
+  const re = /"([^"]+)"|'([^']+)'|`([^`]+)`|([^\s,]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    const token = m[1] ?? m[2] ?? m[3] ?? m[4] ?? '';
+    const clean = normalizeDeletePattern(token);
+    if (!clean || /^(?:and|or)$/i.test(clean)) continue;
+    out.push(clean);
+  }
+  return out;
+}
+
+function matchesDeleteExclusion(rel: string, pattern: string): boolean {
+  const ex = normalizeDeletePattern(pattern);
+  if (!ex) return false;
+  if (/[*?[]/.test(ex)) {
+    if (globMatches(ex, rel) === true) return true;
+    return !ex.includes('/') && globMatches(ex, basename(rel)) === true;
+  }
+  return rel === ex || (!ex.includes('/') && basename(rel) === ex);
+}
+
+function planBulkDelete(
+  root: string,
+  scopeRaw: string | null,
+  exclusions: readonly string[],
+): { files: string[]; error?: string } {
+  const rootAbs = resolve(root);
+  let scopeAbs = rootAbs;
+  let scopeRel = '';
+  if (scopeRaw) {
+    const cleaned = normalizeDeletePattern(scopeRaw);
+    if (!cleaned || isAbsolute(cleaned)) return { files: [], error: 'the folder to clear must be a relative path inside the project root' };
+    scopeAbs = resolve(rootAbs, cleaned);
+    const rel = relative(rootAbs, scopeAbs).replace(/\\/g, '/');
+    if (rel.startsWith('..') || isAbsolute(rel)) return { files: [], error: 'the folder to clear is outside the project root' };
+    scopeRel = rel === '.' ? '' : rel;
+    if (!existsSync(scopeAbs)) return { files: [], error: `folder not found: ${cleaned}` };
+  }
+  const files: string[] = [];
+  let truncated = false;
+  const visit = (dir: string, relBase: string, depth: number): void => {
+    if (truncated) return;
+    if (depth > MAX_BULK_DELETE_DEPTH) { truncated = true; return; }
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      truncated = true;
+      return;
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      if (truncated) return;
+      if (entry.isSymbolicLink()) continue;
+      const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (BULK_DELETE_SKIP_DIRS.has(entry.name)) continue;
+        visit(join(dir, entry.name), rel, depth + 1);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (files.length >= MAX_BULK_DELETE_FILES) { truncated = true; return; }
+      if (exclusions.some((ex) => matchesDeleteExclusion(rel, ex))) continue;
+      files.push(rel);
+    }
+  };
+  visit(scopeAbs, scopeRel, 0);
+  if (truncated) return { files: [], error: `more than ${MAX_BULK_DELETE_FILES} files (or an unreadable directory) would be removed; name the paths or provide a patch instead` };
+  return { files };
+}
+
 /**
  * The directory repository-aware replies look at. An explicit root always
  * wins; otherwise the client's project directory (derived from the
@@ -1534,10 +1618,60 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   const appended = parseAppendIntent(text, first, rest);
   if (appended) return appended;
 
+  // delete all files [in <dir>] [except <pattern>...] — expand to explicit
+  // delete ops under the project root, never treat "all" as a filename.
+  const bulkDelete = /^(?:please\s+)?(?:delete|remove|rm|unlink)\s+(?:(?:all|every)(?:\s+(?:of\s+)?(?:the\s+)?(?:files?)?)?|everything|files?)(?:\s+(?:in|under|from|inside)\s+([`"']?)([^\s`"']+)\1)?(?:\s+(?:except(?:\s+for)?|excluding|but\s+not|other\s+than|besides)\s+(.+))?$/i.exec(first);
+  if (bulkDelete) {
+    const root = projectRootOf(opts);
+    if (!root) return noProjectRoot();
+    const scope = bulkDelete[2] ? unquotePath(bulkDelete[2]) : null;
+    const exclusions = bulkDelete[3] ? parseDeleteExclusions(bulkDelete[3]) : [];
+    if (bulkDelete[3] && !exclusions.length) {
+      return {
+        ops: [], directTool: null, intent: 'delete-file',
+        reply: withRepeat('Which files should be kept? Name them after "except", for example: delete all files except main.rs'),
+      };
+    }
+    const plan = planBulkDelete(root, scope, exclusions);
+    if (plan.error) {
+      return {
+        ops: [], directTool: null, intent: 'delete-file',
+        reply: withRepeat(`I did not delete anything: ${plan.error}.`),
+      };
+    }
+    if (!plan.files.length) {
+      return {
+        ops: [], directTool: null, intent: 'delete-file',
+        reply: withRepeat('Nothing to delete: no files matched under the project root after applying the exclusions.'),
+      };
+    }
+    return {
+      ops: plan.files.map((path) => ({ kind: 'delete' as const, path })),
+      directTool: null,
+      reply: null,
+      intent: 'delete-file',
+    };
+  }
+
   // delete file <path>
-  m = /^(?:please\s+)?(?:delete|remove|rm|unlink)\s+(?:the\s+)?(?:file\s+)?([`"']?)([^\s`"']+)\1\b/i.exec(first);
+  m = /^(?:please\s+)?(?:delete|remove|rm|unlink)\s+(?:the\s+)?(?:file\s+)?([`"']?)([^\s`"']+)\1(?:\s+(.*))?$/i.exec(first);
   if (m) {
-    return { ops: [{ kind: 'delete', path: unquotePath(m[2]) }], directTool: null, reply: null, intent: 'delete-file' };
+    const quotedPath = Boolean(m[1]);
+    const path = unquotePath(m[2]);
+    const tail = (m[3] || '').replace(/[.!?。！？]+$/g, '').replace(/\s+please$/i, '').trim();
+    if (!quotedPath && (DELETE_QUANTIFIER.test(path) || /[*?[]/.test(path) || path.endsWith('/'))) {
+      return {
+        ops: [], directTool: null, intent: 'delete-file',
+        reply: withRepeat(`I did not delete "${path}" — that looks like a quantifier or pattern, not a file path. Say \`delete file <path>\` with an explicit path, or ask \`delete all files except main.rs\`.`),
+      };
+    }
+    if (tail) {
+      return {
+        ops: [], directTool: null, intent: 'delete-file',
+        reply: withRepeat(`I did not delete anything: I can handle one explicit path per delete request, but I saw extra text after "${path}". Send a diff or separate delete commands for multiple files.`),
+      };
+    }
+    return { ops: [{ kind: 'delete', path }], directTool: null, reply: null, intent: 'delete-file' };
   }
 
   // rename/move <from> to <to>

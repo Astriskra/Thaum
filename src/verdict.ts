@@ -204,6 +204,12 @@ export function readVerdict(
       reason: classifyFailure(said) ?? 'unknown',
     };
   }
+  if (/(?:^|[\s(])exit(?:\s+code)?\s*[:=]?\s*[1-9]\d*\b/i.test(statusLine)) {
+    return { ...base, verdict: 'failed', source: 'text', message: said, reason: 'unknown' };
+  }
+  if (/(?:^|[\s(])exit(?:\s+code)?\s*[:=]?\s*0\b/i.test(statusLine)) {
+    return { ...base, verdict: 'ok', source: 'text', message: said };
+  }
   if (SUCCESS_RE.test(statusLine)) {
     return { ...base, verdict: 'ok', source: 'text', message: said };
   }
