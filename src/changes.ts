@@ -71,7 +71,7 @@ export function isChangesQuestion(input: unknown): boolean {
   return false;
 }
 
-function run(cmd: string, args: readonly string[], cwd: string): { ok: boolean; status: number | null; stdout: string; stderr: string } {
+function run(cmd: string, args: readonly string[], cwd: string): { ok: boolean; status: number | null; stdout: string; stderr: string; truncated: boolean } {
   try {
     const res = spawnSync(cmd, args, {
       cwd,
@@ -80,15 +80,23 @@ function run(cmd: string, args: readonly string[], cwd: string): { ok: boolean; 
       windowsHide: true,
       maxBuffer: 512 * 1024,
     });
+    const errCode = (res.error as NodeJS.ErrnoException | undefined)?.code;
     return {
       ok: !res.error && res.status === 0,
       status: res.status ?? null,
       stdout: String(res.stdout || ''),
       stderr: String(res.stderr || ''),
+      truncated: errCode === 'ENOBUFS',
     };
   } catch (err) {
-    return { ok: false, status: null, stdout: '', stderr: (err as Error).message };
+    return { ok: false, status: null, stdout: '', stderr: (err as Error).message, truncated: (err as NodeJS.ErrnoException).code === 'ENOBUFS' };
   }
+}
+
+function unquoteGitPath(path: string): string {
+  if (!(path.startsWith('"') && path.endsWith('"'))) return path;
+  const body = path.slice(1, -1);
+  return body.replace(/\\(["\\nrt])/g, (_m, ch: string) => ch === 'n' ? '\n' : ch === 'r' ? '\r' : ch === 't' ? '\t' : ch);
 }
 
 function parsePorcelain(text: string): ChangedPath[] {
@@ -98,7 +106,7 @@ function parsePorcelain(text: string): ChangedPath[] {
     const xy = line.slice(0, 2);
     let path = line.slice(3).trim();
     // `git status --porcelain` quotes paths with unusual characters.
-    if (path.startsWith('"') && path.endsWith('"')) path = path.slice(1, -1).replace(/\\"/g, '"');
+    path = unquoteGitPath(path);
     // Rename/copy lines are "old -> new"; report the new path and keep the
     // status pair, so the summary names the file a user will look for.
     const arrow = path.indexOf(' -> ');
@@ -126,7 +134,7 @@ function parseNumstat(text: string): Map<string, { added: number | null; deleted
     const parts = line.split('\t');
     if (parts.length < 3) continue;
     let path = parts.slice(2).join('\t').trim();
-    if (path.startsWith('"') && path.endsWith('"')) path = path.slice(1, -1);
+    path = unquoteGitPath(path);
     // Renames in --numstat can appear as "old => new" or brace syntax
     // ("dir/{old => new}.ts"); keep the displayed destination path.
     const dest = renameDest(path);
@@ -148,15 +156,18 @@ function gitChanges(root: string, vcs: VcsStatus): WorkingChanges {
   const base = vcs.root || resolve(root);
   const statusRes = run('git', ['-C', base, '-c', 'core.quotePath=false', 'status', '--porcelain=v1'], base);
   const notes: string[] = [];
+  let outputTruncated = statusRes.truncated;
+  if (statusRes.truncated) notes.push('git status output exceeded the capture buffer and was truncated');
   if (!statusRes.ok) {
     return {
       vcs, kind: 'git', branch: vcs.branch, clean: false, staged: 0, unstaged: 0, untracked: 0,
-      additions: 0, deletions: 0, files: [], truncated: false,
+      additions: 0, deletions: 0, files: [], truncated: outputTruncated,
       notes: [`git status failed: ${statusRes.stderr.trim() || `exit ${statusRes.status}`}`],
     };
   }
   const files = parsePorcelain(statusRes.stdout);
   let numstat = run('git', ['-C', base, '-c', 'core.quotePath=false', 'diff', 'HEAD', '--numstat'], base);
+  if (numstat.truncated) outputTruncated = true;
   if (!numstat.ok) {
     // Unborn branch (no commits yet): show staged + unstaged separately.
     const staged = run('git', ['-C', base, '-c', 'core.quotePath=false', 'diff', '--cached', '--numstat'], base);
@@ -172,10 +183,11 @@ function gitChanges(root: string, vcs: VcsStatus): WorkingChanges {
         });
       }
     }
-    numstat = { ok: true, status: 0, stdout: [...merged].map(([p, v]) => `${v.added}\t${v.deleted}\t${p}`).join('\n'), stderr: '' };
+    numstat = { ok: true, status: 0, stdout: [...merged].map(([p, v]) => `${v.added}\t${v.deleted}\t${p}`).join('\n'), stderr: '', truncated: false };
   }
   const stats = numstat.ok ? parseNumstat(numstat.stdout) : new Map<string, { added: number | null; deleted: number | null }>();
   if (!numstat.ok) notes.push('line counts unavailable (git diff --numstat failed)');
+  if (numstat.truncated) notes.push('git diff --numstat output exceeded the capture buffer and was truncated');
 
   let staged = 0;
   let unstaged = 0;
@@ -193,12 +205,12 @@ function gitChanges(root: string, vcs: VcsStatus): WorkingChanges {
   }
   files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const max = 40;
-  const truncated = files.length > max;
+  const truncated = files.length > max || outputTruncated;
   return {
     vcs, kind: 'git', branch: vcs.branch,
     clean: files.length === 0,
     staged, unstaged, untracked, additions, deletions,
-    files: truncated ? files.slice(0, max) : files,
+    files: files.length > max ? files.slice(0, max) : files,
     truncated, notes,
   };
 }
@@ -207,6 +219,9 @@ function jjChanges(root: string, vcs: VcsStatus): WorkingChanges {
   const base = vcs.root || resolve(root);
   const diff = run('jj', ['--no-pager', '--color=never', 'diff'], base);
   const status = run('jj', ['--no-pager', '--color=never', 'status'], base);
+  const notes: string[] = [];
+  if (diff.truncated) notes.push('jj diff output exceeded the capture buffer and was truncated');
+  if (status.truncated) notes.push('jj status output exceeded the capture buffer and was truncated');
   const files: ChangedPath[] = [];
   let additions = 0;
   let deletions = 0;
@@ -239,8 +254,8 @@ function jjChanges(root: string, vcs: VcsStatus): WorkingChanges {
     vcs, kind: 'jj', branch: vcs.branch,
     clean: files.length === 0,
     staged: 0, unstaged: files.filter((f) => !f.untracked).length, untracked: files.filter((f) => f.untracked).length,
-    additions, deletions, files, truncated: false,
-    notes: diff.ok || status.ok ? [] : ['jj diff/status failed'],
+    additions, deletions, files, truncated: diff.truncated || status.truncated,
+    notes: [...notes, ...(diff.ok || status.ok ? [] : ['jj diff/status failed'])],
   };
 }
 

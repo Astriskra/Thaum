@@ -43,10 +43,51 @@ export function hash64(value: string, seed = ''): bigint {
 
 export function thetaSketch(items: readonly string[], k = 256, seed = ''): ThetaSketch {
   const kk = Math.max(1, Math.min(65536, Math.floor(Number(k) || 256)));
-  const set = new Set<bigint>();
-  for (const item of items) set.add(hash64(String(item), seed));
-  const hashes = [...set].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).slice(0, kk);
-  const full = set.size > kk;
+  // Bounded max-heap of retained hashes plus a set for exact dedup of retained
+  // hashes. Once full, hashes above the cutoff can never enter the sketch, so
+  // evicted hashes need not be remembered (O(k) memory, O(N log k)).
+  const heap: bigint[] = [];
+  const retained = new Set<bigint>();
+  const siftUp = (i: number): void => {
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (heap[p]! >= heap[i]!) break;
+      const tmp = heap[p]!; heap[p] = heap[i]!; heap[i] = tmp;
+      i = p;
+    }
+  };
+  const siftDown = (i: number): void => {
+    for (;;) {
+      const l = i * 2 + 1;
+      const r = l + 1;
+      let m = i;
+      if (l < heap.length && heap[l]! > heap[m]!) m = l;
+      if (r < heap.length && heap[r]! > heap[m]!) m = r;
+      if (m === i) break;
+      const tmp = heap[m]!; heap[m] = heap[i]!; heap[i] = tmp;
+      i = m;
+    }
+  };
+  let evictedAny = false;
+  for (const item of items) {
+    const h = hash64(String(item), seed);
+    if (retained.has(h)) continue;
+    if (heap.length < kk) {
+      heap.push(h);
+      retained.add(h);
+      siftUp(heap.length - 1);
+      continue;
+    }
+    evictedAny = true;
+    if (h < heap[0]!) {
+      retained.delete(heap[0]!);
+      heap[0] = h;
+      retained.add(h);
+      siftDown(0);
+    }
+  }
+  const hashes = heap.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const full = evictedAny;
   const threshold = full && hashes.length ? hashes[hashes.length - 1]! : SPACE;
   return {
     k: kk,
@@ -67,8 +108,12 @@ export function mergeThetaSketches(
   const seed = a.seed;
   const set = new Set<bigint>([...a.hashes, ...b.hashes]);
   const hashes = [...set].sort((x, y) => (x < y ? -1 : x > y ? 1 : 0)).slice(0, kk);
-  const full = set.size > kk;
-  const threshold = full && hashes.length ? hashes[hashes.length - 1]! : SPACE;
+  // A full input's evicted tail is information: never resurrect "exact" from a
+  // full KMV sketch. The merged cutoff is the smaller input threshold unless a
+  // k-truncation tightened it further.
+  let threshold = a.threshold < b.threshold ? a.threshold : b.threshold;
+  if (set.size > kk && hashes.length) threshold = hashes[hashes.length - 1]!;
+  if (threshold > SPACE) threshold = SPACE;
   return { k: kk, seed, hashes, threshold, thresholdHex: threshold.toString(16) };
 }
 

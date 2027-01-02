@@ -47,6 +47,9 @@ function cmp(a: Frac, b: Frac): number {
   return l < r ? -1 : l > r ? 1 : 0;
 }
 
+void add;
+void cmp;
+
 function prob(f: Frac): ExactProbability {
   const clean = frac(f.num, f.den);
   return { num: clean.num.toString(), den: clean.den.toString(), text: `${clean.num}/${clean.den}` };
@@ -61,6 +64,8 @@ function binom(n: number, k: number): bigint {
   }
   return r;
 }
+
+void binom;
 
 function powBig(base: bigint, exp: number): bigint {
   return base ** BigInt(exp);
@@ -85,18 +90,43 @@ export function exactBinomialTest(
   if (pDen <= 0n || pNum < 0n || pNum > pDen) {
     return { ok: false, test: 'binomial', reason: 'p must be in [0, 1] as a rational pNum/pDen' };
   }
+  if (n === 0) {
+    const pZero = prob(frac(1n, 1n));
+    return {
+      ok: true, test: 'binomial', pValue: pZero,
+      detail: `exact two-sided binomial test: 0/0 with p=${pNum}/${pDen} -> p-value ${pZero.text}`,
+      inputs: { successes: 0, trials: 0, pNum: pNum.toString(), pDen: pDen.toString() },
+    };
+  }
+  const qNum = pDen - pNum;
+  // All outcomes share the denominator pDen^n. Generate numerators by the exact
+  // recurrence num_{i+1} = num_i * (n-i) * pNum / ((i+1) * qNum). The division
+  // by qNum is exact for i < n; pNum=0 or pNum=pDen puts all mass at one end.
   const denom = powBig(pDen, n);
-  const probabilities: Frac[] = [];
+  const nums: bigint[] = new Array(n + 1);
+  if (pNum === 0n) {
+    nums.fill(0n);
+    nums[0] = denom;
+  } else if (qNum === 0n) {
+    nums.fill(0n);
+    nums[n] = denom;
+  } else {
+    let term = powBig(qNum, n); // i = 0
+    nums[0] = term;
+    for (let i = 0; i < n; i += 1) {
+      term = (term / qNum) * BigInt(n - i) * pNum;
+      term /= BigInt(i + 1);
+      nums[i + 1] = term;
+    }
+  }
+  const observed = nums[k]!;
+  let pNumSum = 0n;
   for (let i = 0; i <= n; i += 1) {
-    const numerator = binom(n, i) * powBig(pNum, i) * powBig(pDen - pNum, n - i);
-    probabilities.push(frac(numerator, denom));
+    const num = nums[i]!;
+    // Compare num/denom <= observed/denom, then sum with the common denominator.
+    if (num <= observed) pNumSum += num;
   }
-  const observed = probabilities[k]!;
-  let p = frac(0n, 1n);
-  for (const pr of probabilities) {
-    if (cmp(pr, observed) <= 0) p = add(p, pr);
-  }
-  const pText = prob(p);
+  const pText = prob(frac(pNumSum, denom));
   return {
     ok: true,
     test: 'binomial',

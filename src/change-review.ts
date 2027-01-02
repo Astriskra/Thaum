@@ -7,8 +7,8 @@
 
 import { spawnSync } from 'node:child_process';
 import { plural } from './plural.js';
-import { readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { readFileSync, realpathSync } from 'node:fs';
+import { relative, resolve, isAbsolute } from 'node:path';
 import { parseAny } from './diff-parser.js';
 import { applyOpsToText } from './anchors.js';
 import { reverseOps } from './reverse.js';
@@ -56,19 +56,36 @@ export function isReviewChangesQuestion(input: unknown): boolean {
   return false;
 }
 
-function run(cmd: string, args: readonly string[], cwd: string): { ok: boolean; status: number | null; stdout: string; stderr: string } {
+function run(cmd: string, args: readonly string[], cwd: string): { ok: boolean; status: number | null; stdout: string; stderr: string; truncated: boolean } {
   try {
     const res = spawnSync(cmd, args, {
       cwd, encoding: 'utf8', timeout: 3000, windowsHide: true, maxBuffer: 4 * 1024 * 1024,
     });
+    const errCode = (res.error as NodeJS.ErrnoException | undefined)?.code;
     return {
       ok: !res.error && res.status === 0,
       status: res.status ?? null,
       stdout: String(res.stdout || ''),
       stderr: String(res.stderr || ''),
+      truncated: errCode === 'ENOBUFS',
     };
   } catch (err) {
-    return { ok: false, status: null, stdout: '', stderr: (err as Error).message };
+    return { ok: false, status: null, stdout: '', stderr: (err as Error).message, truncated: (err as NodeJS.ErrnoException).code === 'ENOBUFS' };
+  }
+}
+
+function readTextInsideRoot(base: string, repoRel: string): string | null {
+  try {
+    const abs = resolve(base, repoRel);
+    const rel = relative(base, abs);
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null;
+    const realBase = realpathSync(base);
+    const realAbs = realpathSync(abs);
+    const realRel = relative(realBase, realAbs);
+    if (!realRel || realRel.startsWith('..') || isAbsolute(realRel)) return null;
+    return readFileSync(realAbs, 'utf8');
+  } catch {
+    return null;
   }
 }
 
@@ -93,23 +110,28 @@ export function reviewWorkingChanges(root: string, opts: Opts = {}, userText?: u
 
   const gitRoot = snapshot.vcs.root || base;
   let diff = '';
+  let diffTruncated = false;
   if (snapshot.kind === 'git') {
     const head = run('git', ['-C', gitRoot, 'diff', 'HEAD', '--unified=3', '--no-color'], gitRoot);
+    if (head.truncated) diffTruncated = true;
     if (head.ok) {
       diff = head.stdout;
     } else {
       const cached = run('git', ['-C', gitRoot, 'diff', '--cached', '--unified=3', '--no-color'], gitRoot);
       const unstaged = run('git', ['-C', gitRoot, 'diff', '--unified=3', '--no-color'], gitRoot);
+      if (cached.truncated || unstaged.truncated) diffTruncated = true;
       diff = [cached.ok ? cached.stdout : '', unstaged.ok ? unstaged.stdout : ''].filter(Boolean).join('\n');
       if (cached.ok || unstaged.ok) notes.push('git diff HEAD was unavailable (unborn branch or no HEAD); reviewed staged and unstaged diffs separately');
       else notes.push(`git diff failed: ${(head.stderr || '').trim() || `exit ${head.status}`}`);
     }
   } else {
     const full = run('jj', ['--no-pager', '--color=never', 'diff', '--git'], gitRoot);
+    if (full.truncated) diffTruncated = true;
     if (full.ok) {
       diff = full.stdout;
     } else {
       const plain = run('jj', ['--no-pager', '--color=never', 'diff'], gitRoot);
+      if (plain.truncated) diffTruncated = true;
       if (plain.ok) {
         diff = plain.stdout;
         notes.push('jj diff --git was unavailable; reviewed plain jj diff output');
@@ -118,12 +140,14 @@ export function reviewWorkingChanges(root: string, opts: Opts = {}, userText?: u
       }
     }
   }
+  if (diffTruncated) notes.push('VCS diff output exceeded the capture buffer and was truncated; the review only covers the captured prefix');
 
   const parsed = diff.trim() ? parseAny(normalizeText(diff, opts), opts) : null;
   const ops = parsed?.ops ?? [];
   const warnings = [...new Set([
     ...snapshot.notes.filter((n) => !/no git or jj/.test(n)),
     ...(parsed?.warnings ?? []),
+    ...(diffTruncated ? ['VCS diff was truncated at the capture buffer limit'] : []),
   ])];
   const review = reviewOps(ops, opts);
   const optimization = analyzeOptimizations(ops, opts);
@@ -136,7 +160,8 @@ export function reviewWorkingChanges(root: string, opts: Opts = {}, userText?: u
       for (const op of ops) {
         if (op.kind !== 'update' || !op.path) continue;
         try {
-          const postText = readFileSync(join(base, op.path), 'utf8');
+          const postText = readTextInsideRoot(base, op.path);
+          if (postText === null) continue;
           const rev = reverseOps([op]);
           if (!rev.ops.length) continue;
           const oldApplied = applyOpsToText(postText, rev.ops, { ...opts, root: base });

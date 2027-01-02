@@ -70,22 +70,38 @@ export function bestSplit(
 ): SplitResult {
   const parent = giniImpurity(cands);
   const winner = opts.winnerId ?? highestWeightId(cands);
-  const texts = [...new Set(cands.map((c) => c.window[pad]).filter((x): x is string => typeof x === 'string'))].sort();
   let best: SplitResult = {
     line: null, text: null, gain: ZERO, kept: 0, keptIds: [], droppedIds: [],
   };
   const total = sumWeights(cands);
   if (total.num <= 0n) return best;
+  let totalSq = ZERO;
+  const groups = new Map<string, { weight: Rational; sumSq: Rational; ids: string[] }>();
+  for (const c of cands) {
+    const w = c.weight.num < 0n ? ZERO : c.weight;
+    totalSq = addR(totalSq, mulR(w, w));
+    const text = c.window[pad];
+    if (typeof text !== 'string') continue;
+    let group = groups.get(text);
+    if (!group) { group = { weight: ZERO, sumSq: ZERO, ids: [] }; groups.set(text, group); }
+    group.weight = addR(group.weight, w);
+    group.sumSq = addR(group.sumSq, mulR(w, w));
+    group.ids.push(c.id);
+  }
+  const texts = [...groups.keys()].sort();
   for (const text of texts) {
-    const keep = cands.filter((c) => c.window[pad] === text);
-    const drop = cands.filter((c) => c.window[pad] !== text);
-    if (!keep.length || !drop.length) continue;
-    if (winner && !keep.some((c) => c.id === winner)) continue;
-    const kw = sumWeights(keep);
-    const dw = sumWeights(drop);
+    const group = groups.get(text)!;
+    if (!group.ids.length || group.ids.length === cands.length) continue;
+    if (winner && !group.ids.includes(winner)) continue;
+    const kw = group.weight;
+    const dw = subR(total, kw);
+    if (dw.num <= 0n) continue;
+    const keepImp = kw.num <= 0n ? ZERO : subR(ONE, divR(group.sumSq, mulR(kw, kw)));
+    const dropSq = subR(totalSq, group.sumSq);
+    const dropImp = dw.num <= 0n ? ZERO : subR(ONE, divR(dropSq, mulR(dw, dw)));
     const child = addR(
-      mulR(divR(kw, total), giniImpurity(keep)),
-      mulR(divR(dw, total), giniImpurity(drop)),
+      mulR(divR(kw, total), keepImp),
+      mulR(divR(dw, total), dropImp),
     );
     const gain = subR(parent, child);
     if (cmpR(gain, best.gain) > 0 || (cmpR(gain, best.gain) === 0 && best.text !== null && text < best.text)) {
@@ -93,11 +109,14 @@ export function bestSplit(
         line: pad,
         text,
         gain,
-        kept: keep.length,
-        keptIds: keep.map((c) => c.id).sort(),
-        droppedIds: drop.map((c) => c.id).sort(),
+        kept: group.ids.length,
+        keptIds: [...group.ids].sort(),
+        droppedIds: [],
       };
     }
+  }
+  if (best.text !== null) {
+    best.droppedIds = cands.filter((c) => c.window[pad] !== best.text).map((c) => c.id).sort();
   }
   return best;
 }

@@ -190,15 +190,56 @@ class Cl100kEncoder {
     const vocab = nextId;
     if (vocab >= base) { this.pairTable = null; return; }
     const table = new Map<number, number>();
+    type TrieNode = { next: Map<number, number>; id: number };
+    const buildTrie = (reverse: boolean): TrieNode[] => {
+      const nodes: TrieNode[] = [{ next: new Map<number, number>(), id: -1 }];
+      for (const [key, id] of idOf) {
+        if (!key.length) continue;
+        let cur = 0;
+        for (let i = 0; i < key.length; i += 1) {
+          const code = key.charCodeAt(reverse ? key.length - 1 - i : i);
+          let nxt = nodes[cur]!.next.get(code);
+          if (nxt === undefined) {
+            nxt = nodes.length;
+            nodes.push({ next: new Map<number, number>(), id: -1 });
+            nodes[cur]!.next.set(code, nxt);
+          }
+          cur = nxt;
+        }
+        nodes[cur]!.id = id;
+      }
+      return nodes;
+    };
+    const fwd = buildTrie(false);
+    const rev = buildTrie(true);
     for (const [key, rank] of this.rank) {
       if (key.length < 2 || rank >= base) continue;
       const mergedId = idOf.get(key);
       if (mergedId === undefined) continue;
       const packed = rank * base + mergedId;
-      for (let split = 1; split < key.length; split += 1) {
-        const left = idOf.get(key.slice(0, split));
-        const right = idOf.get(key.slice(split));
-        if (left === undefined || right === undefined) continue;
+      const len = key.length;
+      const leftIds = new Int32Array(len);
+      leftIds.fill(-1);
+      let node = 0;
+      for (let i = 0; i < len - 1; i += 1) {
+        const nxt = fwd[node]!.next.get(key.charCodeAt(i));
+        if (nxt === undefined) break;
+        node = nxt;
+        leftIds[i] = fwd[node]!.id;
+      }
+      const rightIds = new Int32Array(len + 1);
+      rightIds.fill(-1);
+      let rnode = 0;
+      for (let i = len - 1; i >= 1; i -= 1) {
+        const nxt = rev[rnode]!.next.get(key.charCodeAt(i));
+        if (nxt === undefined) break;
+        rnode = nxt;
+        rightIds[i] = rev[rnode]!.id;
+      }
+      for (let split = 1; split < len; split += 1) {
+        const left = leftIds[split - 1]!;
+        const right = rightIds[split]!;
+        if (left < 0 || right < 0) continue;
         const pairKey = left * vocab + right;
         // First rank wins if a duplicate split maps to the same pair; this is
         // the tiktoken table invariant (keys are unique byte sequences).

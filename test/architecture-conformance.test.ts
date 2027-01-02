@@ -80,12 +80,15 @@ test('CalcShape and BehaviorState are discriminated unions with explicit kinds',
 });
 
 test('feedback recovery gates run in declared order from a classified state', () => {
-  assert.deepEqual([...FEEDBACK_GATES], ['canRead', 'attempted']);
+  assert.deepEqual([...FEEDBACK_GATES], ['attempted', 'canRead', 'canAsk']);
   const classified = { reason: 'not_found', action: 'reread' as const, rationale: 'read it', count: null, suggestedPath: null, tried: false };
   const blocked = transitionRecovery(classified, { canRead: false });
   assert.equal(blocked.phase, 'blocked');
   assert.equal(blocked.action, 'none');
   assert.equal(blocked.blockedBy, 'canRead');
+  const unknownCapability = transitionRecovery(classified, {});
+  assert.equal(unknownCapability.phase, 'blocked');
+  assert.equal(unknownCapability.blockedBy, 'canRead');
   const retried = transitionRecovery(classified, { canRead: true, attempted: true });
   assert.equal(retried.phase, 'blocked');
   assert.equal(retried.tried, true);

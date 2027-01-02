@@ -11,6 +11,7 @@ import {
   type LearningEntry,
 } from './learn-store.js';
 import { fileDigest, normalizeRepoPath, pathHashFor } from './profiles.js';
+import { ledgerViewFor, viewEntries } from './ledger-view.js';
 import { readMetrics } from './metrics.js';
 import { betaEstimate, formatRational, compareRationals, rat } from './stats.js';
 import { gittinsIndex, gittinsIntervalsOverlap } from './gittins.js';
@@ -180,11 +181,13 @@ export function rankedRepairStrategies(
     else { c.bad += 1; c.wBad += weight; }
     counts.set(action, c);
   };
+  const view = root ? ledgerViewFor(root, opts, now) : null;
+  const readOpts: Opts = view ? { ...opts, ledgerView: view } : opts;
   let entries: LearningEntry[] = [];
   let learningError: string | undefined;
   if (root) {
     try {
-      entries = foldLearning(readLearning(root, opts), now)
+      entries = viewEntries(view!, now, 'case')
         .filter((e) => e.collection === 'case' && e.status === 'active');
     } catch (err) {
       entries = [];
@@ -202,7 +205,7 @@ export function rankedRepairStrategies(
   }
   if (root) {
     try {
-      for (const row of readMetrics(root, opts)) {
+      for (const row of readMetrics(root, readOpts)) {
         if (row.name !== 'tool_verdict') continue;
         const tags = row.tags || {};
         if (String(tags.kind ?? '') !== String(failure.kind ?? '')) continue;
@@ -256,7 +259,7 @@ export function rankedRepairStrategies(
   ));
   const topExpert = expert.rows[0]?.expert;
   const ruleContext = { ...(failure.context || {}), kind: failure.kind, reason: failure.reason };
-  const ruleEval = evaluateStrategyRules(root, ruleContext, opts, now);
+  const ruleEval = evaluateStrategyRules(root, ruleContext, readOpts, now);
   const preferredRule = ruleEval.preferred;
   for (const row of rows) {
     row.eWeight = expert.weights[row.action] ?? rat(0n, 1n);
@@ -273,7 +276,7 @@ export function rankedRepairStrategies(
       row.strategyRuleChosen = true;
     }
   }
-  const behaviorState = root ? loadBehavior(root, opts, now) : null;
+  const behaviorState = root ? loadBehavior(root, readOpts, now) : null;
   const behaviorContext = `${failure.kind}:${failure.reason}`;
   const behaviorActive = !!behaviorState && behaviorState.ok && behaviorState.loaded;
   const behaviorChoice = behaviorActive && behaviorState

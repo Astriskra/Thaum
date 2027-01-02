@@ -97,9 +97,12 @@ export function lnBounds(x: Rational, terms = DEFAULT_TERMS): RationalBounds {
   const ln2Lo = LN2.lo;
   const ln2Hi = LN2.hi;
   const eR = rat(e, 1n);
-  const lo = addR(mulR(eR, ln2Lo), lnM.lo);
-  const hi = addR(mulR(eR, ln2Hi), lnM.hi);
-  return cachePut(LN_CACHE, memoKey, cmpR(lo, hi) <= 0 ? { lo, hi } : { lo: hi, hi: lo });
+  // Interval multiplication: a negative e swaps the ln(2) bracket endpoints.
+  const eLo = e >= 0n ? mulR(eR, ln2Lo) : mulR(eR, ln2Hi);
+  const eHi = e >= 0n ? mulR(eR, ln2Hi) : mulR(eR, ln2Lo);
+  const lo = addR(eLo, lnM.lo);
+  const hi = addR(eHi, lnM.hi);
+  return cachePut(LN_CACHE, memoKey, { lo, hi });
 }
 
 /** Rational enclosure of log2(x) for x > 0. */

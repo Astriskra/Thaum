@@ -55,11 +55,19 @@ export function parseDecimalString(text: string): Rational | null {
   return rat(num, den);
 }
 
+const PROB_VALUE_CACHE = new WeakMap<object, Rational>();
+const PROB_STRING_CACHE = new Map<string, Rational>();
+const PROB_STRING_CACHE_LIMIT = 4096;
+
 export function parseProb(value: ProbInput): Rational | null {
   if (value && typeof value === 'object' && typeof (value as Rational).num === 'bigint') {
+    const cached = PROB_VALUE_CACHE.get(value as object);
+    if (cached) return cached;
     const r = value as Rational;
     if (r.den <= 0n || r.num < 0n) return null;
-    return rat(r.num, r.den);
+    const out = rat(r.num, r.den);
+    PROB_VALUE_CACHE.set(value as object, out);
+    return out;
   }
   if (typeof value === 'number') {
     if (!Number.isFinite(value) || value < 0) return null;
@@ -67,15 +75,25 @@ export function parseProb(value: ProbInput): Rational | null {
   }
   if (typeof value === 'string') {
     const text = value.trim();
+    const cached = PROB_STRING_CACHE.get(text);
+    if (cached) return cached;
     const m = /^(\d+)\s*\/\s*(\d+)$/.exec(text);
+    let out: Rational | null = null;
     if (m) {
       const num = BigInt(m[1]);
       const den = BigInt(m[2]);
-      if (den <= 0n) return null;
-      return rat(num, den);
+      if (den > 0n) out = rat(num, den);
+    } else {
+      out = parseDecimalString(text);
     }
-    const dec = parseDecimalString(text);
-    if (dec) return dec;
+    if (out) {
+      if (PROB_STRING_CACHE.size >= PROB_STRING_CACHE_LIMIT) {
+        const oldest = PROB_STRING_CACHE.keys().next().value;
+        if (oldest !== undefined) PROB_STRING_CACHE.delete(oldest);
+      }
+      PROB_STRING_CACHE.set(text, out);
+    }
+    return out;
   }
   return null;
 }
@@ -136,19 +154,69 @@ export function validateModel(model: BayesModel): ValidationResult {
   return { ok: true };
 }
 
-interface InternalFactor {
-  scope: string[];
-  table: Map<string, Rational>;
+interface FactorSpace {
+  domains: Map<string, readonly string[]>;
+  valueIndex: Map<string, Map<string, number>>;
 }
 
-function toInternal(f: Factor): InternalFactor {
-  const table = new Map<string, Rational>();
-  for (const [k, v] of Object.entries(f.table)) table.set(k, parseProb(v)!);
-  return { scope: [...f.scope], table };
+/** Dense mixed-radix factor table over its complete scope domains. */
+interface InternalFactor {
+  scope: string[];
+  radices: number[];
+  /** stride[i] = product of radices after i (row-major, last variable fastest). */
+  strides: number[];
+  table: Rational[];
+  space: FactorSpace;
+}
+
+function buildSpace(domains: Map<string, readonly string[]>): FactorSpace {
+  const valueIndex = new Map<string, Map<string, number>>();
+  for (const [name, values] of domains) {
+    const index = new Map<string, number>();
+    values.forEach((value, i) => index.set(value, i));
+    valueIndex.set(name, index);
+  }
+  return { domains, valueIndex };
+}
+
+function layoutFor(scope: readonly string[], space: FactorSpace): { radices: number[]; strides: number[]; size: number } {
+  const radices = scope.map((s) => space.domains.get(s)!.length);
+  const strides = new Array<number>(scope.length);
+  let size = 1;
+  for (let i = scope.length - 1; i >= 0; i -= 1) {
+    strides[i] = size;
+    size *= radices[i]!;
+  }
+  return { radices, strides, size };
+}
+
+const ZERO_PROB = rat(0n, 1n);
+const ONE_PROB = rat(1n, 1n);
+
+function scalarFactor(space: FactorSpace, value: Rational = ONE_PROB): InternalFactor {
+  return { scope: [], radices: [], strides: [], table: [value], space };
+}
+
+function toInternal(f: Factor, space: FactorSpace): InternalFactor {
+  const scope = [...f.scope];
+  const { radices, strides, size } = layoutFor(scope, space);
+  const table = new Array<Rational>(size).fill(ZERO_PROB);
+  for (const [k, v] of Object.entries(f.table)) {
+    let idx = 0;
+    if (scope.length) {
+      const parts = k ? k.split(ASSIGN_SEP) : [];
+      for (let i = 0; i < scope.length; i += 1) {
+        const vi = space.valueIndex.get(scope[i]!)!.get(parts[i] ?? '')!;
+        idx += vi * strides[i]!;
+      }
+    }
+    table[idx] = parseProb(v)!;
+  }
+  return { scope, radices, strides, table, space };
 }
 
 type CompiledModelResult =
-  | { ok: true; domains: Map<string, readonly string[]>; factors: InternalFactor[] }
+  | { ok: true; domains: Map<string, readonly string[]>; space: FactorSpace; factors: InternalFactor[] }
   | { ok: false; reason: string };
 
 const compiledModelCache = new WeakMap<BayesModel, CompiledModelResult>();
@@ -165,113 +233,151 @@ function compileModel(model: BayesModel): CompiledModelResult {
     if (model && typeof model === 'object') compiledModelCache.set(model, result);
     return result;
   }
+  const domains = variableMap(model.variables);
+  const space = buildSpace(domains);
   const result: CompiledModelResult = {
     ok: true,
-    domains: variableMap(model.variables),
-    factors: model.factors.map(toInternal),
+    domains,
+    space,
+    factors: model.factors.map((f) => toInternal(f, space)),
   };
   compiledModelCache.set(model, result);
   return result;
 }
 
-function fromInternal(f: InternalFactor): Record<string, string> {
+function valueIndexAt(f: InternalFactor, position: number, idx: number): number {
+  return Math.floor(idx / f.strides[position]!) % f.radices[position]!;
+}
+
+function assignmentOf(f: InternalFactor, idx: number): Record<string, string> {
   const out: Record<string, string> = {};
-  const sorted = [...f.table.keys()].sort();
-  for (const k of sorted) {
-    const v = f.table.get(k)!;
-    out[k] = `${v.num}/${v.den}`;
+  for (let i = 0; i < f.scope.length; i += 1) {
+    const values = f.space.domains.get(f.scope[i]!)!;
+    out[f.scope[i]!] = values[valueIndexAt(f, i, idx)]!;
   }
   return out;
 }
 
-function assignments(scope: readonly string[], domains: Map<string, readonly string[]>): string[][] {
-  let out: string[][] = [[]];
-  for (const name of scope) {
-    const values = domains.get(name)!;
-    const next: string[][] = [];
-    for (const prefix of out) for (const v of values) next.push([...prefix, v]);
-    out = next;
+function assignmentKeyAt(f: InternalFactor, idx: number): string {
+  const parts: string[] = new Array(f.scope.length);
+  for (let i = 0; i < f.scope.length; i += 1) {
+    const values = f.space.domains.get(f.scope[i]!)!;
+    parts[i] = values[valueIndexAt(f, i, idx)]!;
   }
+  return keyOf(parts);
+}
+
+function fromInternal(f: InternalFactor): Record<string, string> {
+  const rows: Array<{ key: string; v: Rational }> = new Array(f.table.length);
+  for (let idx = 0; idx < f.table.length; idx += 1) {
+    rows[idx] = { key: assignmentKeyAt(f, idx), v: f.table[idx]! };
+  }
+  rows.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const out: Record<string, string> = {};
+  for (const { key, v } of rows) out[key] = `${v.num}/${v.den}`;
   return out;
 }
 
-function restrict(f: InternalFactor, evidence: Readonly<Record<string, string>>, domains: Map<string, readonly string[]>): InternalFactor {
+function restrict(f: InternalFactor, evidence: Readonly<Record<string, string>>): InternalFactor {
+  const keptPositions: number[] = [];
   const kept: string[] = [];
-  for (const s of f.scope) if (!(s in evidence)) kept.push(s);
-  if (kept.length === f.scope.length) return f;
-  const table = new Map<string, Rational>();
-  for (const assign of assignments(kept, domains)) {
-    const full: string[] = [];
-    let ai = 0;
-    for (const s of f.scope) full.push(s in evidence ? evidence[s]! : assign[ai++]!);
-    const v = f.table.get(keyOf(full));
-    if (v !== undefined) table.set(keyOf(assign), v);
+  let fixedOffset = 0;
+  for (let i = 0; i < f.scope.length; i += 1) {
+    const s = f.scope[i]!;
+    if (s in evidence) {
+      const vi = f.space.valueIndex.get(s)?.get(evidence[s]!);
+      if (vi === undefined) throw new Error(`evidence value ${evidence[s]} is not in domain of ${s}`);
+      fixedOffset += vi * f.strides[i]!;
+    } else {
+      keptPositions.push(i);
+      kept.push(s);
+    }
   }
-  return { scope: kept, table };
-}
-
-function partsOf(key: string, n: number): string[] {
-  return n === 0 ? [] : key ? key.split(ASSIGN_SEP) : [];
+  if (kept.length === f.scope.length) return f;
+  const layout = layoutFor(kept, f.space);
+  const table = new Array<Rational>(layout.size);
+  for (let outIdx = 0; outIdx < layout.size; outIdx += 1) {
+    let full = fixedOffset;
+    let rem = outIdx;
+    for (let j = 0; j < keptPositions.length; j += 1) {
+      const stride = layout.strides[j]!;
+      const q = Math.floor(rem / stride);
+      rem -= q * stride;
+      full += q * f.strides[keptPositions[j]!]!;
+    }
+    table[outIdx] = f.table[full]!;
+  }
+  return { scope: kept, radices: layout.radices, strides: layout.strides, table, space: f.space };
 }
 
 function multiply(a: InternalFactor, b: InternalFactor): InternalFactor {
+  if (a.scope.length === 0) {
+    const scalar = a.table[0]!;
+    if (scalar.num === 1n && scalar.den === 1n) return b;
+    if (b.scope.length === 0) return scalarFactor(a.space, mulR(scalar, b.table[0]!));
+    return {
+      scope: b.scope, radices: b.radices, strides: b.strides,
+      table: b.table.map((v) => mulR(scalar, v)), space: b.space,
+    };
+  }
+  if (b.scope.length === 0) {
+    const scalar = b.table[0]!;
+    if (scalar.num === 1n && scalar.den === 1n) return a;
+    return {
+      scope: a.scope, radices: a.radices, strides: a.strides,
+      table: a.table.map((v) => mulR(scalar, v)), space: a.space,
+    };
+  }
   const scope = [...a.scope];
   for (const s of b.scope) if (!scope.includes(s)) scope.push(s);
-  const shared = a.scope.filter((s) => b.scope.includes(s));
-  const table = new Map<string, Rational>();
-  const at = new Map<string, number>();
-  scope.forEach((s, i) => at.set(s, i));
-  const put = (merged: readonly string[], v: Rational): void => {
-    const k = keyOf(merged);
-    if (table.has(k)) throw new Error(`factor product produced duplicate assignment key ${JSON.stringify(k)}`);
-    table.set(k, v);
-  };
-  const merge = (aParts: string[], bParts: string[], va: Rational, vb: Rational): void => {
-    const merged: string[] = new Array(scope.length);
-    a.scope.forEach((s, i) => { merged[at.get(s)!] = aParts[i]!; });
-    b.scope.forEach((s, i) => { merged[at.get(s)!] = bParts[i]!; });
-    put(merged, mulR(va, vb));
-  };
-  if (!shared.length) {
-    for (const [ka, va] of a.table) {
-      const aParts = partsOf(ka, a.scope.length);
-      for (const [kb, vb] of b.table) {
-        merge(aParts, partsOf(kb, b.scope.length), va, vb);
-      }
+  const layout = layoutFor(scope, a.space);
+  const aContrib = scope.map((s) => {
+    const pos = a.scope.indexOf(s);
+    return pos < 0 ? 0 : a.strides[pos]!;
+  });
+  const bContrib = scope.map((s) => {
+    const pos = b.scope.indexOf(s);
+    return pos < 0 ? 0 : b.strides[pos]!;
+  });
+  const table = new Array<Rational>(layout.size);
+  for (let outIdx = 0; outIdx < layout.size; outIdx += 1) {
+    let rem = outIdx;
+    let ia = 0;
+    let ib = 0;
+    for (let j = 0; j < scope.length; j += 1) {
+      const stride = layout.strides[j]!;
+      const q = Math.floor(rem / stride);
+      rem -= q * stride;
+      ia += q * aContrib[j]!;
+      ib += q * bContrib[j]!;
     }
-    return { scope, table };
+    table[outIdx] = mulR(a.table[ia]!, b.table[ib]!);
   }
-  const bPos = shared.map((s) => b.scope.indexOf(s));
-  const aPos = shared.map((s) => a.scope.indexOf(s));
-  const index = new Map<string, Array<{ parts: string[]; v: Rational }>>();
-  for (const [kb, vb] of b.table) {
-    const bParts = partsOf(kb, b.scope.length);
-    const k = keyOf(bPos.map((p) => bParts[p]!));
-    const bucket = index.get(k);
-    if (bucket) bucket.push({ parts: bParts, v: vb });
-    else index.set(k, [{ parts: bParts, v: vb }]);
-  }
-  for (const [ka, va] of a.table) {
-    const aParts = partsOf(ka, a.scope.length);
-    const bucket = index.get(keyOf(aPos.map((p) => aParts[p]!)));
-    if (!bucket) continue;
-    for (const { parts, v } of bucket) merge(aParts, parts, va, v);
-  }
-  return { scope, table };
+  return { scope, radices: layout.radices, strides: layout.strides, table, space: a.space };
 }
 
 function sumOut(f: InternalFactor, variable: string): InternalFactor {
   if (!f.scope.includes(variable)) return f;
   const idx = f.scope.indexOf(variable);
   const scope = f.scope.filter((_, i) => i !== idx);
-  const table = new Map<string, Rational>();
-  for (const [k, v] of f.table) {
-    const parts = k ? k.split(ASSIGN_SEP) : [];
-    parts.splice(idx, 1);
-    const nk = keyOf(parts);
-    table.set(nk, addR(table.get(nk) ?? rat(0n, 1n), v));
+  const layout = layoutFor(scope, f.space);
+  const stride = f.strides[idx]!;
+  const radix = f.radices[idx]!;
+  const block = stride * radix;
+  // Sparse over output indices (a smaller factor) filled with zero when some
+  // output assignments have no source entries; usually dense after first add.
+  const table = new Array<Rational>(layout.size);
+  const filled = new Uint8Array(layout.size);
+  for (let fullIdx = 0; fullIdx < f.table.length; fullIdx += 1) {
+    const high = Math.floor(fullIdx / block);
+    const low = fullIdx % stride;
+    const outIdx = high * stride + low;
+    if (filled[outIdx]) table[outIdx] = addR(table[outIdx]!, f.table[fullIdx]!);
+    else { table[outIdx] = f.table[fullIdx]!; filled[outIdx] = 1; }
   }
-  return { scope, table };
+  // A restricted factor can have a domain branch with no support; treat it as zero.
+  for (let i = 0; i < table.length; i += 1) if (!filled[i]) table[i] = ZERO_PROB;
+  return { scope, radices: layout.radices, strides: layout.strides, table, space: f.space };
 }
 
 export interface EliminationPlan {
@@ -291,6 +397,8 @@ export interface InferenceOptions {
   budget?: bigint;
   /** Alias for budget. */
   eliminationBudget?: bigint;
+  /** Optional ADD node budget, separate from the entry budget. */
+  nodeBudget?: bigint;
   /** Use exact ADD-compressed factors (H2). */
   add?: boolean;
   /** Explicit representation choice; `add` is equivalent to add: true. */
@@ -343,6 +451,7 @@ function inferAdd(
   qValues: readonly string[],
   plan: EliminationPlan,
   budget: bigint,
+  nodeBudget: bigint = budget,
 ): InferenceResult {
   const planMeta = { width: plan.width, maxBucket: plan.maxBucket.toString() };
   const order = plan.order;
@@ -351,7 +460,7 @@ function inferAdd(
     `evidence: ${Object.keys(evidence).sort().map((k) => `${k}=${evidence[k]}`).join(', ') || '(none)'}`,
   ];
   try {
-    const manager = new AddManager(model.variables.map((v) => v.name), domains, { maxNodes: budget });
+    const manager = new AddManager(model.variables.map((v) => v.name), domains, { maxNodes: nodeBudget });
     let factors = model.factors.map((f) => buildAddFactor(manager, f, domains, evidence));
     for (const v of order) {
       if (v === query) continue;
@@ -411,10 +520,10 @@ function inferAdd(
     };
   } catch (err) {
     if (err instanceof AddBudgetError) {
-      const estimateBytes = budget * 64n;
+      const estimateBytes = nodeBudget * 64n;
       return {
         ok: false,
-        reason: `bounded exact ADD inference refused: node budget ${budget} exceeded (estimated at least ${estimateBytes} bytes at ~64 bytes/node)`,
+        reason: `bounded exact ADD inference refused: node budget ${nodeBudget} exceeded (estimated at least ${estimateBytes} bytes at ~64 bytes/node)`,
         order,
         evidence,
         ...planMeta,
@@ -548,8 +657,9 @@ export function infer(
   const plan = eliminationPlan(model, evidence, { keep: new Set([query]) });
   const planMeta = { width: plan.width, maxBucket: plan.maxBucket.toString() };
   const budget = inferenceBudget(opts);
+  const nodeBudget = typeof opts?.nodeBudget === 'bigint' && opts.nodeBudget > 0n ? opts.nodeBudget : budget;
   if (useAddCompression(opts)) {
-    return inferAdd(model, query, evidence, domains, qValues, plan, budget);
+    return inferAdd(model, query, evidence, domains, qValues, plan, budget, nodeBudget);
   }
   const queryInFactor = model.factors.some((f) => f.scope.includes(query));
   const finalBucket = queryInFactor ? BigInt(qValues.length) : 1n;
@@ -570,43 +680,42 @@ export function infer(
       ],
     };
   }
-  let factors = compiled.factors.map((f) => restrict(f, evidence, domains));
+  let factors = compiled.factors.map((f) => restrict(f, evidence));
   const order = plan.order;
   const steps: string[] = [`evidence: ${Object.keys(evidence).sort().map((k) => `${k}=${evidence[k]}`).join(', ') || '(none)'}`];
   for (const v of order) {
     if (v === query) continue;
     const incident = factors.filter((f) => f.scope.includes(v));
     if (!incident.length) continue;
-    let combined: InternalFactor = { scope: [], table: new Map([['', rat(1n, 1n)]]) };
+    let combined: InternalFactor = scalarFactor(compiled.space);
     for (const f of incident) combined = multiply(combined, f);
     const summed = sumOut(combined, v);
     steps.push(`eliminate ${v}: multiply ${incident.length} factor${incident.length === 1 ? '' : 's'} (${incident.map((f) => `[${f.scope.join(',')}]`).join(' ')}), sum out`);
     factors = factors.filter((f) => !f.scope.includes(v));
     factors.push(summed);
   }
-  let marginal: InternalFactor = { scope: [], table: new Map([['', rat(1n, 1n)]]) };
+  let marginal: InternalFactor = scalarFactor(compiled.space);
   for (const f of factors) marginal = multiply(marginal, f);
   // After eliminating all non-query vars, marginal scope should be just query (or empty when no factor).
   let partition = rat(0n, 1n);
   const raw = new Map<string, Rational>();
   let uniformPrior = false;
-  for (const qv of qValues) {
-    let value = rat(0n, 1n);
-    if (marginal.scope.length === 0) {
-      // No dependence on query: the query appears in no factor, so this is an
-      // explicit uniform-prior choice, not a derived posterior.
-      uniformPrior = true;
-      value = marginal.table.get('') ?? rat(0n, 1n);
-    } else {
-      for (const [k, v] of marginal.table) {
-        const parts = k ? k.split(ASSIGN_SEP) : [];
-        const idx = marginal.scope.indexOf(query);
-        if (idx < 0 || parts[idx] === qv) value = addR(value, v);
-      }
+  if (marginal.scope.length === 0) {
+    uniformPrior = true;
+    const base = marginal.table[0] ?? ZERO_PROB;
+    for (const qv of qValues) raw.set(qv, base);
+  } else {
+    const queryIdx = marginal.scope.indexOf(query);
+    const qSet = new Set(qValues);
+    for (let idx = 0; idx < marginal.table.length; idx += 1) {
+      const valueKey = queryIdx < 0
+        ? qValues[0]!
+        : domains.get(query)![valueIndexAt(marginal, queryIdx, idx)]!;
+      if (!qSet.has(valueKey)) continue;
+      raw.set(valueKey, addR(raw.get(valueKey) ?? ZERO_PROB, marginal.table[idx]!));
     }
-    raw.set(qv, value);
-    partition = addR(partition, value);
   }
+  for (const qv of qValues) partition = addR(partition, raw.get(qv) ?? rat(0n, 1n));
   if (partition.num <= 0n) {
     return { ok: false, reason: `evidence has zero probability (partition=0)`, order, evidence, explanation: steps };
   }
@@ -692,9 +801,7 @@ export function inferJoint(
   const planMeta = { width: plan.width, maxBucket: plan.maxBucket.toString() };
   const budget = inferenceBudget(opts);
   let finalBucket = 1n;
-  for (const q of qs) {
-    if (model.factors.some((f) => f.scope.includes(q))) finalBucket *= BigInt(domains.get(q)!.length);
-  }
+  for (const q of qs) finalBucket *= BigInt(domains.get(q)!.length);
   const neededBucket = plan.maxBucket > finalBucket ? plan.maxBucket : finalBucket;
   if (neededBucket > budget) {
     const estimateBytes = neededBucket * 64n;
@@ -706,32 +813,41 @@ export function inferJoint(
       ...planMeta,
     };
   }
-  let factors = compiledJoint.factors.map((f) => restrict(f, evidence, domains));
+  let factors = compiledJoint.factors.map((f) => restrict(f, evidence));
   const order = plan.order.filter((v) => !qs.includes(v));
   for (const v of order) {
     const incident = factors.filter((f) => f.scope.includes(v));
     if (!incident.length) continue;
-    let combined: InternalFactor = { scope: [], table: new Map([['', rat(1n, 1n)]]) };
+    let combined: InternalFactor = scalarFactor(compiledJoint.space);
     for (const f of incident) combined = multiply(combined, f);
     const summed = sumOut(combined, v);
     factors = factors.filter((f) => !f.scope.includes(v));
     factors.push(summed);
   }
-  let joint: InternalFactor = { scope: [], table: new Map([['', rat(1n, 1n)]]) };
+  let joint: InternalFactor = scalarFactor(compiledJoint.space);
   for (const f of factors) joint = multiply(joint, f);
   // Align joint scope with requested query order.
   const entries: Array<{ assignment: Record<string, string>; p: Rational }> = [];
   let partition = rat(0n, 1n);
-  for (const [k, v] of joint.table) {
-    const parts = k ? k.split(ASSIGN_SEP) : [];
-    const assignment: Record<string, string> = {};
-    for (let i = 0; i < joint.scope.length; i += 1) assignment[joint.scope[i]!] = parts[i]!;
-    // Fill missing query vars uniformly? Missing variable means factor had no dependency;
-    // enumerate later below if needed.
-    entries.push({ assignment, p: v });
+  for (let idx = 0; idx < joint.table.length; idx += 1) {
+    const v = joint.table[idx]!;
+    entries.push({ assignment: assignmentOf(joint, idx), p: v });
     partition = addR(partition, v);
   }
   if (partition.num <= 0n) return { ok: false, reason: 'evidence has zero probability (partition=0)', order };
+  let expansionFactor = 1n;
+  for (const q of qs) if (!joint.scope.includes(q)) expansionFactor *= BigInt(domains.get(q)!.length);
+  const materializedSize = BigInt(entries.length) * expansionFactor;
+  if (materializedSize > budget) {
+    const estimateBytes = materializedSize * 64n;
+    return {
+      ok: false,
+      reason: `bounded exact inference refused: expanding factor-less query variables builds ${materializedSize} joint assignments (budget ${budget}; estimated at least ${estimateBytes} bytes at ~64 bytes/entry)`,
+      queryVars: qs,
+      order: plan.order,
+      ...planMeta,
+    };
+  }
   // Expand query vars absent from joint scope with uniform weight? A variable with no
   // factors has flat likelihood 1 per value; expand cleanly.
   let expanded: Array<{ assignment: Record<string, string>; p: Rational }> = entries;
@@ -739,6 +855,15 @@ export function inferJoint(
     if (joint.scope.includes(q)) continue;
     const vals = domains.get(q)!;
     expanded = expanded.flatMap((e) => vals.map((val) => ({ assignment: { ...e.assignment, [q]: val }, p: e.p })));
+  }
+  if (BigInt(expanded.length) > budget) {
+    return {
+      ok: false,
+      reason: `bounded exact inference refused: expanded joint has ${expanded.length} assignments (budget ${budget})`,
+      queryVars: qs,
+      order: plan.order,
+      ...planMeta,
+    };
   }
   // Normalize expanded partition (missing-uniform variables multiply partition).
   let total = rat(0n, 1n);

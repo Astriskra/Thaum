@@ -44,6 +44,11 @@ export function jointFromCounts(
   vars: readonly string[],
 ): { ok: true; joint: JointTable } | { ok: false; reason: string } {
   if (!rows.length) return { ok: false, reason: 'no rows' };
+  let cells = 1;
+  for (const v of vars) {
+    cells *= domains[v]?.length ?? 0;
+    if (cells > 65536) return { ok: false, reason: `the joint over ${vars.length} variable${vars.length === 1 ? '' : 's'} has more than 65536 cells` };
+  }
   const counts = new Map<string, bigint>();
   for (const row of rows) {
     const key = vars.map((v) => row[v] ?? '').join(EQ_SEP);
@@ -84,6 +89,7 @@ function denseJoint(joint: JointTable): DenseJoint {
   const vars = joint.vars;
   const sizes = vars.map((name) => joint.domains[name]?.length ?? 0);
   const cellCount = sizes.reduce((p, n) => p * n, 1);
+  if (!Number.isFinite(cellCount) || cellCount > 65536) throw new RangeError('joint has more than 65536 cells');
   const strides = new Array<number>(vars.length);
   let stride = 1;
   for (let i = vars.length - 1; i >= 0; i -= 1) {

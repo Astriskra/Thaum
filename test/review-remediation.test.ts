@@ -86,10 +86,8 @@ test('theta sketch merge fails closed across seeds and uses retained hashes for 
   assert.equal(mixed!.hashes.length <= 32, true);
   const est = estimateThetaSketch(mixed!);
   assert.equal(est.effectiveK, Math.max(1, mixed!.hashes.length));
-  if (mixed!.hashes.length <= 32) {
-    // set.size <= kk means exact (no eviction occurred).
-    assert.equal(est.exact, true);
-  }
+  // A full input's evicted tail is information: merging must never report exact.
+  assert.equal(est.exact, false);
 });
 
 test('behavior compound predictions deduplicate CS and zero-trial prediction matches predict', () => {

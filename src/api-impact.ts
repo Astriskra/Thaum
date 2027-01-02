@@ -537,39 +537,45 @@ function callSiteImpactRanking(
     out.add(to);
   }
   const result = new Map<CallSiteHit, { score: number; transitive: number; centrality: number; reason: string; probability: Rational; probabilityReason: string }>();
+  const ancestorCache = new Map<string, { seen: Map<string, number>; transitive: number; centrality: number; outDegree: number; oddProduct: bigint; shift: number; ancestors: number }>();
   for (const hit of hits) {
     const key = hit.callerId || `module:${hit.file}`;
-    const seen = new Map<string, number>([[key, 0]]);
-    const queue: Array<{ id: string; depth: number }> = [{ id: key, depth: 0 }];
-    let head = 0;
-    let transitive = 0;
-    while (head < queue.length && transitive < 200) {
-      const cur = queue[head++]!;
-      if (cur.depth >= 6) continue;
-      for (const parent of incoming.get(cur.id) ?? []) {
-        if (seen.has(parent)) continue;
-        seen.set(parent, cur.depth + 1);
-        transitive += 1;
-        queue.push({ id: parent, depth: cur.depth + 1 });
+    let cachedAncestors = ancestorCache.get(key);
+    if (!cachedAncestors) {
+      const seen = new Map<string, number>([[key, 0]]);
+      const queue: Array<{ id: string; depth: number }> = [{ id: key, depth: 0 }];
+      let head = 0;
+      let transitive = 0;
+      while (head < queue.length && transitive < 200) {
+        const cur = queue[head++]!;
+        if (cur.depth >= 6) continue;
+        for (const parent of incoming.get(cur.id) ?? []) {
+          if (seen.has(parent)) continue;
+          seen.set(parent, cur.depth + 1);
+          transitive += 1;
+          queue.push({ id: parent, depth: cur.depth + 1 });
+        }
       }
+      let oddProduct = 1n;
+      let shift = 0;
+      let ancestors = 0;
+      for (const [id, depth] of seen) {
+        if (id === key || depth <= 0) continue;
+        ancestors += 1;
+        const d = Math.min(depth, 16);
+        oddProduct *= (1n << BigInt(d)) - 1n;
+        shift += d;
+      }
+      cachedAncestors = {
+        seen, transitive,
+        centrality: incoming.get(key)?.size ?? 0,
+        outDegree: outgoing.get(key)?.size ?? 0,
+        oddProduct, shift, ancestors,
+      };
+      ancestorCache.set(key, cachedAncestors);
     }
-    const centrality = incoming.get(key)?.size ?? 0;
-    const outDegree = outgoing.get(key)?.size ?? 0;
+    const { transitive, centrality, outDegree, oddProduct, shift, ancestors } = cachedAncestors;
     const score = transitive * 4 + centrality * 2 + outDegree + (hit.callerName ? 1 : 0);
-    // Noisy-or over unique ancestor callers: each depth-d ancestor transmits
-    // impact with probability (2^d-1)/2^d. The numerator of the product of
-    // survivals is always odd and denominator a power of two, so no per-term
-    // gcd is needed.
-    let oddProduct = 1n;
-    let shift = 0;
-    let ancestors = 0;
-    for (const [id, depth] of seen) {
-      if (id === key || depth <= 0) continue;
-      ancestors += 1;
-      const d = Math.min(depth, 16);
-      oddProduct *= (1n << BigInt(d)) - 1n;
-      shift += d;
-    }
     const survive = shift === 0 ? rat(1n, 1n) : rat(oddProduct, 1n << BigInt(shift));
     const transitiveProb = subR(rat(1n, 1n), survive);
     const combined = subR(rat(1n, 1n), mulR(subR(rat(1n, 1n), direct), subR(rat(1n, 1n), transitiveProb)));
@@ -745,6 +751,7 @@ export function analyzeApiImpact(ops: readonly Op[], opts: Opts = {}): ApiImpact
       else newOnlyByParent.set(pkey, [entry]);
     }
     for (const [oldKey, oldGroup] of oldOnly) {
+      if (created.has(ed.path)) continue;
       if (!CALLABLE_KINDS.has(oldGroup.kind) && oldGroup.kind !== 'class') continue;
       const pool = newOnlyByParent.get(`${oldGroup.kind}\u0000${oldGroup.parent ?? ''}`) ?? [];
       const renameCandidates = pool.filter(([newKey, g]) =>
@@ -763,6 +770,7 @@ export function analyzeApiImpact(ops: readonly Op[], opts: Opts = {}): ApiImpact
       }
     }
     for (const [oldKey, oldGroup] of oldOnly) {
+      if (created.has(ed.path)) continue;
       if (!CALLABLE_KINDS.has(oldGroup.kind) && oldGroup.kind !== 'class') continue;
       if (renamedOld.has(oldKey)) continue;
       pushChange({

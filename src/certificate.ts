@@ -243,13 +243,19 @@ function canonicalBody(cert: Omit<PatchCertificate, 'sha256'> | PatchCertificate
       newLines: h.newLines,
       oldSha: h.oldSha,
       newSha: h.newSha,
-      anchor: h.anchor ? [
-        h.anchor.tier, h.anchor.unique, h.anchor.pad, h.anchor.drift,
-        ...(h.anchor.probability ? [h.anchor.probability] : []),
-        ...(Number.isFinite(h.anchor.offset) || Number.isFinite(h.anchor.length)
-          ? [{ offset: h.anchor.offset ?? null, length: h.anchor.length ?? null }]
-          : []),
-      ] : null,
+      anchor: h.anchor ? (() => {
+        const s = h.anchor.state;
+        const tuple: Array<unknown> = [s.kind, s.tier];
+        if (s.kind === 'found') {
+          tuple.push(true, s.pad, s.drift, s.anchorSha ?? null, s.offset ?? null, s.length ?? null);
+        } else if (s.kind === 'ambiguous') {
+          tuple.push(null, null, null, null, null, null, s.candidates, s.reason);
+        } else {
+          tuple.push(null, null, null, null, null, null, s.reason);
+        }
+        if (h.anchor.probability) tuple.push(h.anchor.probability);
+        return tuple;
+      })() : null,
       ...(Array.isArray(h.evidence) ? {
         evidence: h.evidence.map((e) => [
           e.kind, e.id ?? null, e.digest ?? null, e.note ?? null,
@@ -327,6 +333,23 @@ export function verifyCertificate(cert: unknown): CertificateCheck {
     const bad = c.evidence.find((e) => !e || typeof e !== 'object' || typeof e.kind !== 'string' || !isModelFreeEvidence(e));
     if (bad) {
       return { ok: false, index, reason: `certificate contains model-dependent evidence (${String((bad as any)?.kind || 'unknown')}); a proof chain must be model-free` };
+    }
+  }
+  for (const h of c.hunks) {
+    if (h && typeof h === 'object' && h.anchor) {
+      const a = h.anchor as AnchorProof;
+      if (!a.state || typeof a.state !== 'object') {
+        return { ok: false, index, reason: 'anchor proof is missing its canonical state' };
+      }
+      if (a.state.kind === 'found' && a.unique !== true) {
+        return { ok: false, index, reason: 'found anchor state must agree with unique=true' };
+      }
+      if (a.state.kind !== 'found' && a.unique === true) {
+        return { ok: false, index, reason: 'non-found anchor state cannot claim unique=true' };
+      }
+      if (a.state.tier !== a.tier) {
+        return { ok: false, index, reason: 'anchor state tier disagrees with legacy tier' };
+      }
     }
   }
   for (const h of c.hunks) {

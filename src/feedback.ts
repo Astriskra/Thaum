@@ -262,7 +262,7 @@ export const SIGNAL_RULES: readonly SignalRule[] = [
 ];
 
 /** Ordered capability/attempt gates applied after signal classification. */
-export const FEEDBACK_GATES = ['canRead', 'attempted'] as const;
+export const FEEDBACK_GATES = ['attempted', 'canRead', 'canAsk'] as const;
 
 export type FeedbackGate = (typeof FEEDBACK_GATES)[number];
 
@@ -279,23 +279,9 @@ export interface RecoveryState {
   blockedBy?: FeedbackGate;
 }
 
-const ACTION_NEEDS_READ = new Set<RecoveryAction>(['reread', 'ask', 'replace-all', 'fix-path']);
+const ACTION_NEEDS_READ = new Set<RecoveryAction>(['reread', 'fix-path']);
 
 const FEEDBACK_GATE_STEPS: Record<FeedbackGate, (state: RecoveryState, ctx: FeedbackContext) => RecoveryState> = {
-  canRead: (state, ctx) => {
-    if (state.phase !== 'classified') return state;
-    if (ctx.canRead === false && ACTION_NEEDS_READ.has(state.action)) {
-      return {
-        ...state,
-        phase: 'blocked',
-        action: 'none',
-        tried: Boolean(ctx.attempted || state.tried),
-        blockedBy: 'canRead',
-        rationale: 'there is no read tool exposed by the harness, so I cannot re-read the file to repair this; re-send the change with more context or read the file yourself.',
-      };
-    }
-    return state;
-  },
   attempted: (state, ctx) => {
     if (state.phase !== 'classified') return state;
     if (ctx.attempted && state.action !== 'none' && state.action !== 'skip') {
@@ -312,6 +298,39 @@ const FEEDBACK_GATE_STEPS: Record<FeedbackGate, (state: RecoveryState, ctx: Feed
       };
     }
     return state;
+  },
+  canRead: (state, ctx) => {
+    if (state.phase !== 'classified') return state;
+    if (!ACTION_NEEDS_READ.has(state.action)) return state;
+    // Capability is tri-state: only an explicit true permits a read recovery.
+    if (ctx.canRead === true) return state;
+    const knownFalse = ctx.canRead === false;
+    return {
+      ...state,
+      phase: 'blocked',
+      action: 'none',
+      tried: Boolean(ctx.attempted || state.tried),
+      blockedBy: 'canRead',
+      rationale: knownFalse
+        ? 'there is no read tool exposed by the harness, so I cannot re-read the file to repair this; re-send the change with more context or read the file yourself.'
+        : 'the harness did not declare a usable read capability, so I will not claim a re-read recovery; re-send the change with more context or read the file yourself.',
+    };
+  },
+  canAsk: (state, ctx) => {
+    if (state.phase !== 'classified') return state;
+    if (state.action !== 'ask') return state;
+    if (ctx.canAsk === true) return state;
+    const knownFalse = ctx.canAsk === false;
+    return {
+      ...state,
+      phase: 'blocked',
+      action: 'none',
+      tried: Boolean(ctx.attempted || state.tried),
+      blockedBy: 'canAsk',
+      rationale: knownFalse
+        ? 'there is no ask tool available to put a choice to the user, so I cannot ask which occurrence to use; widen the context instead.'
+        : 'the harness did not declare an ask capability, so I cannot ask which occurrence to use; widen the context instead.',
+    };
   },
 };
 

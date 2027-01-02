@@ -29,7 +29,7 @@ function exactOccurrences(text: string, needle: string): number {
   if (!needle) return 0;
   let count = 0;
   let pos = 0;
-  while (pos <= text.length) {
+  while (pos <= text.length && count <= 1) {
     const at = text.indexOf(needle, pos);
     if (at < 0) break;
     count += 1;
@@ -39,8 +39,10 @@ function exactOccurrences(text: string, needle: string): number {
 }
 
 function uniqueOccurrenceCount(text: string, index: ReturnType<typeof indexOf>, needle: string): number {
+  const exact = exactOccurrences(text, needle);
+  if (exact > 1) return exact;
   return Math.max(
-    exactOccurrences(text, needle),
+    exact,
     locateIn(index, needle, { unify: false, fuzzy: false }).count,
   );
 }

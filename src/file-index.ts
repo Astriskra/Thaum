@@ -221,20 +221,12 @@ class IndexedFile implements FileIndex {
     const out: number[] = [];
     if (!needle) return out;
     const text = this.text;
-    let searched = 0;
-    let line = 0;
     let i = 0;
     while ((i = text.indexOf(needle, i)) !== -1) {
-      // Advance the line counter only over bytes not seen before: each hit is on
-      // a later line than the previous one, so the total scan stays linear.
-      while (searched < i) {
-        if (text.charCodeAt(searched) === 10) line += 1;
-        searched += 1;
-      }
+      const line = this.lineOf(i);
       out.push(line);
       if (out.length >= cap) break;
-      // Hits further along this line share the placement above; skip to the next
-      // line instead of rescanning the rest of this one.
+      // Additional hits on this line are the same placement; jump to the next line.
       const nl = text.indexOf('\n', i);
       if (nl === -1) break;
       i = nl + 1;
@@ -284,10 +276,47 @@ class IndexedFile implements FileIndex {
  * hunk on a file pays nothing for the first hunk's work.
  */
 export function indexOf(text: unknown): FileIndex {
-  return new IndexedFile(String(text ?? ''));
+  const s = String(text ?? '');
+  if (!s.length) return new IndexedFile(s);
+  const hit = INDEX_CACHE.get(s);
+  if (hit) {
+    INDEX_CACHE.delete(s);
+    INDEX_CACHE.set(s, hit);
+    return hit;
+  }
+  const built = new IndexedFile(s);
+  if (s.length <= INDEX_CACHE_MAX_CHARS) {
+    while (INDEX_CACHE.size >= INDEX_CACHE_LIMIT || INDEX_CACHE_CHARS + s.length > INDEX_CACHE_MAX_CHARS) {
+      const oldest = INDEX_CACHE.keys().next().value;
+      if (oldest === undefined) break;
+      INDEX_CACHE_CHARS -= oldest.length;
+      INDEX_CACHE.delete(oldest);
+    }
+    INDEX_CACHE.set(s, built);
+    INDEX_CACHE_CHARS += s.length;
+  }
+  return built;
 }
 
-function tierMatchStarts(tier: TierKeys, want: readonly string[]): number[] {
+const INDEX_CACHE_LIMIT = 16;
+const INDEX_CACHE_MAX_CHARS = 8 * 1024 * 1024;
+const INDEX_CACHE = new Map<string, IndexedFile>();
+let INDEX_CACHE_CHARS = 0;
+
+const DEFAULT_TOKEN_KEY_FN: KeyFn = (line: string) => tokenKey(line, null);
+const TOKEN_KEY_FNS = new WeakMap<object, KeyFn>();
+
+function tokenKeyFn(profile?: LangProfile | null): KeyFn {
+  if (!profile) return DEFAULT_TOKEN_KEY_FN;
+  let fn = TOKEN_KEY_FNS.get(profile);
+  if (!fn) {
+    fn = (line: string) => tokenKey(line, profile);
+    TOKEN_KEY_FNS.set(profile, fn);
+  }
+  return fn;
+}
+
+function tierMatchStarts(tier: TierKeys, want: readonly string[], cap = Infinity): number[] {
   const n = want.length;
   let anchor = -1;
   let anchorId = -1;
@@ -317,7 +346,10 @@ function tierMatchStarts(tier: TierKeys, want: readonly string[]): number[] {
     for (let j = 0; j < n; j += 1) {
       if (tier.keyIds[start + j] !== wantIds[j]) { ok = false; break; }
     }
-    if (ok) out.push(start);
+    if (ok) {
+      out.push(start);
+      if (out.length >= cap) break;
+    }
   }
   out.sort((a, b) => a - b);
   return out;
@@ -344,7 +376,7 @@ export function tierCount(
   if (!n || n > index.lines.length) return 0;
   const tier = index.tier(name, fn);
   const want = targetLines.map((l) => fn(l));
-  const starts = tierMatchStarts(tier, want);
+  const starts = tierMatchStarts(tier, want, cap);
   return Math.min(starts.length, cap);
 }
 
@@ -362,9 +394,7 @@ export function tokenIndicesOf(
   if (!n || n > index.lines.length) return [];
   // The profile decides how lines lex, so it is part of the tier's identity.
   const name = `token:${profile?.id ?? 'default'}`;
-  const fn: KeyFn = (line: string) => tokenKey(line, profile);
-  // `findTokenMatches` is the reference implementation; use it for the first
-  // build so the indexed path can never drift from it, then reuse the keys.
+  const fn = tokenKeyFn(profile);
   const tier = index.tier(name, fn);
   const want = targetLines.map((l) => fn(l));
   return tierMatchStarts(tier, want);

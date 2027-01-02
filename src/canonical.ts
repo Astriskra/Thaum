@@ -27,6 +27,20 @@ export function canonicalJson(value: unknown): string {
     return JSON.stringify(value);
   }
   if (t === 'function' || t === 'symbol') return 'null';
+  if (value instanceof Date) {
+    const time = value.getTime();
+    return JSON.stringify(`\u0000date:${Number.isFinite(time) ? value.toISOString() : 'invalid'}`);
+  }
+  if (value instanceof Set) {
+    const items = [...value].map((v) => canonicalJson(v)).sort();
+    return JSON.stringify(`\u0000set:${items.join(',')}`);
+  }
+  if (value instanceof Map) {
+    const items = [...value.entries()]
+      .map(([k, v]) => `${canonicalJson(k)}=>${canonicalJson(v)}`)
+      .sort();
+    return JSON.stringify(`\u0000map:${items.join(',')}`);
+  }
   if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v)).join(',')}]`;
   const obj = value as Record<string, unknown>;
   const keys = Object.keys(obj)

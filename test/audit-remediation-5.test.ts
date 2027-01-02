@@ -107,11 +107,11 @@ test('F4: fullwidth and mixed equals-question terminators parse and evaluate', (
   }
   const eq = calcExpression('2+3=5');
   assert.ok(eq);
-  assert.equal(eq.equation, false);
+  assert.equal(eq.kind, 'equation');
   assert.equal(eq.rhs, '5');
   const bad = calcExpression('2+3==');
   assert.ok(bad);
-  assert.equal(bad.equation, true);
+  assert.equal(bad.kind, 'bad-equation');
 });
 
 test('F5: a deleted -- comment after exhausted hunk counts stays in the hunk', () => {

@@ -8,7 +8,7 @@
 // (`SYMBOLIC_HISTORY_FILE` or `historyFile` in thaum.json) so importing the
 // library never writes to the working directory.
 
-import { readFileSync, writeFileSync, mkdirSync, openSync, closeSync, fsyncSync, renameSync, unlinkSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, openSync, closeSync, fsyncSync, renameSync, unlinkSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { hashText } from './cache.js';
 import { config } from './config.js';
@@ -98,15 +98,36 @@ export interface PatchRecord {
  */
 export function undoTargets(record: PatchRecord | null | undefined): { ops: Op[]; outcome: LandingOutcome } {
   if (!record) return { ops: [], outcome: 'unknown' };
+  if (record.status !== 'confirmed') return { ops: [], outcome: 'unknown' };
+  if (record.result === 'failed' || record.verdict === 'failed') return { ops: [], outcome: 'unknown' };
   if (record.landedOutcome === 'partial') return { ops: record.landed ? record.landed : [], outcome: 'partial' };
   if (record.landedOutcome === 'all') return { ops: record.ops || [], outcome: 'all' };
   if (record.landed) return { ops: record.landed, outcome: 'partial' };
-  return { ops: record.ops || [], outcome: record.status === 'confirmed' ? 'all' : 'unknown' };
+  return { ops: record.ops || [], outcome: 'all' };
 }
 
 const MAX = 16;
 let loaded = false;
+let loadedSig = '';
 let entries: PatchRecord[] = [];
+
+function fileSigOf(file: string): string {
+  if (!file) return '';
+  try {
+    const st = statSync(file, { bigint: true });
+    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  } catch {
+    return 'absent';
+  }
+}
+
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    /* sleeping is best effort */
+  }
+}
 
 /**
  * The key one patch is stored under.
@@ -185,13 +206,23 @@ function filePath() {
 }
 
 function load() {
-  if (loaded) return;
-  loaded = true;
   const file = filePath();
-  if (!file) return;
+  if (!file) {
+    loaded = true;
+    return;
+  }
+  const sig = fileSigOf(file);
+  if (loaded && sig === loadedSig) return;
+  loaded = true;
+  loadedSig = sig;
+  if (sig === 'absent') {
+    entries = [];
+    return;
+  }
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8'));
     if (Array.isArray(raw.entries)) entries = raw.entries.slice(-MAX);
+    else entries = [];
   } catch {
     entries = [];
     try { record('history.load_failed'); } catch { /* metrics are best effort */ }
@@ -200,9 +231,33 @@ function load() {
 
 let saveSeq = 0;
 
+function acquireHistoryLock(file: string): string | null {
+  const lock = `${file}.lock`;
+  mkdirSync(dirname(lock), { recursive: true });
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    try {
+      const fd = openSync(lock, 'wx', 0o600);
+      try { writeFileSync(fd, `${process.pid}\n`); } finally { closeSync(fd); }
+      return lock;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') return null;
+      try {
+        const st = statSync(lock);
+        if (Date.now() - st.mtimeMs > 10_000) {
+          unlinkSync(lock);
+          continue;
+        }
+      } catch { /* lock vanished; retry */ }
+      sleepSync(5);
+    }
+  }
+  return null;
+}
+
 function save() {
   const file = filePath();
   if (!file) return;
+  const lock = acquireHistoryLock(file);
   const tmp = `${file}.${process.pid}.${(++saveSeq).toString(36)}.tmp`;
   try {
     mkdirSync(dirname(file), { recursive: true });
@@ -214,6 +269,7 @@ function save() {
       closeSync(fd);
     }
     renameSync(tmp, file);
+    loadedSig = fileSigOf(file);
     try {
       const dirFd = openSync(dirname(file), 'r');
       try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
@@ -221,6 +277,8 @@ function save() {
   } catch {
     try { unlinkSync(tmp); } catch { /* best effort */ }
     // History is best-effort; never fail a request because it could not persist.
+  } finally {
+    if (lock) { try { unlinkSync(lock); } catch { /* already gone */ } }
   }
 }
 
@@ -435,6 +493,19 @@ export function confirmApplied(
   const planId = metaPlanId(meta);
   const hit = findEntryByPayload(patchText, planId);
   if (hit) {
+    if (hit.result === 'failed' || hit.verdict === 'failed') {
+      stampMeta(hit, { sessionId: metaSessionId(meta), ...(planId ? { planId } : {}) });
+      save();
+      return hit;
+    }
+    // A partial landing stays partial; repeated success notifications must not
+    // widen undo to hunks that never landed.
+    if (hit.landedOutcome === 'partial' || (Array.isArray(hit.landed) && hit.landed.length > 0)) {
+      if (hit.status !== 'confirmed') hit.status = 'confirmed';
+      stampMeta(hit, { sessionId: metaSessionId(meta), ...(planId ? { planId } : {}) });
+      save();
+      return hit;
+    }
     hit.status = 'confirmed';
     hit.result = 'applied';
     hit.verdict = 'applied';
@@ -570,6 +641,11 @@ export function recordApplyOutcome(input: ApplyOutcomeInput = {}): PatchRecord |
   } else if (hasFailure) {
     // Nothing landed from this patch; keep it out of undo (status planned) but
     // preserve the failed outcome and its evidence for status/learning.
+    if ((hit.status as string) === 'confirmed') {
+      hit.status = 'planned';
+      hit.landed = undefined;
+      hit.landedOutcome = undefined;
+    }
     hit.result = 'failed';
     hit.verdict = 'failed';
     hit.errors = errorLines(failedBelong);

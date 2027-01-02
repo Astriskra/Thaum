@@ -97,9 +97,9 @@ export function contextBudget(opts: Opts = {}): ContextBudget {
 }
 
 /** The input budget for this request. */
-export function contextWindow(opts: Opts = {}): { limit: number; source: string } {
+export function contextWindow(opts: Opts = {}): { limit: number; source: ContextSource } {
   const budget = contextBudget(opts);
-  return { limit: budget.limit, source: budget.source === 'user-config' ? 'config' : 'default' };
+  return { limit: budget.limit, source: budget.source };
 }
 
 /** The output budget for this request. */

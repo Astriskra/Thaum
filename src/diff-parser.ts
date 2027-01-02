@@ -765,7 +765,7 @@ function parseBeginPatch(lines: readonly string[], warnings: string[]): ParseOut
   };
   const flush = (): void => {
     flushHunk();
-    if (!cur) { toPhase('outside', sysState.line); return; }
+    if (!cur) { if (sysState.phase !== 'outside' && sysState.phase !== 'done') toPhase('outside', Math.max(0, sysState.line - 1)); return; }
     if (cur.kind === 'add') {
       ops.push({ kind: 'add', path: cur.path, content: cur.lines.join('\n') + (cur.noNL ? '' : '\n') });
     } else if (cur.kind === 'delete') {
@@ -776,7 +776,7 @@ function parseBeginPatch(lines: readonly string[], warnings: string[]): ParseOut
     }
     cur = null;
     markedUpdate = false;
-    toPhase('outside', sysState.line);
+    if (sysState.phase !== 'outside' && sysState.phase !== 'done') toPhase('outside', Math.max(0, sysState.line - 1));
   };
 
   for (let i = 0; i < lines.length; i += 1) {
@@ -804,15 +804,17 @@ function parseBeginPatch(lines: readonly string[], warnings: string[]): ParseOut
       continue;
     }
     if ((m = /^\*\*\* Move to:\s*(.+)$/.exec(line))) {
-      toPhase('update-file', i);
-      if (cur?.kind === 'update') cur.moveTo = m[1].trim();
+      if (cur?.kind === 'update') {
+        toPhase('update-file', i);
+        cur.moveTo = m[1].trim();
+      }
       continue;
     }
     if (!cur) continue;
 
     if (/^@@/.test(line)) {
-      toPhase('update-file', i);
       if (cur.kind === 'update') {
+        if (sysState.phase !== 'update-file' && sysState.phase !== 'hunk') toPhase('update-file', i);
         flushHunk();
         toPhase('hunk', i);
         hunk = { changes: [], header: line, startOld: null, startNew: null };

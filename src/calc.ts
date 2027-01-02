@@ -70,7 +70,6 @@ export type CalcShape =
     expr: string;
     rhs: null;
     terminator: string | null;
-    equation: false;
   }
   | {
     kind: 'equation';
@@ -78,14 +77,12 @@ export type CalcShape =
     /** A usable literal right-hand side, compared exactly with lhs. */
     rhs: string;
     terminator: string | null;
-    equation: false;
   }
   | {
     kind: 'bad-equation';
     expr: string;
     rhs: null;
     terminator: string | null;
-    equation: true;
   };
 
 const CALC_BODY_RE = /^[0-9+\-*/×÷−(). %^％!]+$/;
@@ -201,7 +198,7 @@ export function calcExpression(input: unknown): CalcShape | null {
   let body = s;
   const zhTail = ZH_TERMINATOR_RE.exec(s);
   if (zhTail) {
-    terminator = zhTail[1].replace(/\s+/g, '');
+    terminator = zhTail[0].replace(/\s+/g, '');
     body = s.slice(0, zhTail.index).trim();
   } else if (s.length > 2 && /^[=＝][?？]$/.test(s.slice(-2))) {
     terminator = s.slice(-2);
@@ -241,10 +238,9 @@ export function calcExpression(input: unknown): CalcShape | null {
         expr: lhs,
         rhs: rhs.startsWith('\u2212') ? `-${rhs.slice(1)}` : rhs,
         terminator,
-        equation: false,
       };
     }
-    return { kind: 'bad-equation', expr: lhs, rhs: null, terminator, equation: true };
+    return { kind: 'bad-equation', expr: lhs, rhs: null, terminator };
   }
 
   // Bare expression body: charset gate (letters, commas, paths, fullwidth
@@ -255,7 +251,7 @@ export function calcExpression(input: unknown): CalcShape | null {
   if (!/[+\-*/×÷−^%％!]/.test(body)) return null;
   if (isDateLike(body)) return null;
 
-  return { kind: 'expr', expr: body, rhs: null, terminator, equation: false };
+  return { kind: 'expr', expr: body, rhs: null, terminator };
 }
 
 /**
@@ -289,12 +285,12 @@ export function looksLikeCalc(input: unknown): boolean {
   // charset (ASCII or fullwidth), and no letters, commas, paths, quotes, or
   // newlines: that is the "arithmetic-like" signature.
   const hasDigit = /[0-9\uFF10-\uFF19]/.test(body);
-  const hasOp = /[+\-*/×÷−\uFF0D\uFF0C=＝?？!]/.test(body);
-  const clean = /^[0-9+\-*/×÷−().\uFF10-\uFF19\uFF0B\uFF0D\uFF0C?？=＝!\s]+$/.test(body);
+  const hasOp = /[+\-*/×÷−^%％\uFF0D\uFF0C=＝?？!]/.test(body);
+  const clean = /^[0-9+\-*/×÷−().^%％\uFF10-\uFF19\uFF0B\uFF0D\uFF0C?？=＝!\s]+$/.test(body);
   // Newlines make it a multi-line payload (diff/prose), not an expression line.
   if (/\n/.test(body)) return false;
   // Must not be a lone literal ("42", "3.14"): require an operator or '='/'?'.
-  if (!/[+\-*/×÷−=?＝？\uFF0D!]/.test(body) || body === body.trim() && /^[0-9.\s]+$/.test(body)) return false;
+  if (!/[+\-*/×÷−^%％=?＝？\uFF0D!]/.test(body) || body === body.trim() && /^[0-9.\s]+$/.test(body)) return false;
   return hasDigit && hasOp && clean;
 }
 function isDateLike(s: string): boolean {

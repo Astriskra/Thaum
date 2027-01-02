@@ -496,8 +496,12 @@ function defaultScheduleState(): ScheduleState {
   return { responses: 0, elapsed: 0, sinceLast: 0, patternIndex: 0, lastDelivered: false };
 }
 
+function schedulePattern(schedule: Schedule): number[] {
+  return (schedule.pattern || []).map((n) => Math.max(1, Math.floor(Number(n) || 1))).filter((n) => n > 0);
+}
+
 function patternRequirement(schedule: Schedule, state: ScheduleState): number {
-  const pattern = (schedule.pattern || []).map((n) => Math.max(1, Math.floor(Number(n) || 1))).filter((n) => n > 0);
+  const pattern = schedulePattern(schedule);
   const fallback = Math.max(1, Math.floor(Number(schedule.value) || 1));
   if (!pattern.length) return fallback;
   return pattern[state.patternIndex % pattern.length]!;
@@ -630,7 +634,7 @@ export class OperantConditioning {
         delivered = st.sinceLast >= req;
         if (delivered) {
           st.sinceLast = 0;
-          st.patternIndex = (st.patternIndex + 1) % Math.max(1, (schedule.pattern || [req]).length);
+          st.patternIndex = (st.patternIndex + 1) % Math.max(1, schedulePattern(schedule).length || 1);
         }
         break;
       }
@@ -647,7 +651,7 @@ export class OperantConditioning {
         delivered = st.elapsed >= req;
         if (delivered) {
           st.elapsed = 0;
-          st.patternIndex = (st.patternIndex + 1) % Math.max(1, (schedule.pattern || [req]).length);
+          st.patternIndex = (st.patternIndex + 1) % Math.max(1, schedulePattern(schedule).length || 1);
         }
         break;
       }

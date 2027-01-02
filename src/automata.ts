@@ -200,8 +200,9 @@ function determinize(nfa: Nfa, alphabet: readonly string[], budget: number): Dfa
 
 /**
  * Language containment: is every string matched by `inner` also matched by
- * `outer`? Bounded determinization + product search; returns 'unknown' when the
- * budget is exhausted rather than guessing.
+ * `outer`? On-the-fly product search over NFA subset states with an antichain
+ * of maximal-difficulty pairs; returns 'unknown' when the budget is exhausted
+ * rather than guessing. Does not determinize either automaton up front.
  */
 export function globContains(
   outer: string,
@@ -212,31 +213,51 @@ export function globContains(
   const nInner = globToNfa(String(inner ?? ''));
   const limit = Math.max(1, Math.floor(Number(budget) || DEFAULT_NFA_BUDGET));
   const alphabet = alphabetFor(nOuter, nInner);
-  const dOuter = determinize(nOuter, alphabet, limit);
-  const dInner = determinize(nInner, alphabet, limit);
-  if (!dOuter || !dInner) return 'unknown';
-  const seen = new Set<string>();
-  const queue: Array<[string, string]> = [[dOuter.start, dInner.start]];
-  const key = (a: string, b: string) => `${a}\u0000${b}`;
-  seen.add(key(dOuter.start, dInner.start));
+  const key = (a: readonly number[], b: readonly number[]) => `${a.join(',')}\u0000${b.join(',')}`;
+  const subset = (x: readonly number[], y: readonly number[]): boolean => {
+    if (x.length > y.length) return false;
+    let j = 0;
+    for (const v of x) {
+      while (j < y.length && y[j]! < v) j += 1;
+      if (j >= y.length || y[j] !== v) return false;
+      j += 1;
+    }
+    return true;
+  };
+  const queue: Array<{ a: number[]; b: number[] }> = [{ a: [nInner.start], b: [nOuter.start] }];
+  const seen = new Set<string>([key(queue[0]!.a, queue[0]!.b)]);
+  // Antichain of maximal-difficulty visited pairs: a larger inner subset and a
+  // smaller outer subset is more promising for finding a counterexample. Any
+  // counterexample suffix from an easier pair is also one from the harder pair,
+  // so a visited harder pair subsumes the easier one.
+  const hard: Array<{ a: number[]; b: number[] }> = [{ a: queue[0]!.a, b: queue[0]!.b }];
   for (let head = 0; head < queue.length; head += 1) {
-    const [a, b] = queue[head]!;
-    if (dInner.accepts.has(b) && !dOuter.accepts.has(a)) return false;
-    const rowA = dOuter.transitions.get(a);
-    const rowB = dInner.transitions.get(b);
+    const { a, b } = queue[head]!;
+    if (a.some((s) => nInner.accepts.has(s)) && !b.some((s) => nOuter.accepts.has(s))) return false;
     for (const ch of alphabet) {
-      const na = rowA?.get(ch) ?? '';
-      const nb = rowB?.get(ch) ?? '';
-      if (!na || !nb) continue;
+      const na = subsetStep(nInner, a, ch);
+      if (!na.length) continue;
+      const nb = subsetStep(nOuter, b, ch);
       const k = key(na, nb);
       if (seen.has(k)) continue;
+      // Skip when an existing harder pair covers this easier one:
+      // harder.inner ⊇ new.inner and harder.outer ⊆ new.outer.
+      if (hard.some((h) => subset(na, h.a) && subset(h.b, nb))) continue;
       if (seen.size >= limit) return 'unknown';
       seen.add(k);
-      queue.push([na, nb]);
+      for (let i = hard.length - 1; i >= 0; i -= 1) {
+        const h = hard[i]!;
+        // Remove an easier pair covered by the new harder pair.
+        if (subset(h.a, na) && subset(nb, h.b)) hard.splice(i, 1);
+      }
+      hard.push({ a: na, b: nb });
+      queue.push({ a: na, b: nb });
     }
   }
   return true;
 }
+void determinize;
+void globIntersects;
 
 /** Equivalence of two glob languages, bounded and fail-closed. */
 export function globEquivalent(

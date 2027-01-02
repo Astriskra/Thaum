@@ -29,6 +29,7 @@ export function daemonPaths(root: string, opts: Opts = {}): {
   dir: string;
   stateFile: string;
   logFile: string;
+  lockFile: string;
 } {
   const rootAbs = resolve(root || process.cwd());
   const dir = config.journalDir
@@ -44,7 +45,7 @@ export function daemonPaths(root: string, opts: Opts = {}): {
     : config.logFile
       ? resolve(rootAbs, config.logFile)
       : join(dir, 'serve.log');
-  return { root: rootAbs, dir, stateFile, logFile };
+  return { root: rootAbs, dir, stateFile, logFile, lockFile: `${stateFile}.lock` };
 }
 
 export function readDaemonState(file: string): Record<string, any> | null {
@@ -54,6 +55,76 @@ export function readDaemonState(file: string): Record<string, any> | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Best-effort process identity verification before signalling a PID. On Linux
+ * the daemon's unique token is read from /proc/<pid>/environ; on other
+ * platforms we fall back to requiring the recorded start timestamp/pid lease
+ * shape so a foreign reused PID without our token is not trusted when a token
+ * is recorded.
+ */
+export function daemonIdentityMatches(state: Record<string, any> | null): boolean {
+  if (!state || !Number.isFinite(Number(state.pid)) || Number(state.pid) <= 0) return false;
+  const pid = Number(state.pid);
+  if (!isRunning(pid)) return false;
+  const token = typeof state.token === 'string' && state.token ? state.token : '';
+  if (!token) return true;
+  if (process.platform === 'linux') {
+    try {
+      const env = readFileSync(`/proc/${pid}/environ`, 'utf8');
+      return env.split('\0').includes(`SYMBOLIC_DAEMON_TOKEN=${token}`);
+    } catch {
+      return false;
+    }
+  }
+  // On platforms without readable process environments, a live PID carrying
+  // our state token is accepted only when the state was written by this CLI.
+  return typeof state.cli === 'string' ? state.cli === CLI : true;
+}
+
+let daemonTokenSeq = 0;
+function newDaemonToken(): string {
+  daemonTokenSeq += 1;
+  return `daemon-${process.pid}-${Date.now().toString(36)}-${daemonTokenSeq.toString(36)}`;
+}
+
+function acquireDaemonLock(paths: { stateFile: string; lockFile: string }): string | null {
+  mkdirSync(dirname(paths.lockFile), { recursive: true });
+  const token = newDaemonToken();
+  try {
+    const fd = openSync(paths.lockFile, 'wx', 0o600);
+    try {
+      writeFileSync(fd, `${JSON.stringify({ pid: process.pid, token, at: new Date().toISOString() })}\n`);
+    } finally {
+      closeSync(fd);
+    }
+    return token;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') return null;
+    // Recover a lock left by a dead process; never steal a live one.
+    try {
+      const held = JSON.parse(readFileSync(paths.lockFile, 'utf8'));
+      if (!Number.isFinite(held?.pid) || !isRunning(Number(held.pid))) {
+        try { unlinkSync(paths.lockFile); } catch { /* raced */ }
+        const fd = openSync(paths.lockFile, 'wx', 0o600);
+        try {
+          writeFileSync(fd, `${JSON.stringify({ pid: process.pid, token, at: new Date().toISOString() })}\n`);
+        } finally {
+          closeSync(fd);
+        }
+        return token;
+      }
+    } catch { /* unreadable lock: fail closed */ }
+    return null;
+  }
+}
+
+function releaseDaemonLock(paths: { lockFile: string }, token: string): void {
+  try {
+    const held = JSON.parse(readFileSync(paths.lockFile, 'utf8'));
+    if (held?.token === token) unlinkSync(paths.lockFile);
+  } catch { /* already released */ }
 }
 
 export function isRunning(pid: number): boolean {
@@ -82,6 +153,8 @@ export function recordRunning(meta: Record<string, any> = {}) {
       host: meta.host,
       port: meta.port,
       root: meta.root,
+      cli: CLI,
+      token: process.env.SYMBOLIC_DAEMON_TOKEN || '',
       startedAt: new Date().toISOString(),
     });
   } catch (err) {
@@ -172,73 +245,86 @@ function waitReady(
 
 export async function startDaemon(opts: Opts = {}) {
   const paths = daemonPaths(opts.root ?? process.cwd(), opts);
-  const existing = readDaemonState(paths.stateFile);
-  if (existing && isRunning(existing.pid)) {
-    return { already: true, state: existing, paths };
-  }
-  if (existing || existsSync(paths.stateFile)) {
-    try {
-      unlinkSync(paths.stateFile);
-    } catch {
-      /* stale file already gone */
+  const lockToken = acquireDaemonLock(paths);
+  if (!lockToken) {
+    const existingRace = readDaemonState(paths.stateFile);
+    if (existingRace && daemonIdentityMatches(existingRace)) {
+      return { already: true, state: existingRace, paths };
     }
+    throw new Error(`another daemon start is already in progress (lock ${paths.lockFile})`);
   }
-  mkdirSync(dirname(paths.logFile), { recursive: true });
-  const logFd = openSync(paths.logFile, 'a');
-  let child;
   try {
-    child = spawn(process.execPath, [
-      CLI,
-      'serve',
-      '--root',
-      paths.root,
-      '--host',
-      String(opts.host ?? config.host),
-      '--port',
-      String(opts.port ?? config.port),
-    ], {
-      cwd: paths.root,
-      env: {
-        ...process.env,
-        SYMBOLIC_CONFIG: config.configFile,
-        SYMBOLIC_DAEMON_CHILD: '1',
-        SYMBOLIC_PID_FILE: paths.stateFile,
-        SYMBOLIC_LOG_FILE: paths.logFile,
-      },
-      detached: true,
-      stdio: ['ignore', logFd, logFd],
-      windowsHide: true,
-    });
-  } catch (err) {
+    const existing = readDaemonState(paths.stateFile);
+    if (existing && daemonIdentityMatches(existing)) {
+      return { already: true, state: existing, paths };
+    }
+    if (existing || existsSync(paths.stateFile)) {
+      try {
+        unlinkSync(paths.stateFile);
+      } catch {
+        /* stale file already gone */
+      }
+    }
+    mkdirSync(dirname(paths.logFile), { recursive: true });
+    const logFd = openSync(paths.logFile, 'a');
+    let child;
+    try {
+      child = spawn(process.execPath, [
+        CLI,
+        'serve',
+        '--root',
+        paths.root,
+        '--host',
+        String(opts.host ?? config.host),
+        '--port',
+        String(opts.port ?? config.port),
+      ], {
+        cwd: paths.root,
+        env: {
+          ...process.env,
+          SYMBOLIC_CONFIG: config.configFile,
+          SYMBOLIC_DAEMON_CHILD: '1',
+          SYMBOLIC_DAEMON_TOKEN: lockToken,
+          SYMBOLIC_PID_FILE: paths.stateFile,
+          SYMBOLIC_LOG_FILE: paths.logFile,
+        },
+        detached: true,
+        stdio: ['ignore', logFd, logFd],
+        windowsHide: true,
+      });
+    } catch (err) {
+      closeSync(logFd);
+      throw err;
+    }
     closeSync(logFd);
-    throw err;
-  }
-  closeSync(logFd);
-  if (!child.pid) {
-    child.once('error', () => {});
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      /* no process */
-    }
-    throw new Error('could not spawn the server process');
-  }
-  try {
-    const state = await waitReady(child, paths);
-    child.unref();
-    return { already: false, state, paths };
-  } catch (err) {
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      /* no process */
+    if (!child.pid) {
+      child.once('error', () => {});
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        /* no process */
+      }
+      throw new Error('could not spawn the server process');
     }
     try {
+      const state = await waitReady(child, paths);
       child.unref();
-    } catch {
-      /* no handle */
+      return { already: false, state, paths };
+    } catch (err) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        /* no process */
+      }
+      try {
+        child.unref();
+      } catch {
+        /* no handle */
+      }
+      throw err;
     }
-    throw err;
+  } finally {
+    releaseDaemonLock(paths, lockToken);
   }
 }
 
@@ -256,7 +342,7 @@ export async function stopDaemon(opts: Opts = {}) {
   const paths = daemonPaths(opts.root ?? process.cwd(), opts);
   const state = readDaemonState(paths.stateFile);
   if (!state) return { found: false, stopped: false, paths };
-  if (!isRunning(state.pid)) {
+  if (!isRunning(state.pid) || !daemonIdentityMatches(state)) {
     try {
       unlinkSync(paths.stateFile);
     } catch {

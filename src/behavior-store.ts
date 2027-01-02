@@ -38,6 +38,7 @@ interface StoredBehaviorEvent {
 }
 
 let behaviorEventCounter = 0;
+const behaviorPending = new Map<string, { sig: string; pending: number }>();
 
 function magnitudeText(value: Rational | string | number | undefined): string {
   if (value && typeof value === 'object' && 'num' in value && 'den' in value) {
@@ -128,6 +129,14 @@ export interface BehaviorSummary {
   };
   strongest?: { context: string; response: string; strength: string; probability: number };
   explanation: string;
+}
+
+export function readyBehaviorState(): BehaviorState {
+  return emptyBehaviorState(true);
+}
+
+export function corruptBehaviorState(error?: string): BehaviorState {
+  return emptyBehaviorState(false, error || 'behavior store is unreadable');
 }
 
 export function emptyBehaviorState(ok = true, error?: string, expired = false): BehaviorState {
@@ -263,6 +272,7 @@ export function loadBehavior(root: string, opts: Opts = {}, now = Date.now()): B
     // Only cache when the learning file did not change during the read.
     if (behaviorFileSig(file) === sigBefore) {
       const rawBytes = JSON.stringify(snapshotValue).length * 2;
+      behaviorPending.set(file, { sig: sigBefore, pending: events.length });
       behaviorCache.set(file, {
         sig: sigBefore,
         value: snapshotValue,
@@ -285,6 +295,9 @@ function appendBehaviorEvents(
   meta: { reason?: string; evidence?: readonly string[]; now?: number },
 ): { ok: boolean; error?: string } {
   try {
+    const file = learningFile(root, opts);
+    const sigBefore = behaviorFileSig(file);
+    const cachedPending = behaviorPending.get(file);
     const at = meta.now !== undefined ? new Date(meta.now).toISOString() : undefined;
     for (const input of inputs) {
       const event = storedEventOf(input);
@@ -297,11 +310,16 @@ function appendBehaviorEvents(
         ...(at ? { at } : {}),
       }, opts);
     }
-    const entries = foldLearning(readLearning(root, opts), meta.now ?? Date.now());
-    const checkpoints = entries.filter((e) => e.collection === COLLECTION && e.id === POLICY_ID);
-    const activeCheckpoint = [...checkpoints].reverse().find((e) => e.status === 'active');
-    const pending = entries.filter((e) => e.collection === EVENT_COLLECTION && e.status === 'active'
-      && (!activeCheckpoint || e.seq > activeCheckpoint.seq)).length;
+    let pending: number;
+    if (cachedPending && cachedPending.sig === sigBefore) {
+      pending = cachedPending.pending + inputs.length;
+    } else {
+      const entries = foldLearning(readLearning(root, opts), meta.now ?? Date.now());
+      const checkpoints = entries.filter((e) => e.collection === COLLECTION && e.id === POLICY_ID);
+      const activeCheckpoint = [...checkpoints].reverse().find((e) => e.status === 'active');
+      pending = entries.filter((e) => e.collection === EVENT_COLLECTION && e.status === 'active'
+        && (!activeCheckpoint || e.seq > activeCheckpoint.seq)).length;
+    }
     const needsCheckpoint = saved.expired === true || pending >= CHECKPOINT_INTERVAL;
     if (needsCheckpoint) {
       saved.classical.prune();
@@ -321,6 +339,7 @@ function appendBehaviorEvents(
         ...(at ? { at } : {}),
       }, opts);
     }
+    behaviorPending.set(file, { sig: behaviorFileSig(file), pending: needsCheckpoint ? 0 : pending });
     return { ok: true };
   } catch (err) {
     return { ok: false, error: (err as Error).message };
@@ -338,7 +357,7 @@ export function saveBehavior(
     classical.prune();
     operant.prune();
     const value = {
-      version: 1,
+      version: 2,
       classical: classical.snapshot(),
       operant: operant.snapshot(),
       ...(meta.events !== undefined ? { events: meta.events } : {}),

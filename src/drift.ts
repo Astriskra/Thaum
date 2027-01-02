@@ -33,14 +33,15 @@ function tokens(text: string, path?: string): string[] {
 }
 
 // Scratch buffer reused across calls. Safe only because this module is
-// synchronous; it grows geometrically and is capped at the 2000-token limit.
-let SCRATCH: Uint16Array = new Uint16Array(0);
+// synchronous; it grows geometrically and is bounded by the 2000-token cap.
+const MAX_DRIFT_TOKENS = 2000;
+let SCRATCH: Uint32Array = new Uint32Array(0);
 
-function lcsScratch(cells: number): Uint16Array {
+function lcsScratch(cells: number): Uint32Array {
   if (SCRATCH.length < cells) {
     let size = Math.max(4096, SCRATCH.length || 4096);
     while (size < cells) size *= 2;
-    SCRATCH = new Uint16Array(size);
+    SCRATCH = new Uint32Array(size);
   }
   SCRATCH.fill(0, 0, cells);
   return SCRATCH;
@@ -86,7 +87,8 @@ function lcsEdits(a: readonly string[], b: readonly string[]): DriftEdit[] {
 }
 
 /** Explain token drift between the expected and actual region (bounded, deterministic). */
-export function explainDrift(expected: string, actual: string, path?: string, maxTokens = 2000): DriftReport {
+export function explainDrift(expected: string, actual: string, path?: string, maxTokens = MAX_DRIFT_TOKENS): DriftReport {
+  const boundedMax = Math.max(1, Math.min(MAX_DRIFT_TOKENS, Math.floor(Number(maxTokens) || MAX_DRIFT_TOKENS)));
   if (expected === actual) {
     return { ratio: 1, edits: [], summary: 'no token drift' };
   }
@@ -95,7 +97,7 @@ export function explainDrift(expected: string, actual: string, path?: string, ma
   }
   const a = tokens(expected, path);
   const b = tokens(actual, path);
-  if (a.length > maxTokens || b.length > maxTokens) {
+  if (a.length > boundedMax || b.length > boundedMax) {
     return { ratio: 0, edits: [], summary: 'drift too large to explain token-by-token' };
   }
   const edits = lcsEdits(a, b);

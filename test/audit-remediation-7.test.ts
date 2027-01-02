@@ -32,7 +32,7 @@ const norm = (value: unknown): string => JSON.stringify(value, (_key, v) =>
 
 test('SM3/SM4: explicit feedback rules/gates and declarative numeric config schema', () => {
   assert.ok(SIGNAL_RULES.some((rule) => rule.signal === 'ambiguous'));
-  assert.deepEqual([...FEEDBACK_GATES], ['canRead', 'attempted']);
+  assert.deepEqual([...FEEDBACK_GATES], ['attempted', 'canRead', 'canAsk']);
   const insight = analyzeFailure(
     { reason: 'failed', content: 'oldString matches 3 places' },
     { replaceAll: true, canAsk: true, canRead: true },

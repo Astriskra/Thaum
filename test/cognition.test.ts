@@ -114,7 +114,7 @@ test('dialogue log is bounded deterministically', () => {
   }
   assert.equal(dialogueEventCount(session), 64);
   const state = dialogueState(session);
-  assert.equal(state.turn, 64);
+  assert.equal(state.turn, 70);
   assert.deepEqual(state.lastTargets, ['src/69.ts']);
 });
 

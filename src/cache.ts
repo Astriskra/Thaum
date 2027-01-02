@@ -122,7 +122,7 @@ class CountMinSketch {
     this.rows = Array.from({ length: CM_DEPTH }, () => new Uint16Array(this.width));
   }
 
-  inc(key: string): void {
+  inc(key: string): boolean {
     const indices = cmIndices(key, this.width);
     for (let d = 0; d < CM_DEPTH; d += 1) {
       const idx = indices[d]!;
@@ -135,7 +135,9 @@ class CountMinSketch {
         for (let i = 0; i < row.length; i += 1) row[i] = row[i]! >> 1;
       }
       this.total = 0;
+      return true;
     }
+    return false;
   }
 
   estimate(key: string): number {
@@ -168,6 +170,8 @@ export function createLru<T = any>(max = 64): Lru<T> {
   const freq = new CountMinSketch(Math.max(64, limit * 4));
   const liveKeys: string[] = [];
   const livePos = new Map<string, number>();
+  const novelQueue: string[] = [];
+  const windowSize = Math.max(1, Math.min(4, Math.floor(limit / 2) || 1));
   const SAMPLE = 16;
   let tick = 0;
   let hits = 0;
@@ -175,7 +179,10 @@ export function createLru<T = any>(max = 64): Lru<T> {
   let evictions = 0;
 
   const bump = (key: string): void => {
-    freq.inc(key);
+    const halved = freq.inc(key);
+    if (halved) {
+      for (const entry of map.values()) entry.freq = Math.max(0, Math.floor(entry.freq / 2));
+    }
   };
 
   const addLive = (key: string): void => {
@@ -185,6 +192,8 @@ export function createLru<T = any>(max = 64): Lru<T> {
   };
 
   const removeLive = (key: string): void => {
+    const novelAt = novelQueue.indexOf(key);
+    if (novelAt >= 0) novelQueue.splice(novelAt, 1);
     const at = livePos.get(key);
     if (at === undefined) return;
     const last = liveKeys.pop()!;
@@ -193,6 +202,13 @@ export function createLru<T = any>(max = 64): Lru<T> {
       liveKeys[at] = last;
       livePos.set(last, at);
     }
+  };
+
+  const rememberNovel = (key: string, windowSize: number): void => {
+    const oldAt = novelQueue.indexOf(key);
+    if (oldAt >= 0) novelQueue.splice(oldAt, 1);
+    novelQueue.push(key);
+    while (novelQueue.length > windowSize) novelQueue.shift();
   };
 
   const touch = (key: string): void => {
@@ -217,7 +233,9 @@ export function createLru<T = any>(max = 64): Lru<T> {
       const key = liveKeys[idx]!;
       const entry = map.get(key);
       if (!entry) continue;
-      const score = entry.freq;
+      // Victim frequency comes from the aged sketch (bounded), not the exact
+      // per-entry counter, so long-lived hot keys cannot freeze admission.
+      const score = freq.estimate(key);
       if (score < worstScore || (score === worstScore && entry.order < worstOrder)) {
         chosen = key;
         worstScore = score;
@@ -252,19 +270,47 @@ export function createLru<T = any>(max = 64): Lru<T> {
       if (map.size < limit) {
         map.set(key, { value, order: tick, freq: 1 });
         addLive(key);
+        rememberNovel(key, windowSize);
         bump(key);
         return value;
       }
-      const cold = victim();
-      const coldEntry = cold != null ? map.get(cold) : undefined;
-      const candidateFreq = freq.estimate(key) + 1;
-      if (cold != null && coldEntry && candidateFreq >= coldEntry.freq) {
-        map.delete(cold);
-        removeLive(cold);
+      // Probation window: the newest inserted keys are protected briefly so novel
+      // keys always get a trial, while older main-cache keys compete by aged
+      // sketch frequency. This guarantees recent inserts survive and prevents
+      // the cache from freezing after hot traffic.
+      const leavingWindow = novelQueue.length >= windowSize ? novelQueue[0]! : null;
+      if (leavingWindow !== null) novelQueue.shift();
+      const protectedKeys = new Set(novelQueue);
+      if (leavingWindow !== null) protectedKeys.add(key); // new key enters the window
+      let victimKey: string | null = null;
+      let worstScore = Infinity;
+      let worstOrder = Infinity;
+      const allKeys = [...liveKeys];
+      const take = Math.min(SAMPLE, allKeys.length);
+      for (let s = 0; s < take; s += 1) {
+        const idx = allKeys.length <= SAMPLE ? s : Math.floor((s * allKeys.length) / SAMPLE);
+        const candidateKey = allKeys[idx]!;
+        if (candidateKey === key || protectedKeys.has(candidateKey)) continue;
+        const entry = map.get(candidateKey);
+        if (!entry) continue;
+        const score = freq.estimate(candidateKey);
+        if (score < worstScore || (score === worstScore && entry.order < worstOrder)) {
+          victimKey = candidateKey;
+          worstScore = score;
+          worstOrder = entry.order;
+        }
+      }
+      if (victimKey === null) victimKey = leavingWindow ?? victim();
+      if (victimKey !== null && map.has(victimKey)) {
+        map.delete(victimKey);
+        removeLive(victimKey);
         evictions += 1;
         map.set(key, { value, order: tick, freq: 1 });
         addLive(key);
+        rememberNovel(key, windowSize);
         bump(key);
+      } else if (leavingWindow !== null) {
+        rememberNovel(leavingWindow, windowSize);
       }
       return value;
     },
@@ -276,6 +322,7 @@ export function createLru<T = any>(max = 64): Lru<T> {
       freq.clear();
       liveKeys.length = 0;
       livePos.clear();
+      novelQueue.length = 0;
       tick = 0;
       hits = 0;
       misses = 0;

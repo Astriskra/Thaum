@@ -25,16 +25,19 @@ export function conformalPValue(calibration: readonly Rational[], test: Rational
   return rat(1n + ge, BigInt(n) + 1n);
 }
 
-/** Exact split-conformal quantile at level 1-alpha; null when the sample is too small. */
-export function conformalQuantile(scores: readonly Rational[], alpha: Rational): Rational | null {
+function conformalQuantileSorted(sorted: readonly Rational[], alpha: Rational): Rational | null {
   if (alpha.num <= 0n || alpha.num >= alpha.den) return null;
-  const sorted = [...scores].sort(cmpR);
   const n = BigInt(sorted.length);
   const num = (n + 1n) * (alpha.den - alpha.num);
   const den = alpha.den;
   const k = (num + den - 1n) / den; // exact ceil
   if (k < 1n || k > n) return null;
   return sorted[Number(k - 1n)]!;
+}
+
+/** Exact split-conformal quantile at level 1-alpha; null when the sample is too small. */
+export function conformalQuantile(scores: readonly Rational[], alpha: Rational): Rational | null {
+  return conformalQuantileSorted([...scores].sort(cmpR), alpha);
 }
 
 /** Conformal membership test: included iff p-value > alpha. */
@@ -178,6 +181,7 @@ export function vennAbers(
 /** Bounded exact conformal tracker for online calibration scores. */
 export class ConformalTracker {
   private scores: Rational[] = [];
+  private sorted: Rational[] = [];
   private maxScores: number;
 
   constructor(maxScores = 512) {
@@ -186,15 +190,37 @@ export class ConformalTracker {
 
   add(score: Rational): void {
     this.scores.push(score);
-    if (this.scores.length > this.maxScores) this.scores.splice(0, this.scores.length - this.maxScores);
+    let lo = 0;
+    let hi = this.sorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cmpR(this.sorted[mid]!, score) <= 0) lo = mid + 1;
+      else hi = mid;
+    }
+    this.sorted.splice(lo, 0, score);
+    if (this.scores.length > this.maxScores) {
+      const removed = this.scores.shift()!;
+      let idx = 0;
+      while (idx < this.sorted.length && cmpR(this.sorted[idx]!, removed) < 0) idx += 1;
+      // Remove one occurrence (stable place among equal values).
+      this.sorted.splice(idx, 1);
+    }
   }
 
   pValue(test: Rational): Rational {
-    return conformalPValue(this.scores, test);
+    let lo = 0;
+    let hi = this.sorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cmpR(this.sorted[mid]!, test) < 0) lo = mid + 1;
+      else hi = mid;
+    }
+    const ge = this.sorted.length - lo;
+    return rat(1n + BigInt(ge), BigInt(this.sorted.length) + 1n);
   }
 
   quantile(alpha: Rational): Rational | null {
-    return conformalQuantile(this.scores, alpha);
+    return conformalQuantileSorted(this.sorted, alpha);
   }
 
   set(test: Rational, alpha: Rational = rat(1n, 20n)): ConformalSetResult {
@@ -211,5 +237,6 @@ export class ConformalTracker {
 
   clear(): void {
     this.scores = [];
+    this.sorted = [];
   }
 }

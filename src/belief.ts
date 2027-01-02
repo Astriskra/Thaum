@@ -36,7 +36,7 @@ export interface Mass {
 export const ZERO = rat(0n, 1n);
 export const ONE = rat(1n, 1n);
 
-/** Interned focal set: one sorted string parse shared by all masses. */
+/** Interned focal set: cached parse data; `id` is a cache handle, not identity. */
 export interface InternedFocal {
   readonly id: number;
   readonly key: Key;
@@ -47,6 +47,7 @@ export interface InternedFocal {
 const FOCAL_REGISTRY_LIMIT = 8192;
 const focalByKey = new Map<Key, InternedFocal>();
 let nextFocalId = 1;
+let thetaFocal: InternedFocal | undefined;
 
 function parseFocalIds(key: Key): string[] {
   if (key === THETA) return [];
@@ -65,8 +66,9 @@ function parseFocalIds(key: Key): string[] {
   return out.filter((id) => id.length > 0);
 }
 
-/** Intern a focal-set key to a stable integer id plus cached ids/set. */
+/** Intern a focal-set key; `id` is a cache handle, identity is always the key. */
 export function internFocal(key: Key): InternedFocal {
+  if (key === THETA && thetaFocal) return thetaFocal;
   const hit = focalByKey.get(key);
   if (hit) return hit;
   const ids = Object.freeze(parseFocalIds(key).sort());
@@ -76,15 +78,21 @@ export function internFocal(key: Key): InternedFocal {
     ids,
     set: new Set(ids),
   };
-  if (focalByKey.size >= FOCAL_REGISTRY_LIMIT) {
-    const oldest = focalByKey.keys().next().value;
-    if (oldest !== undefined) focalByKey.delete(oldest);
+  if (key === THETA) {
+    thetaFocal = focal;
+  } else if (focalByKey.size >= FOCAL_REGISTRY_LIMIT) {
+    for (const oldest of focalByKey.keys()) {
+      if (oldest === THETA) continue;
+      focalByKey.delete(oldest);
+      break;
+    }
   }
   focalByKey.set(key, focal);
   return focal;
 }
 
-const THETA_FOCAL = internFocal(THETA);
+const THETA_FOCAL_UNUSED: InternedFocal = internFocal(THETA);
+void THETA_FOCAL_UNUSED;
 
 /** Sorted ids joined by an escaped private separator; Θ alone means "any placement". */
 export function keyOf(ids: readonly string[]): Key {
@@ -124,14 +132,14 @@ function compileMass(m: Mass): CompiledMass {
     entries.push({ key, focal, mass });
     byKey.set(key, mass);
     byFocalId.set(focal.id, addR(byFocalId.get(focal.id) ?? ZERO, mass));
-    if (focal.id !== THETA_FOCAL.id) for (const id of focal.ids) ids.add(id);
+    if (key !== THETA) for (const id of focal.ids) ids.add(id);
   }
   const compiled: CompiledMass = {
     entries,
     byKey,
     byFocalId,
     candidateIds: [...ids].sort(),
-    vacuity: byKey.get(THETA) ?? byFocalId.get(THETA_FOCAL.id) ?? ZERO,
+    vacuity: byKey.get(THETA) ?? ZERO,
   };
   compiledMassCache.set(m, compiled);
   return compiled;
@@ -160,9 +168,9 @@ export function focused(ids: readonly string[], w: Rational = ONE, source?: stri
 }
 
 function intersectFocals(a: InternedFocal, b: InternedFocal): InternedFocal | null {
-  if (a.id === THETA_FOCAL.id) return b;
-  if (b.id === THETA_FOCAL.id) return a;
-  if (a.id === b.id) return a;
+  if (a.key === THETA) return b;
+  if (b.key === THETA) return a;
+  if (a.key === b.key) return a;
   const [small, large] = a.ids.length <= b.ids.length ? [a, b] : [b, a];
   const common = small.ids.filter((id) => large.set.has(id));
   return common.length ? internFocal(keyOf(common)) : null;
@@ -246,7 +254,7 @@ export function belief(m: Mass, c: string): Rational {
 export function plausibility(m: Mass, c: string): Rational {
   let sum = ZERO;
   for (const entry of compileMass(m).entries) {
-    if (entry.focal.id === THETA_FOCAL.id || entry.focal.set.has(c)) sum = addR(sum, entry.mass);
+    if (entry.focal.key === THETA || entry.focal.set.has(c)) sum = addR(sum, entry.mass);
   }
   return sum;
 }
@@ -317,7 +325,7 @@ export function decide(m: Mass, o: DecisionOptions): Decision {
   const belById = new Map<string, Rational>();
   let thetaMass = ZERO;
   for (const entry of compiled.entries) {
-    if (entry.focal.id === THETA_FOCAL.id) { thetaMass = addR(thetaMass, entry.mass); continue; }
+    if (entry.focal.key === THETA) { thetaMass = addR(thetaMass, entry.mass); continue; }
     for (const id of entry.focal.ids) plById.set(id, addR(plById.get(id) ?? ZERO, entry.mass));
     if (entry.focal.ids.length === 1) {
       const id = entry.focal.ids[0]!;

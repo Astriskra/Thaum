@@ -21,6 +21,7 @@ import { resolve, dirname, relative, isAbsolute, basename, join, sep } from 'nod
 import { uptime as osUptime } from 'node:os';
 import { createHash } from 'node:crypto';
 import { applyOpsToText } from './anchors.js';
+import { matchLines } from './merge3.js';
 import { plural } from './plural.js';
 import { resolveContainedPath } from './automata.js';
 import { simulateUpdate } from './update-oracle.js';
@@ -33,11 +34,13 @@ import { reviewOps } from './review.js';
 import { lshBands, lshBandSimilarity } from './similarity.js';
 import {
   journalDir, journalEntries, auditJournal, readJournal, appendJournal, lookupIdem, recordIdem, journalSignature,
-  scanJournalRowsReverse, JOURNAL_SCHEMA_VERSION,
+  scanJournalRowsReverse, JOURNAL_SCHEMA_VERSION, journalPathIndexMap, OPS_INLINE_LIMIT,
+  writeJournalOpsBlob, readJournalOpsBlob, decodeJournalRowMeta,
   type JournalBeforeKind, type JournalAfterKind,
 } from './journal.js';
 
 const sha1 = (buf: unknown): string => createHash('sha1').update(buf as any).digest('hex');
+const sha256 = (buf: unknown): string => createHash('sha256').update(buf as string | Buffer).digest('hex');
 // One decoder for every read: TextDecoder with these options is stateless.
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 let txnSeq = 0;
@@ -178,6 +181,12 @@ function removePathStrict(abs: string): boolean {
 
 function wasDeletedByJournal(root: string, relPath: string): boolean {
   try {
+    const index = journalPathIndexMap(root);
+    if (index) {
+      const entry = index.get(relPath);
+      if (!entry) return false;
+      return entry.after == null && entry.op === 'delete';
+    }
     const entries = readJournal(root).entries;
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const row = entries[i] as Record<string, unknown> | undefined;
@@ -186,6 +195,20 @@ function wasDeletedByJournal(root: string, relPath: string): boolean {
     }
   } catch { /* unreadable journal is handled by the normal validation path */ }
   return false;
+}
+
+/** Resolve the recorded ops for a transaction from inline rows or a verified blob. */
+function recordedOpsFor(
+  root: string,
+  groupRows: ReadonlyArray<Record<string, any>>,
+): { ops?: Op[]; error?: string } {
+  const inline = groupRows.find((r) => Array.isArray(r.ops));
+  if (inline) return { ops: inline.ops as Op[] };
+  const blobRow = groupRows.find((r) => typeof r.opsBlob === 'string');
+  if (!blobRow) return {};
+  const blob = readJournalOpsBlob(root, blobRow.opsBlob);
+  if (!blob.ok) return { error: blob.reason };
+  return { ops: blob.ops as Op[] };
 }
 
 /**
@@ -458,8 +481,166 @@ export interface ReadText {
   text?: string;
   bom?: boolean;
   eol?: string;
+  /** One terminator per line, in order; '' for a final line without newline. */
+  terminators?: EolTerminator[];
+  mixedEol?: boolean;
   invalidUtf8?: boolean;
 }
+
+export type EolTerminator = '' | '\n' | '\r\n' | '\r';
+
+export interface TextLayout {
+  /** LF-normalized text (one newline per original line terminator). */
+  normalized: string;
+  terminators: EolTerminator[];
+}
+
+function isEolTerminator(value: unknown): value is EolTerminator {
+  return value === '' || value === '\n' || value === '\r\n' || value === '\r';
+}
+
+/** Scan raw text into normalized LF text plus its exact per-line terminator vector. */
+export function textLayoutOf(raw: string): TextLayout {
+  const lines: string[] = [];
+  const terminators: EolTerminator[] = [];
+  let start = 0;
+  let i = 0;
+  while (i < raw.length) {
+    const c = raw.charCodeAt(i);
+    if (c === 13 || c === 10) {
+      lines.push(raw.slice(start, i));
+      if (c === 13 && raw.charCodeAt(i + 1) === 10) { terminators.push('\r\n'); i += 2; }
+      else if (c === 13) { terminators.push('\r'); i += 1; }
+      else { terminators.push('\n'); i += 1; }
+      start = i;
+      continue;
+    }
+    i += 1;
+  }
+  if (start < raw.length) {
+    lines.push(raw.slice(start));
+    terminators.push('');
+  }
+  const normalized = lines.length
+    ? `${lines.join('\n')}${terminators[terminators.length - 1] !== '' ? '\n' : ''}`
+    : '';
+  return { normalized, terminators };
+}
+
+function splitNormalizedLines(normalized: string): { lines: string[]; trailingNewline: boolean } {
+  if (!normalized) return { lines: [], trailingNewline: false };
+  const trailingNewline = normalized.endsWith('\n');
+  const lines = normalized.split('\n');
+  if (trailingNewline) lines.pop();
+  return { lines, trailingNewline };
+}
+
+function uniformTerminatorsFor(normalized: string, eol: string): EolTerminator[] {
+  const { lines, trailingNewline } = splitNormalizedLines(normalized);
+  const sep: EolTerminator = isEolTerminator(eol) && eol !== '' ? eol : '\n';
+  return lines.map((_line, idx) => (idx < lines.length - 1 || trailingNewline ? sep : ''));
+}
+
+export function hasMixedTerminators(terminators: readonly EolTerminator[] | undefined): boolean {
+  if (!terminators) return false;
+  const seen = new Set<EolTerminator>();
+  for (const t of terminators) if (t !== '') seen.add(t);
+  return seen.size > 1;
+}
+
+/** Encode normalized LF text using an exact per-line terminator vector. */
+export function encodeWithTerminators(
+  text: unknown,
+  terminators: readonly EolTerminator[] | undefined,
+  opts: { bom?: boolean; eol?: string } = {},
+): string {
+  const normalized = String(text ?? '');
+  const bom = opts.bom === true ? '\uFEFF' : '';
+  if (!normalized) return bom;
+  const { lines, trailingNewline } = splitNormalizedLines(normalized);
+  const sep: EolTerminator = isEolTerminator(opts.eol) && opts.eol !== '' ? opts.eol : '\n';
+  const vector = terminators && terminators.length === lines.length
+    ? terminators
+    : uniformTerminatorsFor(normalized, sep);
+  let out = bom;
+  for (let i = 0; i < lines.length; i += 1) {
+    out += lines[i]!;
+    let term = vector[i] ?? (i < lines.length - 1 || trailingNewline ? sep : '');
+    if (i < lines.length - 1 && term === '') term = sep;
+    if (i === lines.length - 1 && !trailingNewline) term = '';
+    out += term;
+  }
+  return out;
+}
+
+/** Compact journal encoding of a terminator vector: one digit per line. */
+export function encodeTerminatorVector(terminators: readonly EolTerminator[]): string {
+  return terminators.map((t) => (t === '' ? '0' : t === '\n' ? '1' : t === '\r\n' ? '2' : '3')).join('');
+}
+
+export function decodeTerminatorVector(code: unknown): EolTerminator[] | undefined {
+  if (typeof code !== 'string' || !/^[0-3]*$/.test(code)) return undefined;
+  const out: EolTerminator[] = [];
+  for (const ch of code) out.push(ch === '0' ? '' : ch === '1' ? '\n' : ch === '2' ? '\r\n' : '\r');
+  return out;
+}
+
+/**
+ * Map a pre-edit terminator vector through a text update.
+ *
+ * Surviving lines keep their exact original terminators. Replaced lines inherit
+ * the terminator of the displaced line (one-for-one) so editing line content
+ * never rewrites its ending; inserted lines use the file's dominant EOL. The
+ * final boundary always matches whether the edited text ends in a newline.
+ */
+export function deriveTerminators(
+  beforeText: string,
+  beforeTerminators: readonly EolTerminator[] | undefined,
+  afterText: string,
+  dominantEol: string,
+): EolTerminator[] {
+  const before = splitNormalizedLines(beforeText);
+  const after = splitNormalizedLines(afterText);
+  const sep: EolTerminator = isEolTerminator(dominantEol) && dominantEol !== '' ? dominantEol : '\n';
+  const aTerms: readonly EolTerminator[] = beforeTerminators && beforeTerminators.length === before.lines.length
+    ? beforeTerminators
+    : uniformTerminatorsFor(beforeText, sep);
+  const out: EolTerminator[] = new Array(after.lines.length);
+  const matches = matchLines(before.lines, after.lines);
+  const pairs = [...matches.entries()].sort((x, y) => x[0] - y[0]);
+  const fillGap = (aLo: number, aHi: number, bLo: number, bHi: number): void => {
+    const oldCount = aHi - aLo;
+    for (let j = bLo; j < bHi; j += 1) {
+      const k = j - bLo;
+      out[j] = k < oldCount ? aTerms[aLo + k]! : sep;
+    }
+  };
+  let aiPrev = 0;
+  let biPrev = 0;
+  for (const [ai, bi] of pairs) {
+    fillGap(aiPrev, ai, biPrev, bi);
+    out[bi] = aTerms[ai]!;
+    aiPrev = ai + 1;
+    biPrev = bi + 1;
+  }
+  fillGap(aiPrev, before.lines.length, biPrev, after.lines.length);
+  for (let j = 0; j < after.lines.length; j += 1) {
+    const last = j === after.lines.length - 1;
+    if (!last) {
+      if (out[j] === '') out[j] = sep;
+    } else {
+      if (after.trailingNewline) {
+        if (out[j] === '') out[j] = sep;
+      } else {
+        out[j] = '';
+      }
+    }
+  }
+  return out;
+}
+
+function unusedEolTie(_text: string): boolean { return false; }
+void unusedEolTie;
 
 export type EolKind = 'lf' | 'crlf' | 'cr';
 export interface EolProfile {
@@ -518,8 +699,16 @@ function readTextFile(abs: string): ReadText {
   const bom = decoded.charCodeAt(0) === 0xfeff;
   const text = bom ? decoded.slice(1) : decoded;
   const profile = detectEolProfile(text);
-  const normalized = normalizeTextForProfile(text, profile);
-  return { binary: false, buf, text: normalized, bom, eol: profile.separator };
+  const layout = textLayoutOf(text);
+  return {
+    binary: false,
+    buf,
+    text: layout.normalized,
+    bom,
+    eol: profile.separator,
+    terminators: layout.terminators,
+    mixedEol: hasMixedTerminators(layout.terminators),
+  };
 }
 
 function encodeText(text: unknown, { bom = false, eol = '\n' }: { bom?: boolean; eol?: string } = {}): string {
@@ -746,6 +935,20 @@ export class TxnProtocol {
     this.phase.transition(to);
   }
 
+  begin(): void {
+    this.transition('begun');
+    this.record('begun');
+  }
+
+  markCommitted(): void {
+    this.record('committed');
+  }
+
+  abort(): void {
+    this.transition('aborted');
+    this.record('aborted');
+  }
+
   record(state: TxnState): void {
     if (this.durableState === state) return;
     appendTxnState(this.root, this.txn, state);
@@ -910,7 +1113,9 @@ export function replayJournal(root: string): ReplayReport {
   const lastByPath = new Map<string, Record<string, any>>();
 
   for (const group of groups) {
-    const recorded = group.rows.find((r) => Array.isArray(r.ops))?.ops as Op[] | undefined;
+    const recordedResult = recordedOpsFor(root, group.rows);
+    const recorded = recordedResult.ops;
+    const recordedError = recordedResult.error;
     const moveFromTo = new Map<string, string>();
     const moveToFrom = new Map<string, string>();
     for (const o of recorded || []) {
@@ -928,6 +1133,11 @@ export function replayJournal(root: string): ReplayReport {
         rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: true, note });
       };
 
+      const meta = decodeJournalRowMeta(row);
+      if (!meta.ok) {
+        rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: meta.reason });
+        continue;
+      }
       if (op === 'move') { skip('a move is replayed by its source row'); continue; }
       if (op === 'symlink' || typeof row.symlink === 'string') {
         const target = String(row.symlink ?? '');
@@ -978,6 +1188,10 @@ export function replayJournal(root: string): ReplayReport {
         }
         checked += 1;
         rows.push({ txn: group.txn, path, op, expected, replayed: want, ok: true });
+        continue;
+      }
+      if (recordedError) {
+        rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: recordedError });
         continue;
       }
       if (!recorded) { skip('no transformation recorded (journal predates provenance)'); continue; }
@@ -1039,11 +1253,20 @@ export function replayJournal(root: string): ReplayReport {
         bom = pre.bom === true;
         eol = pre.eol || '\n';
       }
+      let replayTerms: EolTerminator[] | undefined;
       if (v2Row) {
         // v2 records the post-image encoding explicitly, which matters when a
         // move carries bytes between files with different EOL/BOM settings.
         eol = String(row.eol);
         bom = row.bom === true;
+        if (row.terminatorCodes !== undefined) {
+          const decoded = decodeTerminatorVector(row.terminatorCodes);
+          if (!decoded) {
+            rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: 'schema v2 row has invalid terminator metadata' });
+            continue;
+          }
+          replayTerms = decoded;
+        }
       }
 
       // Move source rows are deletions. Other ops for the path are applied in
@@ -1075,7 +1298,7 @@ export function replayJournal(root: string): ReplayReport {
         }
       }
 
-      const replayed = text == null ? null : sha1(Buffer.from(encodeText(text, { bom, eol }), 'utf8'));
+      const replayed = text == null ? null : sha1(Buffer.from(encodeWithTerminators(text, replayTerms, { bom, eol }), 'utf8'));
       let ok = expected === 'absent' ? replayed == null : replayed === expected;
       let note: string | undefined;
       if (ok && row.modeChanged && row.mode != null && process.platform !== 'win32') {
@@ -1163,7 +1386,9 @@ function deriveRowPostImage(
     return { ok: true, kind: 'symlink', target };
   }
   if (op === 'delete' || row.after == null) return { ok: true, kind: 'delete' };
-  const recorded = groupRows.find((r) => Array.isArray(r.ops))?.ops as Op[] | undefined;
+  const recordedResult = recordedOpsFor(root, groupRows);
+  if (recordedResult.error) return { ok: false, error: recordedResult.error };
+  const recorded = recordedResult.ops;
   if (!recorded) return { ok: false, error: 'no transformation recorded (journal predates provenance)' };
   const applyPolicy = groupRows.find((r) => r.applyOpts)?.applyOpts || {};
   const moveToFrom = new Map<string, string>();
@@ -1204,11 +1429,17 @@ function deriveRowPostImage(
     bom = pre.bom === true;
     eol = pre.eol || '\n';
   }
+  let replayTerms: EolTerminator[] | undefined;
   if (v2Row) {
-    if (row.eol !== '\n' && row.eol !== '\r\n') return { ok: false, error: 'schema v2 row has invalid eol metadata' };
+    if (row.eol !== '\n' && row.eol !== '\r\n' && row.eol !== '\r') return { ok: false, error: 'schema v2 row has invalid eol metadata' };
     if (typeof row.bom !== 'boolean') return { ok: false, error: 'schema v2 row is missing bom metadata' };
     eol = row.eol;
     bom = row.bom;
+    if (row.terminatorCodes !== undefined) {
+      const decoded = decodeTerminatorVector(row.terminatorCodes);
+      if (!decoded) return { ok: false, error: 'schema v2 row has invalid terminator metadata' };
+      replayTerms = decoded;
+    }
   }
 
   const pathOps = recorded.filter((o) => o.kind !== 'move' && o.path === path);
@@ -1227,7 +1458,7 @@ function deriveRowPostImage(
     text = applied.text;
   }
   if (text == null) return { ok: true, kind: 'delete' };
-  const buf = Buffer.from(encodeText(text, { bom, eol }), 'utf8');
+  const buf = Buffer.from(encodeWithTerminators(text, replayTerms, { bom, eol }), 'utf8');
   if (row.after != null && sha1(buf) !== String(row.after)) {
     return { ok: false, error: `derived post-image hash does not match the journal record for ${path}` };
   }
@@ -1241,6 +1472,75 @@ function deriveRowPostImage(
  * by re-deriving each post-image from the backup + recorded ops. Drift (work
  * that changed after the transaction) is refused unless `force` is set.
  */
+export type RecoveryDecision = 'restore' | 'remove' | 'forward' | 'already-applied' | 'refuse' | 'legacy-refuse';
+
+export interface RecoveryClassification {
+  decision: RecoveryDecision;
+  reason: string;
+}
+
+/**
+ * Pure recovery classifier: decides what recovery should do for one journal row
+ * from its recorded metadata, current content hash and options. Kept side-effect
+ * free so the table is testable without touching the worktree.
+ */
+export function classifyRecovery(
+  row: Record<string, any>,
+  currentHash: string | null,
+  opts: { uncommitted?: boolean; rollForward?: boolean; force?: boolean; currentSymlink?: string | null } = {},
+): RecoveryClassification {
+  const rollForward = opts.rollForward === true;
+  const force = opts.force === true;
+  const uncommitted = opts.uncommitted === true;
+  const schema = Number(row?.schema ?? 1);
+  const op = String(row?.op ?? '');
+  if (schema < JOURNAL_SCHEMA_VERSION && (op === 'symlink' || typeof row?.symlink === 'string')) {
+    return { decision: 'legacy-refuse', reason: 'legacy v1 symlink row has no recorded pre-image kind' };
+  }
+  const post = row?.after == null ? null : String(row.after);
+  const pre = row?.backup == null ? null : String(row.backup);
+  const symlinkTarget = row?.symlink != null ? String(row.symlink) : null;
+  if (symlinkTarget !== null) {
+    if (opts.currentSymlink === symlinkTarget) return { decision: 'already-applied', reason: 'symlink already has the recorded target' };
+    if (rollForward) {
+      if (!force && !uncommitted && opts.currentSymlink != null && row?.beforeSymlink != null && opts.currentSymlink !== String(row.beforeSymlink)) {
+        return { decision: 'refuse', reason: 'symlink target changed since the transaction; refusing to overwrite newer work' };
+      }
+      return { decision: 'forward', reason: 'roll forward to the recorded symlink target' };
+    }
+    if (!force && !uncommitted && opts.currentSymlink != null && opts.currentSymlink !== symlinkTarget) {
+      return { decision: 'refuse', reason: 'symlink target changed since the transaction; refusing to overwrite newer work' };
+    }
+    return row?.beforeKind === 'absent'
+      ? { decision: 'remove', reason: 'restore the absent pre-image by removing the symlink' }
+      : { decision: 'restore', reason: 'restore the recorded pre-image' };
+  }
+  if (rollForward) {
+    if (post !== null && currentHash === post) return { decision: 'already-applied', reason: 'file already holds the recorded post-image' };
+    const preMatches = op === 'create' || (op === 'symlink' && pre == null)
+      ? currentHash === null
+      : pre != null && currentHash === pre;
+    if (!preMatches && !force) return { decision: 'refuse', reason: 'file changed since the transaction; refusing to overwrite newer work' };
+    return post === null
+      ? { decision: 'remove', reason: 'roll forward to the recorded deletion' }
+      : { decision: 'forward', reason: 'roll forward to the recorded post-image' };
+  }
+  if (post !== null && currentHash === post) {
+    if (!force && !uncommitted) {
+      return { decision: 'restore', reason: 'roll back the recorded post-image to its pre-image' };
+    }
+    return { decision: 'restore', reason: 'restore the recorded pre-image' };
+  }
+  const beforeKind = row?.beforeKind;
+  if (beforeKind === 'absent' || (pre == null && post == null)) {
+    return { decision: 'remove', reason: 'restore the absent pre-image' };
+  }
+  if (!force && !uncommitted && currentHash != null && pre != null && currentHash !== pre && currentHash !== post) {
+    return { decision: 'refuse', reason: 'file changed since the transaction; refusing to overwrite newer work' };
+  }
+  return { decision: 'restore', reason: 'restore the recorded pre-image' };
+}
+
 export function recoverLast(root: string, opts: Opts = {}): {
   txn?: unknown;
   restored: number;
@@ -1583,15 +1883,21 @@ export function recoverLast(root: string, opts: Opts = {}): {
 
 /* ----------------------------------- lock --------------------------------- */
 
-interface LockLease {
+export interface LegacyPidLease {
+  kind: 'legacy-pid';
+  pid: number;
+}
+
+export interface JsonLease {
+  kind: 'json';
   pid: number;
   bootId: string | null;
   startTime: string | null;
   token?: string;
   at?: number;
-  /** Pre-lease lock files contained only the decimal pid. */
-  legacy?: boolean;
 }
+
+export type LockLease = LegacyPidLease | JsonLease;
 
 function bootIdsConflict(owner: string | null | undefined, current: string | null | undefined): boolean {
   if (!owner || !current || owner === current) return false;
@@ -1634,13 +1940,14 @@ function parseLockLease(raw: string): LockLease | null {
   if (!text) return null;
   if (/^\d+$/.test(text)) {
     const pid = Number(text);
-    return pid > 0 ? { pid, bootId: null, startTime: null, legacy: true } : null;
+    return pid > 0 ? { kind: 'legacy-pid', pid } : null;
   }
   try {
     const row = JSON.parse(text);
     const pid = Number(row?.pid);
     if (!row || typeof row !== 'object' || !Number.isInteger(pid) || pid <= 0) return null;
     return {
+      kind: 'json',
       pid,
       bootId: typeof row.bootId === 'string' && row.bootId ? row.bootId : null,
       startTime: typeof row.startTime === 'string' && row.startTime ? row.startTime : null,
@@ -1660,6 +1967,7 @@ function withLock<T>(root: string, fn: () => T): T {
   const lock = join(dir, 'lock');
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const lease: LockLease = {
+      kind: 'json',
       pid: process.pid,
       bootId: currentBootId(),
       startTime: processStartTime(process.pid),
@@ -1693,7 +2001,7 @@ function withLock<T>(root: string, fn: () => T): T {
         try { process.kill(pid, 0); alive = true; } catch (e) {
           alive = (e as NodeJS.ErrnoException).code === 'EPERM';
         }
-        if (alive && leaseRow && !leaseRow.legacy) {
+        if (alive && leaseRow && leaseRow.kind === 'json') {
           const boot = currentBootId();
           if (bootIdsConflict(leaseRow.bootId, boot)) {
             alive = false;
@@ -1734,7 +2042,7 @@ function withLock<T>(root: string, fn: () => T): T {
     } finally {
       try {
         const current = parseLockLease(readFileSync(lock, 'utf8'));
-        if (current?.token === lease.token) unlinkSync(lock);
+        if (current && current.kind === 'json' && lease.kind === 'json' && current.token === lease.token) unlinkSync(lock);
       } catch { /* lock already released or replaced */ }
     }
   }
@@ -1918,11 +2226,17 @@ export class FileState {
   private currentSymlinkFlag: boolean;
   private currentDangling: boolean;
   private stagedTmp: string | undefined;
+  private replaceLink = false;
+  private mixedEolFlag = false;
+  private currentTerminators: EolTerminator[] | undefined;
 
   constructor(
     abs: string,
     before: FileImage,
-    init: { text?: string | null; mode?: number | null; bom?: boolean; eol?: string; symlinkTarget?: string; dangling?: boolean } = {},
+    init: {
+      text?: string | null; mode?: number | null; bom?: boolean; eol?: string;
+      symlinkTarget?: string; dangling?: boolean; mixedEol?: boolean; terminators?: readonly EolTerminator[];
+    } = {},
   ) {
     this.abs = abs;
     this.before = before;
@@ -1935,6 +2249,8 @@ export class FileState {
       : (before.kind === 'symlink' ? before.target : undefined);
     this.currentSymlinkFlag = before.kind === 'symlink';
     this.currentDangling = init.dangling !== undefined ? init.dangling : (before.kind === 'symlink' ? before.dangling : false);
+    this.mixedEolFlag = init.mixedEol === true;
+    this.currentTerminators = init.terminators ? [...init.terminators] : undefined;
   }
 
   static absent(abs: string): FileState {
@@ -1949,6 +2265,11 @@ export class FileState {
   get originalSymlink(): string | undefined { return this.before.kind === 'symlink' ? this.before.target : undefined; }
   get binary(): boolean { return this.before.kind === 'file' ? this.before.binary : false; }
   get invalidUtf8(): boolean { return this.before.kind === 'file' ? this.before.invalidUtf8 : false; }
+  get mixedEol(): boolean { return this.mixedEolFlag; }
+  get terminators(): readonly EolTerminator[] | undefined { return this.currentTerminators; }
+  setTerminators(value: readonly EolTerminator[] | undefined): void {
+    this.currentTerminators = value ? [...value] : undefined;
+  }
   get text(): string | null { return this.currentText; }
   set text(value: string | null) { this.currentText = value; }
   get bom(): boolean { return this.currentBom; }
@@ -1969,25 +2290,31 @@ export class FileState {
   set dangling(value: boolean) { this.currentDangling = value; }
   get tmp(): string | undefined { return this.stagedTmp; }
   set tmp(value: string | undefined) { this.stagedTmp = value; }
+  /** True when a move replaces a symlink directory entry rather than writing through it. */
+  get replacesSymlinkPath(): boolean { return this.replaceLink; }
+  markReplaceSymlinkPath(): void { this.replaceLink = true; }
   get pending(): PendingChange { return this.pendingChange; }
 
   applyWrite(text: string, mode: number | null = null): void {
     this.pendingChange = { kind: 'write', text };
     this.currentText = text;
+    this.currentTerminators = undefined;
     this.currentSymlinkFlag = false;
     this.currentSymlink = undefined;
     this.currentDangling = false;
     if (mode != null) this.currentMode = mode;
   }
 
-  applyUpdate(text: string): void {
+  applyUpdate(text: string, terminators?: readonly EolTerminator[]): void {
     this.pendingChange = { kind: 'write', text };
     this.currentText = text;
+    this.currentTerminators = terminators ? [...terminators] : undefined;
   }
 
   applyDelete(): void {
     this.pendingChange = { kind: 'delete' };
     this.currentText = null;
+    this.currentTerminators = undefined;
   }
 
   applyChmod(mode: number): void {
@@ -2001,6 +2328,7 @@ export class FileState {
       this.currentSymlinkFlag = true;
       this.currentSymlink = target;
       this.currentText = null;
+      this.currentTerminators = undefined;
       this.currentDangling = false;
       this.currentBom = false;
       this.currentEol = '\n';
@@ -2010,6 +2338,7 @@ export class FileState {
       this.currentSymlinkFlag = false;
       this.currentSymlink = undefined;
       this.currentText = from.text;
+      this.currentTerminators = from.terminators ? [...from.terminators] : undefined;
       this.currentDangling = false;
       this.currentBom = from.bom;
       this.currentEol = from.eol;
@@ -2107,6 +2436,8 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       eol: read?.eol ?? '\n',
       ...(symlinkTarget !== undefined ? { symlinkTarget } : {}),
       dangling,
+      mixedEol: read?.mixedEol === true,
+      ...(read?.terminators ? { terminators: read.terminators } : {}),
     });
     state.set(abs, st);
     return st;
@@ -2187,13 +2518,14 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     const report = reviewOps(reviewable, opts);
     if (!report.ok) {
       const reviewErrors = report.issues.filter((i) => i.level === 'error').map((i) => i.message);
+      const effectiveErrors = reviewErrors.length ? reviewErrors : ['review blocked the plan without an error-level finding'];
       return {
         applied: NO_LANDED,
         dryRun,
         results: [...results],
-        errors: reviewErrors,
-        failures: report.issues.filter((i) => i.level === 'error').map((i) => ({
-          path: canonicalRelPath(i.path ?? ''),
+        errors: effectiveErrors,
+        failures: (reviewErrors.length ? report.issues.filter((i) => i.level === 'error') : [{ level: 'error' as const, code: 'review', message: effectiveErrors[0]! }]).map((i) => ({
+          path: canonicalRelPath((i as { path?: string }).path ?? ''),
           code: 'review' as const,
           detail: i.message,
         })),
@@ -2241,7 +2573,6 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     }
 
     const relPath = canonicalRelPath(primary);
-    if (!claimTarget(abs, relPath)) continue;
     const roleClaim = classifyFileRole(relPath, { ...opts, root: rootAbs });
     const roleValue = roleClaim.value;
     if (roleValue && isExcludedFileRole(roleValue.role) && !isExplicitlyAllowedTarget(relPath, opts)) {
@@ -2261,6 +2592,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       });
       continue;
     }
+    if (!claimTarget(abs, relPath)) continue;
 
     if (op.kind === 'add' || op.kind === 'write') {
       const st = getState(abs);
@@ -2325,7 +2657,14 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       const to = getState(toAbs);
       if (!from || !to) continue;
       if (from.original == null && !from.dangling && !from.isSymlink) { errors.push(`cannot move ${primary}: file does not exist`); continue; }
+      const fromReal = resolveWriteTarget(abs);
+      const toReal = resolveWriteTarget(toAbs);
+      if (fromReal === toAbs || toReal === abs || fromReal === toReal) {
+        errors.push(`cannot move ${primary} onto itself (both resolve to ${relative(rootAbs, fromReal) || fromReal})`);
+        continue;
+      }
       if ((to.original != null || to.dangling || to.isSymlink) && !force) { errors.push(`move target ${op.to} already exists; use force to overwrite`); continue; }
+      if (to.before.kind === 'symlink') to.markReplaceSymlinkPath();
       to.applyCopyFrom(from);
       from.applyDelete();
       mark(from);
@@ -2392,7 +2731,9 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
         continue;
       }
       if (changed) {
-        st.applyUpdate(text);
+        const beforeText = st.text ?? '';
+        const afterTerms = deriveTerminators(beforeText, st.terminators, text, st.eol);
+        st.applyUpdate(text, afterTerms);
         mark(st);
         results.push({ kind: 'update', path: op.path, action: 'edit', hunks: changed, ...(modeChanged ? { modeChanged: true } : {}) });
       } else if (already && !results.some((r) => r.path === op.path && r.action === 'already-applied')) {
@@ -2480,7 +2821,6 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   let commitFailure: string | null = null;
   let replayed: ApplyResult | null = null;
   let journalBlocked: string | null = null;
-  let lockError: string | null = null;
   let postCommitVerification: { checked: number; mismatches: number } | null = null;
 
   const txnProtocol = new TxnProtocol(rootAbs, txn);
@@ -2559,10 +2899,11 @@ interface PlanRow {
         });
         continue;
       }
-      const target = st.original ? resolveWriteTarget(abs) : abs;
-      const nextBuf = Buffer.from(encodeText(st.text ?? '', { bom: st.bom, eol: st.eol }), 'utf8');
+      const preserveLink = st.before.kind === 'symlink' && !st.replacesSymlinkPath;
+      const target = st.original && preserveLink ? resolveWriteTarget(abs) : abs;
+      const nextBuf = Buffer.from(encodeWithTerminators(st.text ?? '', st.terminators, { bom: st.bom, eol: st.eol }), 'utf8');
       const modeChanged = st.mode != null && st.originalMode != null && st.mode !== st.originalMode;
-      if (st.original && st.original.equals(nextBuf) && !modeChanged) continue;
+      if (st.original && st.original.equals(nextBuf) && !modeChanged && !st.replacesSymlinkPath) continue;
       plan.push({
         abs, target, rel, st, before, after: afterImageOf(st, nextBuf), nextBuf,
         ...(modeChanged ? { modeChanged: true } : {}),
@@ -2582,7 +2923,8 @@ interface PlanRow {
         continue;
       }
       const rechecked = containedPath(rootAbs, p.rel);
-      const liveTarget = p.st.isSymlink ? p.abs : (p.st.original ? resolveWriteTarget(p.abs) : p.abs);
+      const preserveLink = p.st.before.kind === 'symlink' && !p.st.replacesSymlinkPath;
+      const liveTarget = p.st.isSymlink ? p.abs : (p.st.original && preserveLink ? resolveWriteTarget(p.abs) : p.abs);
       if (!rechecked || resolve(liveTarget) !== resolve(p.target)) {
         conflicts.push({ path: p.rel, expected: recorded ?? 'absent', actual: current, reason: 'changed-since-read' });
         continue;
@@ -2645,6 +2987,9 @@ interface PlanRow {
     // names a reader of the provenance looks for.
     const at = new Date().toISOString();
     let firstRow = true;
+    const inlineOps = ops || [];
+    const inlineBytes = Buffer.byteLength(JSON.stringify(inlineOps), 'utf8');
+    const opsBlobMeta = inlineBytes > OPS_INLINE_LIMIT ? writeJournalOpsBlob(rootAbs, inlineOps) : null;
     try {
     for (const p of plan) {
       const backup = p.st.original ? backupBuffer(rootAbs, p.st.original) : null;
@@ -2659,11 +3004,15 @@ interface PlanRow {
       const rowModeChanged = afterKind !== 'symlink' && p.st.mode != null && p.st.originalMode != null && p.st.mode !== p.st.originalMode;
       const imageEol = p.after.kind === 'file' ? p.after.eol : '\n';
       const imageBom = p.after.kind === 'file' ? p.after.bom : false;
+      const mixedVector = p.after.kind === 'file' && hasMixedTerminators(p.st.terminators) && p.st.terminators
+        ? encodeTerminatorVector(p.st.terminators)
+        : undefined;
       prevHash = appendJournal(rootAbs, {
         schema: JOURNAL_SCHEMA_VERSION,
         contentEncoding: 'utf8',
         eol: imageEol,
         bom: imageBom,
+        ...(mixedVector !== undefined ? { terminatorCodes: mixedVector } : {}),
         beforeKind,
         afterKind,
         txn,
@@ -2676,6 +3025,7 @@ interface PlanRow {
             : 'delete',
         path: p.rel,
         before: backup,
+        ...(backup && p.st.original ? { backupSha256: sha256(p.st.original) } : {}),
         after,
         backup,
         mode: p.st.mode,
@@ -2689,7 +3039,9 @@ interface PlanRow {
         outputHash: after ?? 'absent',
         ...(parents.length ? { parents } : {}),
         ...(firstRow ? {
-          ops: ops || [],
+          ...(opsBlobMeta
+            ? { opsBlob: opsBlobMeta.hash, opsBytes: opsBlobMeta.size }
+            : { ops: inlineOps }),
           applyOpts: { fuzzy, keepTrailingWs: opts.keepTrailingWs, lang: opts.lang },
         } : {}),
       }, prevHash);
@@ -2808,12 +3160,6 @@ interface PlanRow {
   }
 
   if (replayed) return replayed;
-  if (lockError) {
-    return {
-      applied: NO_LANDED, dryRun: false, results: [...results], errors: [lockError], blocked: true, journal: journalPath,
-      failures: [{ path: '', code: 'lock', detail: lockError }],
-    };
-  }
   if (journalBlocked) {
     return {
       applied: NO_LANDED, dryRun: false, results: [], errors: [journalBlocked], blocked: true, journal: journalPath,

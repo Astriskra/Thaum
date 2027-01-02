@@ -30,7 +30,6 @@ test('calc: strips the opencode @N@ tail from expressions', () => {
     expr: '2 + 2',
     rhs: null,
     terminator: null,
-    equation: false,
   });
   assert.equal(calc('2 + 2\n\n@1@'), '2 + 2 = 4');
   assert.equal(calc('2 + 2?\n\n@2@'), '2 + 2 = 4');
@@ -49,7 +48,6 @@ test('calc: trailing = / =? / 等于几 / 等于多少 are stripped', () => {
     expr: '1+1',
     rhs: null,
     terminator: '=',
-    equation: false,
   });
   assert.equal(calc('1+1=?'), '1 + 1 = 2');
   assert.equal(calc('2+2=?'), '2 + 2 = 4');

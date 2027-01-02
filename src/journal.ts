@@ -23,7 +23,7 @@
 
 import {
   readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync,
-  openSync, fsyncSync, closeSync, statSync, readSync,
+  openSync, fsyncSync, closeSync, statSync, readSync, unlinkSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -34,6 +34,174 @@ import { record } from './metrics.js';
 /** The directory holding the journal, backups and index for one repo root. */
 export function journalDir(root: string): string {
   return config.journalDir ? resolve(root, config.journalDir) : join(root, '.thaum');
+}
+
+const PATH_INDEX = 'path-index.json';
+const OPS_DIR = 'ops';
+export const OPS_INLINE_LIMIT = 4096;
+
+export interface JournalPathEntry {
+  path: string;
+  hash: string;
+  txn: string;
+  op: string;
+  after: string | null;
+}
+
+const pathIndexCache = new Map<string, { sig: string; head: string; map: Map<string, JournalPathEntry> }>();
+const PATH_INDEX_CACHE_LIMIT = 16;
+
+/**
+ * Persisted per-path index: newest journal row for each path. It is a hint
+ * keyed to the chain head; a missing/stale/corrupt sidecar returns null and
+ * callers fall back to the reverse scan (never a wrong answer).
+ */
+export function journalPathIndexMap(root: string): Map<string, JournalPathEntry> | null {
+  const dir = journalDir(root);
+  const file = join(dir, PATH_INDEX);
+  const head = readHead(root);
+  if (!head || !head.hash) return null;
+  const sig = fileStamp(file);
+  const key = `${resolve(root)}|${dir}`;
+  const cached = pathIndexCache.get(key);
+  if (cached && cached.sig === sig && cached.head === head.hash) {
+    return new Map(cached.map);
+  }
+  if (sig === 'absent') return null;
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    if (!raw || raw.version !== 1 || raw.head !== head.hash || !raw.entries || typeof raw.entries !== 'object') return null;
+    const map = new Map<string, JournalPathEntry>();
+    for (const [path, entry] of Object.entries(raw.entries as Record<string, unknown>)) {
+      if (!entry || typeof entry !== 'object') return null;
+      const e = entry as Record<string, unknown>;
+      if (typeof e.hash !== 'string' || typeof e.txn !== 'string' || typeof e.op !== 'string') return null;
+      map.set(path, {
+        path,
+        hash: e.hash,
+        txn: e.txn,
+        op: e.op,
+        after: e.after == null ? null : String(e.after),
+      });
+    }
+    if (pathIndexCache.size >= PATH_INDEX_CACHE_LIMIT && !pathIndexCache.has(key)) {
+      const oldest = pathIndexCache.keys().next().value;
+      if (oldest !== undefined) pathIndexCache.delete(oldest);
+    }
+    pathIndexCache.set(key, { sig, head: head.hash, map: new Map(map) });
+    return map;
+  } catch {
+    return null;
+  }
+}
+
+function writePathIndex(root: string, headHash: string, map: Map<string, JournalPathEntry>): void {
+  const dir = journalDir(root);
+  const file = join(dir, PATH_INDEX);
+  const entries: Record<string, JournalPathEntry> = {};
+  for (const [path, entry] of [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]))) entries[path] = entry;
+  const payload = `${JSON.stringify({ version: 1, head: headHash, entries })}\n`;
+  const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`;
+  try {
+    writeDurable(tmp, payload);
+    renameSync(tmp, file);
+    const key = `${resolve(root)}|${dir}`;
+    pathIndexCache.set(key, { sig: fileStamp(file), head: headHash, map: new Map(map) });
+  } catch {
+    try { unlinkSync(tmp); } catch { /* best effort */ }
+  }
+}
+
+function rebuildPathIndex(root: string, headHash: string): Map<string, JournalPathEntry> {
+  const map = new Map<string, JournalPathEntry>();
+  for (const row of readJournal(root).entries) {
+    const path = typeof row.path === 'string' ? row.path : '';
+    if (!path || typeof row.hash !== 'string') continue;
+    map.set(path, {
+      path,
+      hash: row.hash,
+      txn: String(row.txn ?? ''),
+      op: String(row.op ?? ''),
+      after: row.after == null ? null : String(row.after),
+    });
+  }
+  writePathIndex(root, headHash, map);
+  return map;
+}
+
+function updatePathIndex(root: string, row: JournalRow, hash: string, previousHead: string): void {
+  const dir = journalDir(root);
+  const file = join(dir, PATH_INDEX);
+  let map: Map<string, JournalPathEntry>;
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    if (raw && raw.version === 1 && raw.head === previousHead && raw.entries && typeof raw.entries === 'object') {
+      map = new Map<string, JournalPathEntry>();
+      for (const [path, entry] of Object.entries(raw.entries as Record<string, unknown>)) {
+        const e = entry as Record<string, unknown>;
+        if (!e || typeof e.hash !== 'string') continue;
+        map.set(path, { path, hash: e.hash, txn: String(e.txn ?? ''), op: String(e.op ?? ''), after: e.after == null ? null : String(e.after) });
+      }
+    } else {
+      map = rebuildPathIndex(root, hash);
+      return;
+    }
+  } catch {
+    map = rebuildPathIndex(root, hash);
+    return;
+  }
+  const path = typeof row.path === 'string' ? row.path : '';
+  if (path) {
+    map.set(path, {
+      path,
+      hash,
+      txn: String(row.txn ?? ''),
+      op: String(row.op ?? ''),
+      after: row.after == null ? null : String(row.after),
+    });
+  }
+  writePathIndex(root, hash, map);
+}
+
+/** Store a large ops array content-addressed and return its sha256 address. */
+export function writeJournalOpsBlob(root: string, ops: unknown): { hash: string; size: number } {
+  const json = JSON.stringify(ops ?? []);
+  const hash = createHash('sha256').update(json).digest('hex');
+  const dir = join(journalDir(root), OPS_DIR);
+  const file = join(dir, hash);
+  mkdirSync(dir, { recursive: true });
+  if (!existsSync(file)) {
+    const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`;
+    writeDurable(tmp, json);
+    renameSync(tmp, file);
+    try {
+      const dfd = openSync(dir, 'r');
+      try { fsyncSync(dfd); } finally { closeSync(dfd); }
+    } catch { /* directory fsync is best-effort */ }
+  }
+  return { hash, size: Buffer.byteLength(json, 'utf8') };
+}
+
+/** Read and hash-verify a content-addressed ops payload. */
+export function readJournalOpsBlob(root: string, hash: unknown): { ok: true; ops: unknown[] } | { ok: false; reason: string } {
+  const name = String(hash ?? '');
+  if (!/^[a-f0-9]{64}$/.test(name)) return { ok: false, reason: 'ops blob address is not a sha256 digest' };
+  const file = join(journalDir(root), OPS_DIR, name);
+  let raw: string;
+  try {
+    raw = readFileSync(file, 'utf8');
+  } catch {
+    return { ok: false, reason: `ops blob ${name.slice(0, 12)} is missing or unreadable` };
+  }
+  const actual = createHash('sha256').update(raw).digest('hex');
+  if (actual !== name) return { ok: false, reason: `ops blob ${name.slice(0, 12)} content does not match its content address` };
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return { ok: false, reason: 'ops blob is not an operation array' };
+    return { ok: true, ops: parsed };
+  } catch (err) {
+    return { ok: false, reason: `ops blob is not JSON: ${(err as Error).message}` };
+  }
 }
 
 /**
@@ -55,6 +223,50 @@ export interface JournalV2Meta {
   contentEncoding: 'utf8';
   eol: string;
   bom: boolean;
+}
+
+export type DecodedJournalRowMeta =
+  | { ok: true; version: 1 }
+  | {
+      ok: true; version: 2;
+      beforeKind: JournalBeforeKind;
+      afterKind: JournalAfterKind;
+      eol: '\n' | '\r\n' | '\r';
+      bom: boolean;
+      terminators?: string;
+    }
+  | { ok: false; reason: string };
+
+/** One decoder for journal row schema metadata; v1 rows are accepted as-is. */
+export function decodeJournalRowMeta(row: JournalRow): DecodedJournalRowMeta {
+  const version = Number(row?.schema ?? 1);
+  if (version < 2) return { ok: true, version: 1 };
+  if (version !== JOURNAL_SCHEMA_VERSION) return { ok: false, reason: `unsupported journal schema version ${String(row?.schema)}` };
+  const beforeKind = row.beforeKind;
+  const afterKind = row.afterKind;
+  if (beforeKind !== 'file' && beforeKind !== 'symlink' && beforeKind !== 'absent') {
+    return { ok: false, reason: 'schema v2 row has invalid beforeKind' };
+  }
+  if (afterKind !== 'file' && afterKind !== 'symlink' && afterKind !== 'absent') {
+    return { ok: false, reason: 'schema v2 row has invalid afterKind' };
+  }
+  if (row.contentEncoding !== 'utf8') return { ok: false, reason: 'schema v2 row has unsupported contentEncoding' };
+  if (row.eol !== '\n' && row.eol !== '\r\n' && row.eol !== '\r') {
+    return { ok: false, reason: 'schema v2 row has invalid eol metadata' };
+  }
+  if (typeof row.bom !== 'boolean') return { ok: false, reason: 'schema v2 row is missing bom metadata' };
+  if (row.terminatorCodes !== undefined && (typeof row.terminatorCodes !== 'string' || !/^[0-3]*$/.test(row.terminatorCodes))) {
+    return { ok: false, reason: 'schema v2 row has invalid terminator metadata' };
+  }
+  return {
+    ok: true,
+    version: 2,
+    beforeKind,
+    afterKind,
+    eol: row.eol,
+    bom: row.bom,
+    ...(row.terminatorCodes !== undefined ? { terminators: row.terminatorCodes } : {}),
+  };
 }
 
 export interface JournalRead {
@@ -570,6 +782,7 @@ export function appendJournal(root: string, entry: Record<string, unknown>, prev
       try { record('journal.head_reconciled_after_rotate'); } catch { /* best effort */ }
     }
   }
+  const previousHead = head.hash;
   const effectivePrev = prevHash || actualPrev;
   const body = { ...entry, prev: effectivePrev };
   const hash = createHash('sha256').update(effectivePrev + JSON.stringify(body)).digest('hex');
@@ -581,6 +794,7 @@ export function appendJournal(root: string, entry: Record<string, unknown>, prev
     hash,
   };
   writeHead(root, next);
+  updatePathIndex(root, { ...entry, hash }, hash, previousHead);
   if (next.active >= segmentRows()) {
     rotate(root);
     writeHead(root, { ...next, active: 0 });
@@ -637,6 +851,18 @@ export function auditJournal(root: string, preloaded?: JournalRead): AuditResult
         found: hash || null,
         truncatedTail: read.truncatedTail,
       };
+    }
+    if (typeof body.opsBlob === 'string') {
+      const blob = readJournalOpsBlob(root, body.opsBlob);
+      if (!blob.ok) {
+        return {
+          ok: false,
+          entries: read.entries.length,
+          at: i,
+          errors: [{ file: join(journalDir(root), OPS_DIR, body.opsBlob), line: 0, reason: blob.reason }],
+          truncatedTail: read.truncatedTail,
+        };
+      }
     }
     prev = hash;
   }

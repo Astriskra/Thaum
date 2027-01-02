@@ -305,19 +305,24 @@ export const MODELS = [
 /** Per-request overrides carried on headers, folded over the ambient config. */
 export function mergeRequestConfig(base: Opts, headers: Record<string, unknown> = {}): Opts {
   const out: Opts = { ...base };
-  const prefer = headers['x-symbolic-prefer'];
-  if (prefer) out.prefer = String(prefer);
-  const preflight = headers['x-symbolic-preflight'];
+  const normalized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(headers || {})) normalized[key.toLowerCase()] = value;
+  const h = normalized;
+  const prefer = h['x-symbolic-prefer'];
+  if (prefer !== undefined) {
+    const value = String(prefer).trim().toLowerCase();
+    if ((ENUMS.prefer as readonly string[]).includes(value)) out.prefer = value;
+  }
+  const preflight = h['x-symbolic-preflight'];
   if (preflight !== undefined) out.preflightRead = bool(preflight, out.preflightRead);
-  const verify = headers['x-symbolic-verify'];
+  const verify = h['x-symbolic-verify'];
   if (verify !== undefined) out.verify = bool(verify, out.verify);
-  const testAfter = headers['x-symbolic-test'] ?? headers['x-symbolic-test-after-edit'];
+  const testAfter = h['x-symbolic-test'] ?? h['x-symbolic-test-after-edit'];
   if (testAfter !== undefined) out.testAfterEdit = bool(testAfter, out.testAfterEdit);
-  const testCommand = headers['x-symbolic-test-command'];
+  const testCommand = h['x-symbolic-test-command'];
   if (testCommand !== undefined && String(testCommand).trim()) out.testCommand = String(testCommand).trim();
-  const rootHeaderKey = Object.keys(headers || {}).find((key) => key.toLowerCase() === 'x-symbolic-root');
-  const hasRootHeader = rootHeaderKey !== undefined;
-  const root = hasRootHeader ? headers[rootHeaderKey!] : undefined;
+  const hasRootHeader = Object.prototype.hasOwnProperty.call(h, 'x-symbolic-root');
+  const root = hasRootHeader ? h['x-symbolic-root'] : undefined;
   let requestRoot: string | null = null;
   if (root) {
     const requested = String(root);
@@ -344,28 +349,37 @@ export function mergeRequestConfig(base: Opts, headers: Record<string, unknown> 
   } else {
     delete out.requestRoot;
   }
-  const lang = headers['x-symbolic-lang'];
-  if (lang) out.lang = String(lang);
-  const allowGenKey = Object.keys(headers || {}).find((key) => key.toLowerCase() === 'x-symbolic-allow-generated');
-  if (allowGenKey !== undefined) out.allowGenerated = bool(headers[allowGenKey], out.allowGenerated);
-  const allowPathsKey = Object.keys(headers || {}).find((key) => key.toLowerCase() === 'x-symbolic-allow-paths');
-  if (allowPathsKey !== undefined) {
-    out.allowPaths = String(headers[allowPathsKey] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const lang = h['x-symbolic-lang'];
+  if (lang !== undefined) {
+    const value = String(lang).trim();
+    if (/^(?:auto|off|[A-Za-z0-9_+-]+)$/.test(value)) out.lang = value;
   }
-  const variant = headers['x-symbolic-variant'];
-  if (variant) out.variant = String(variant);
-  const contextWindow = headers['x-symbolic-context-window'];
-  if (contextWindow !== undefined) {
-    const parsed = Number(contextWindow);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      out.contextWindow = Math.floor(parsed);
-      out.contextWindowExplicit = true;
-    }
+  if (Object.prototype.hasOwnProperty.call(h, 'x-symbolic-allow-generated')) {
+    out.allowGenerated = bool(h['x-symbolic-allow-generated'], out.allowGenerated);
   }
-  const advertised = headers['x-symbolic-advertised-context'];
-  if (advertised !== undefined) {
-    const parsed = Number(advertised);
-    if (Number.isFinite(parsed) && parsed > 0) out.advertisedContext = Math.floor(parsed);
+  if (Object.prototype.hasOwnProperty.call(h, 'x-symbolic-allow-paths')) {
+    out.allowPaths = String(h['x-symbolic-allow-paths'] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
   }
+  const variant = h['x-symbolic-variant'];
+  if (variant !== undefined) {
+    const value = String(variant).trim().toLowerCase();
+    if (/^[a-z0-9_-]+$/.test(value)) out.variant = value;
+  }
+  const numericHeader = (headerKey: string, configKey: 'contextWindow' | 'advertisedContext'): number | null => {
+    const raw = h[headerKey];
+    if (raw === undefined) return null;
+    const field = NUMERIC_CONFIG_SCHEMA.find((f) => f.key === configKey);
+    if (!field) return null;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < field.min || parsed > field.max || !Number.isInteger(parsed)) return null;
+    return parsed;
+  };
+  const contextWindow = numericHeader('x-symbolic-context-window', 'contextWindow');
+  if (contextWindow !== null) {
+    out.contextWindow = contextWindow;
+    out.contextWindowExplicit = true;
+  }
+  const advertised = numericHeader('x-symbolic-advertised-context', 'advertisedContext');
+  if (advertised !== null) out.advertisedContext = advertised;
   return out;
 }

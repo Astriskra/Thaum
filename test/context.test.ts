@@ -6,8 +6,9 @@ import {
 } from '../src/context.js';
 
 test('the context window defaults, and config overrides it', () => {
-  assert.deepEqual(contextWindow({}), { limit: DEFAULT_CONTEXT_WINDOW, source: 'default' });
-  assert.deepEqual(contextWindow({ contextWindow: 128000 }), { limit: 128000, source: 'config' });
+  assert.deepEqual(contextWindow({}), { limit: DEFAULT_CONTEXT_WINDOW, source: 'fallback' });
+  assert.deepEqual(contextWindow({ contextWindow: 128000 }), { limit: 128000, source: 'user-config' });
+  assert.deepEqual(contextWindow({ advertisedContext: 64000 }), { limit: 64000, source: 'provider-metadata' });
   assert.equal(maxOutput({}), DEFAULT_MAX_OUTPUT);
   assert.equal(maxOutput({ maxOutput: 4096 }), 4096);
   // A nonsense value never shrinks the budget to zero.

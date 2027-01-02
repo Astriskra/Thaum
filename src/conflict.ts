@@ -122,10 +122,27 @@ function witness(
 const pureUpdate = (op: Op): op is UpdateOp =>
   op.kind === 'update' && !!op.path && !op.unresolved && op.scope === undefined;
 
+const opPathsCache = new WeakMap<Op, { complete: boolean; paths: string[] }>();
+
+function cachedTouchedPaths(op: Op): { complete: boolean; paths: string[] } {
+  const cached = opPathsCache.get(op);
+  if (cached) return cached;
+  const res = touchedPaths(op);
+  const value = { complete: res.complete, paths: res.paths };
+  opPathsCache.set(op, value);
+  return value;
+}
+
+const updateSpanCache = new WeakMap<UpdateOp, { spans: Array<[number, number] | null>; active: Array<[number, number]> }>();
+
 function updateSpanSet(op: UpdateOp): { spans: Array<[number, number] | null>; active: Array<[number, number]> } {
+  const cached = updateSpanCache.get(op);
+  if (cached) return cached;
   const list = spansOf(op);
   const spans = list.filter((h) => h.old !== h.next).map((h) => h.span);
-  return { spans, active: spans.filter((s): s is [number, number] => s !== null) };
+  const value = { spans, active: spans.filter((s): s is [number, number] => s !== null) };
+  updateSpanCache.set(op, value);
+  return value;
 }
 
 /**
@@ -154,9 +171,26 @@ export function comparePatches(
   let anyUnknown = false;
   let anyCommute = false;
 
+  const leftMeta = (left.ops || []).map((op) => cachedTouchedPaths(op));
+  const rightMeta = (right.ops || []).map((op) => cachedTouchedPaths(op));
   for (let i = 0; i < (left.ops || []).length; i += 1) {
     for (let j = 0; j < (right.ops || []).length; j += 1) {
-      const pair = analyzeOpPair(left.ops[i]!, right.ops[j]!, state, `${left.id}[${i}]`, `${right.id}[${j}]`);
+      const pa = leftMeta[i]!;
+      const pb = rightMeta[j]!;
+      let pair: PairAnalysis;
+      if (pa.complete && pb.complete && !pa.paths.some((p) => pb.paths.includes(p))) {
+        const about = [...new Set([...pa.paths, ...pb.paths])];
+        pair = {
+          left: `${left.id}[${i}]`,
+          right: `${right.id}[${j}]`,
+          relation: 'independent',
+          compatible: true,
+          claim: proven(true, [{ kind: 'conflict', id: 'disjoint-paths', note: 'no shared path' }], { about }),
+          witnesses: [],
+        };
+      } else {
+        pair = analyzeOpPair(left.ops[i]!, right.ops[j]!, state, `${left.id}[${i}]`, `${right.id}[${j}]`);
+      }
       pairs.push(pair);
       witnesses.push(...pair.witnesses);
       if (pair.relation === 'conflicting') anyConflict = true;
@@ -231,8 +265,8 @@ export function analyzeOpPair(
   leftId = 'a',
   rightId = 'b',
 ): PairAnalysis {
-  const pa = touchedPaths(a);
-  const pb = touchedPaths(b);
+  const pa = cachedTouchedPaths(a);
+  const pb = cachedTouchedPaths(b);
   if (!pa.complete || !pb.complete) {
     return {
       left: leftId, right: rightId, relation: 'unknown', compatible: false,

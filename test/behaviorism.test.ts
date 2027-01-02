@@ -188,7 +188,7 @@ test('persistent behavior store is hash-chained, superseding, fail-closed and de
 });
 
 test('behaviorism integrates with failure ABC, operant advice and repair strategy ranking', () => {
-  const insight = analyzeFailure({ reason: 'not_found', content: 'oldString not found' });
+  const insight = analyzeFailure({ reason: 'not_found', content: 'oldString not found' }, { canRead: true });
   assert.equal(insight.abc?.valence, 'reinforcement');
   assert.equal(insight.abc?.behavior, insight.action);
   assert.match(insight.abc?.effect || '', /more likely/);
@@ -197,7 +197,7 @@ test('behaviorism integrates with failure ABC, operant advice and repair strateg
   model.reinforce('not_found', 'reread', 1);
   const advised = analyzeFailure(
     { reason: 'not_found', content: 'oldString not found' },
-    { behaviorModel: model, behaviorContext: 'not_found' },
+    { behaviorModel: model, behaviorContext: 'not_found', canRead: true },
   );
   assert.equal(advised.behavioral?.suggestedAction, 'reread');
   assert.equal(advised.behavioral?.strength, '1/2');

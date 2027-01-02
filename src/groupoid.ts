@@ -9,6 +9,7 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson } from './canonical.js';
 import { invertOps } from './calculus.js';
+import { reverseHunks } from './reverse.js';
 import type { Op } from './types.js';
 
 const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
@@ -39,14 +40,23 @@ function labelOf(op: Op): string {
   return canonicalJson(op);
 }
 
-function inverseLabelOf(op: Op): string | null {
+function formalInverseOp(op: Op): Op | null {
   try {
+    if (op.kind === 'update') {
+      if (!Array.isArray(op.hunks) || !op.hunks.length) return null;
+      return { ...op, hunks: reverseHunks(op.hunks) };
+    }
     const inv = invertOps([op]);
     if (!Array.isArray(inv) || inv.length !== 1) return null;
-    return labelOf(inv[0]!);
+    return inv[0]!;
   } catch {
     return null;
   }
+}
+
+function inverseLabelOf(op: Op): string | null {
+  const inv = formalInverseOp(op);
+  return inv ? labelOf(inv) : null;
 }
 
 export function groupoidWord(ops: readonly Op[]): GroupoidWord[] {

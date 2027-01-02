@@ -86,6 +86,8 @@ export interface DialogueEvent {
   session: string;
   input: string;
   frame: SemanticFrame;
+  /** Cumulative intent counts through this event (prefix-independent fold). */
+  cumulativeCounts?: Record<string, number>;
   decision: {
     mode: 'text' | 'tools';
     format: string;
@@ -120,11 +122,13 @@ const MAX_EVENTS_PER_SESSION = 64;
 const MAX_SESSIONS = 64;
 const LOGS = new Map<string, DialogueEvent[]>();
 const SEQ = new Map<string, number>();
+const BELIEF_CACHE = new Map<string, { seq: number; value: DialogueBelief }>();
 
 /** Test hook: forget every session's event log. */
 export function resetDialogue(): void {
   LOGS.clear();
   SEQ.clear();
+  BELIEF_CACHE.clear();
 }
 
 function touch(session: string): DialogueEvent[] {
@@ -141,7 +145,7 @@ function touch(session: string): DialogueEvent[] {
     const oldest = LOGS.keys().next().value as string | undefined;
     if (oldest === undefined) break;
     LOGS.delete(oldest);
-    SEQ.delete(oldest);
+    BELIEF_CACHE.delete(oldest);
   }
   return created;
 }
@@ -159,14 +163,24 @@ export function appendDialogueEvent(
   const log = touch(key);
   const seq = (SEQ.get(key) || 0) + 1;
   SEQ.set(key, seq);
+  const previous = log.length ? log[log.length - 1] : null;
+  const cumulativeCounts: Record<string, number> = previous?.cumulativeCounts
+    ? { ...previous.cumulativeCounts }
+    : log.reduce((acc, item) => {
+      acc[item.decision.intent] = (acc[item.decision.intent] || 0) + 1;
+      return acc;
+    }, {} as Record<string, number>);
+  cumulativeCounts[event.decision.intent] = (cumulativeCounts[event.decision.intent] || 0) + 1;
   const recorded: DialogueEvent = {
     ...event,
     seq,
     at: event.at ?? Date.now(),
     session: key,
+    cumulativeCounts,
   };
   log.push(recorded);
   while (log.length > MAX_EVENTS_PER_SESSION) log.shift();
+  BELIEF_CACHE.delete(key);
   return recorded;
 }
 
@@ -181,7 +195,7 @@ export function foldDialogueState(events: readonly DialogueEvent[], session = 'd
   if (!last) {
     return {
       session,
-      turn: events.length,
+      turn: 0,
       phase: 'idle',
       lastIntent: 'none',
       lastFormat: 'none',
@@ -196,9 +210,11 @@ export function foldDialogueState(events: readonly DialogueEvent[], session = 'd
   }
   const decision = last.decision;
   const phase: DialoguePhase = dialoguePhaseOf(decision);
+  const finalCounts = last.cumulativeCounts ? { ...last.cumulativeCounts } : counts;
+  const turn = Number.isFinite(last.seq) && last.seq > 0 ? last.seq : events.length;
   return {
     session,
-    turn: events.length,
+    turn,
     phase,
     lastIntent: decision.intent,
     lastFormat: decision.format,
@@ -208,7 +224,7 @@ export function foldDialogueState(events: readonly DialogueEvent[], session = 'd
     lastInput: last.input,
     lastFrame: last.frame,
     lastQuestion: decision.question ? { ...decision.question } : null,
-    counts,
+    counts: finalCounts,
   };
 }
 
@@ -316,6 +332,9 @@ export interface DialogueBelief {
 export function dialogueBelief(session = 'default'): DialogueBelief {
   const key = session || 'default';
   const events = dialogueEvents(key);
+  const lastSeq = events.length ? events[events.length - 1]!.seq : 0;
+  const cached = BELIEF_CACHE.get(key);
+  if (cached && cached.seq === lastSeq) return cached.value;
   const observations = events.slice(-32).map(dialogueObservation);
   const forward = hmmForward(DIALOGUE_HMM, observations);
   if (!forward.ok) {
@@ -331,7 +350,7 @@ export function dialogueBelief(session = 'default'): DialogueBelief {
   const top = forward.state || 'unknown';
   const confidence = forward.confidence ? `${forward.confidence.num}/${forward.confidence.den}` : '0/1';
   const jsonDist = jsonDistribution(forward.distribution);
-  return {
+  const result: DialogueBelief = {
     ok: true,
     session: key,
     model: DIALOGUE_HMM.name || 'dialogue-intent-hmm-v1',
@@ -353,4 +372,6 @@ export function dialogueBelief(session = 'default'): DialogueBelief {
     confidence,
     explanation: `HMM ${DIALOGUE_HMM.name}: top state ${top} (${confidence}) over ${observations.length} observation${observations.length === 1 ? '' : 's'}; next likely state ${predict.nextState || 'unknown'}`,
   };
+  BELIEF_CACHE.set(key, { seq: lastSeq, value: result });
+  return result;
 }

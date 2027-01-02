@@ -16,7 +16,7 @@ test('factorial: bare and natural-language factorials evaluate exactly', () => {
   assert.equal(calc('what is 5!'), '5! = 120');
   assert.equal(parseIntent(normalizeText('5!')).intent, 'calc');
   assert.deepEqual(calcExpression('5!'), {
-    kind: 'expr', expr: '5!', rhs: null, terminator: null, equation: false,
+    kind: 'expr', expr: '5!', rhs: null, terminator: null,
   });
 });
 

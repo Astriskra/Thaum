@@ -79,16 +79,16 @@ const failedMessages = (content: string, extra: Record<string, any> = {}): any[]
 /* ----------------------------- pure diagnosis ----------------------------- */
 
 test('each kind of harness guidance maps to the recovery it actually allows', () => {
-  const notFound = analyzeFailure({ reason: 'not_found', content: 'Error: oldString not found in file', path: 'src/app.js' });
+  const notFound = analyzeFailure({ reason: 'not_found', content: 'Error: oldString not found in file', path: 'src/app.js' }, { canRead: true });
   assert.equal(notFound.action, 'reread');
   assert.match(notFound.rationale, /removed lines are not in the file/);
   assert.equal(notFound.path, 'src/app.js');
 
-  const readFirst = analyzeFailure({ reason: 'unknown', content: 'File has not been read yet. Read it first before writing to it.' });
+  const readFirst = analyzeFailure({ reason: 'unknown', content: 'File has not been read yet. Read it first before writing to it.' }, { canRead: true });
   assert.equal(readFirst.action, 'reread');
   assert.match(readFirst.rationale, /fresh read/);
 
-  const modified = analyzeFailure({ reason: 'conflict', content: 'File has been modified since read. Read it again before writing.' });
+  const modified = analyzeFailure({ reason: 'conflict', content: 'File has been modified since read. Read it again before writing.' }, { canRead: true });
   assert.equal(modified.action, 'reread');
   assert.match(modified.rationale, /changed since it was read/);
 
@@ -102,11 +102,11 @@ test('each kind of harness guidance maps to the recovery it actually allows', ()
   assert.equal(replaceAll.action, 'replace-all');
   assert.match(replaceAll.rationale, /replace-all/);
 
-  const noAsk = analyzeFailure({ reason: 'ambiguous', content: 'Error: multiple matches for oldString' });
+  const noAsk = analyzeFailure({ reason: 'ambiguous', content: 'Error: multiple matches for oldString' }, { canRead: true });
   assert.equal(noAsk.action, 'reread');
   assert.match(noAsk.rationale, /widen the context/);
 
-  const suggested = analyzeFailure({ reason: 'missing_file', content: "ENOENT: no such file or directory, open 'src/ap.js'. Did you mean src/apps.js?" });
+  const suggested = analyzeFailure({ reason: 'missing_file', content: "ENOENT: no such file or directory, open 'src/ap.js'. Did you mean src/apps.js?" }, { canRead: true });
   assert.equal(suggested.action, 'fix-path');
   assert.equal(suggested.suggestedPath, 'src/apps.js');
   assert.match(suggested.rationale, /src\/apps\.js/);
@@ -139,7 +139,7 @@ test('non-recoverable guidance is reported, not retried', () => {
 });
 
 test('a retry that was already rejected is never repeated', () => {
-  const first = analyzeFailure({ reason: 'not_found', content: 'Error: oldString not found in file' });
+  const first = analyzeFailure({ reason: 'not_found', content: 'Error: oldString not found in file' }, { canRead: true });
   assert.equal(first.action, 'reread');
   const again = analyzeFailure({ reason: 'not_found', content: 'Error: oldString not found in file' }, { attempted: true });
   assert.equal(again.action, 'none');

@@ -188,6 +188,8 @@ export function diagnoseFailure(obs: FailureObservation): FailureDiagnosis {
     ...(questionResult.best ? { bestQuestion: jsonSafe(questionResult.best) } : {}),
     questionResult: jsonSafe(questionResult),
     explanation: `P(cause=${top?.[0] ?? 'unknown'})=${top ? formatRational({ num: BigInt(top[1].p.split('/')[0]), den: BigInt(top[1].p.split('/')[1]) }, 4) : '0'}`
-      + (questionResult.best ? `; best next question ${questionResult.best.id} (gain ${formatRational(questionResult.best.midpoint, 4)} bits)` : ''),
+      + (questionResult.best ? `; best next question ${questionResult.best.id} (gain ${formatRational(questionResult.best.midpoint, 4)} bits)` : '')
+      + (obs.action ? `; attempted action ${String(obs.action)}` : '')
+      + (obs.replaceAll !== undefined ? `; replaceAll=${obs.replaceAll ? 'true' : 'false'}` : ''),
   };
 }

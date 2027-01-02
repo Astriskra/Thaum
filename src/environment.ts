@@ -167,13 +167,29 @@ interface DirIndex {
   dir: string;
   /** lowercased filename -> actual filename */
   files: Map<string, string>;
+  stamp: string;
 }
 
 const DIR_INDEX_CACHE = new Map<string, DirIndex | null>();
 const DIR_INDEX_CACHE_LIMIT = 256;
 
+function dirStamp(dir: string): string {
+  try {
+    const st = statSync(dir);
+    return `${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+  } catch {
+    return 'absent';
+  }
+}
+
 function readDirIndex(dir: string): DirIndex | null {
-  if (DIR_INDEX_CACHE.has(dir)) return DIR_INDEX_CACHE.get(dir) ?? null;
+  let stamp = '';
+  try { stamp = dirStamp(dir); } catch { stamp = 'absent'; }
+  if (DIR_INDEX_CACHE.has(dir)) {
+    const cached = DIR_INDEX_CACHE.get(dir) ?? null;
+    if (cached && cached.stamp === stamp) return cached;
+    if (!cached && stamp === 'absent') return null;
+  }
   let result: DirIndex | null = null;
   try {
     const entries = readdirEntries(dir, { withFileTypes: true });
@@ -181,14 +197,15 @@ function readDirIndex(dir: string): DirIndex | null {
     for (const entry of entries) {
       if (entry.isFile() || entry.isSymbolicLink()) files.set(entry.name.toLowerCase(), entry.name);
     }
-    result = { dir, files };
+    result = { dir, files, stamp };
   } catch {
     result = null;
   }
-  if (DIR_INDEX_CACHE.size >= DIR_INDEX_CACHE_LIMIT) {
+  if (DIR_INDEX_CACHE.size >= DIR_INDEX_CACHE_LIMIT && !DIR_INDEX_CACHE.has(dir)) {
     const oldest = DIR_INDEX_CACHE.keys().next().value;
     if (oldest !== undefined) DIR_INDEX_CACHE.delete(oldest);
   }
+  DIR_INDEX_CACHE.delete(dir);
   DIR_INDEX_CACHE.set(dir, result);
   return result;
 }

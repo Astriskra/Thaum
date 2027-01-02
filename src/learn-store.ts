@@ -10,7 +10,7 @@
 // unlearned behaviour and say so.
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, openSync, fsyncSync, closeSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, openSync, fsyncSync, closeSync, statSync, readSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Opts } from './types.js';
 import type { LedgerView } from './ledger-view.js';
@@ -66,9 +66,9 @@ interface ParsedLearning {
   tornTail: boolean;
 }
 
-function parseLearningRaw(raw: string, _file: string): ParsedLearning {
+function parseLearningRaw(raw: string, _file: string, initialPrev = ''): ParsedLearning {
   const rows: LearningRow[] = [];
-  let prev = '';
+  let prev = initialPrev;
   const lines = raw.split('\n');
   const tornTailAllowed = !raw.endsWith('\n');
   let droppedTail = false;
@@ -116,7 +116,7 @@ function parseLearningRaw(raw: string, _file: string): ParsedLearning {
 }
 
 /** Read and verify the learning log. Throws on corruption instead of returning []. */
-const LEARNING_READ_CACHE = new Map<string, { sig: string; rows: LearningRow[] }>();
+const LEARNING_READ_CACHE = new Map<string, { sig: string; rows: LearningRow[]; bytes: number }>();
 const LEARNING_READ_CACHE_LIMIT = 16;
 
 function learningFileSig(file: string): string {
@@ -145,15 +145,49 @@ export function readLearning(root: string, opts: Opts = {}): LearningRow[] {
     LEARNING_READ_CACHE.set(file, cached);
     return cached.rows;
   }
+  // Append-only fast path: verify only newly appended rows from the last cached
+  // hash. A torn or rewritten history falls back to a full verified parse.
+  if (cached && cached.bytes >= 0) {
+    try {
+      const size = statSync(file).size;
+      if (size > cached.bytes) {
+        const fd = openSync(file, 'r');
+        let tail = '';
+        try {
+          const buf = Buffer.alloc(size - cached.bytes);
+          const n = readSync(fd, buf, 0, buf.length, cached.bytes);
+          tail = buf.subarray(0, n).toString('utf8');
+        } finally {
+          closeSync(fd);
+        }
+        if (tail && tail.endsWith('\n')) {
+          const lastHash = cached.rows.length ? cached.rows[cached.rows.length - 1]!.hash : '';
+          const parsedTail = parseLearningRaw(tail, file, lastHash);
+          if (!parsedTail.tornTail) {
+            for (const row of parsedTail.rows) cached.rows.push(row);
+            cached.bytes = size;
+            cached.sig = sig;
+            LEARNING_READ_CACHE.delete(file);
+            LEARNING_READ_CACHE.set(file, cached);
+            return cached.rows;
+          }
+        }
+      }
+    } catch {
+      /* fall back to the full read below */
+    }
+  }
   let raw: string;
   try {
     raw = readFileSync(file, 'utf8');
   } catch (err) {
     throw new LearningStoreError(`learning store cannot be read: ${(err as Error).message}`);
   }
-  const rows = parseLearningRaw(raw, file).rows;
+  const parsed = parseLearningRaw(raw, file);
+  const rows = parsed.rows;
+  const bytes = parsed.tornTail ? -1 : (existsSync(file) ? statSync(file).size : Buffer.byteLength(parsed.prefix, 'utf8'));
   LEARNING_READ_CACHE.delete(file);
-  LEARNING_READ_CACHE.set(file, { sig, rows });
+  LEARNING_READ_CACHE.set(file, { sig, rows, bytes });
   while (LEARNING_READ_CACHE.size > LEARNING_READ_CACHE_LIMIT) {
     const oldest = LEARNING_READ_CACHE.keys().next().value as string | undefined;
     if (oldest === undefined) break;
@@ -300,15 +334,32 @@ export function appendLearning(
   return preview.row;
 }
 
+const FOLD_GROUP_CACHE = new WeakMap<readonly LearningRow[], { length: number; groups: Map<string, LearningRow[]> }>();
+
 /** Fold the append-only log into active/superseded/expired entries. */
 export function foldLearning(rows: readonly LearningRow[], now = Date.now()): LearningEntry[] {
-  const groups = new Map<string, LearningRow[]>();
-  for (const row of rows) {
-    const key = `${row.collection}\u0000${row.id}`;
-    const list = groups.get(key) || [];
-    list.push(row);
-    groups.set(key, list);
+  let cached = FOLD_GROUP_CACHE.get(rows);
+  if (!cached || rows.length < cached.length) {
+    const groups = new Map<string, LearningRow[]>();
+    for (const row of rows) {
+      const key = `${row.collection}\u0000${row.id}`;
+      const list = groups.get(key) || [];
+      list.push(row);
+      groups.set(key, list);
+    }
+    cached = { length: rows.length, groups };
+    FOLD_GROUP_CACHE.set(rows, cached);
+  } else if (rows.length > cached.length) {
+    for (let i = cached.length; i < rows.length; i += 1) {
+      const row = rows[i]!;
+      const key = `${row.collection}\u0000${row.id}`;
+      const list = cached.groups.get(key) || [];
+      list.push(row);
+      cached.groups.set(key, list);
+    }
+    cached.length = rows.length;
   }
+  const groups = cached.groups;
   const out: LearningEntry[] = [];
   for (const list of groups.values()) {
     list.sort((a, b) => a.seq - b.seq);

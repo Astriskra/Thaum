@@ -84,7 +84,17 @@ export function geminiToChat(body: Record<string, any> = {}, modelFromPath = '')
     if (text) messages.push({ role: 'system', content: text });
   }
   let callSeq = 0;
+  let orphanSeq = 0;
   const pending = new Map<string, string[]>();
+  const pendingIds = new Map<string, string>();
+  const removePendingId = (name: string, id: string): void => {
+    const list = pending.get(name);
+    if (!list) return;
+    const at = list.indexOf(id);
+    if (at >= 0) list.splice(at, 1);
+    if (list.length) pending.set(name, list);
+    else pending.delete(name);
+  };
   const contents = Array.isArray(body.contents) ? body.contents : [];
   for (const content of contents) {
     if (!content || typeof content !== 'object') continue;
@@ -104,11 +114,13 @@ export function geminiToChat(body: Record<string, any> = {}, modelFromPath = '')
         const call = part.functionCall || part.function_call;
         const name = String(call?.name ?? '');
         if (!name) continue;
-        const id = `gemini_call_${callSeq}`;
-        callSeq += 1;
+        const suppliedId = typeof call?.id === 'string' && call.id ? call.id : '';
+        const id = suppliedId || `gemini_call_${callSeq}`;
+        if (!suppliedId) callSeq += 1;
         const list = pending.get(name) || [];
         list.push(id);
         pending.set(name, list);
+        pendingIds.set(id, name);
         toolCalls.push({
           id,
           type: 'function',
@@ -119,10 +131,25 @@ export function geminiToChat(body: Record<string, any> = {}, modelFromPath = '')
       if (part.functionResponse || part.function_response) {
         const response = part.functionResponse || part.function_response;
         const name = String(response?.name ?? '');
-        const list = pending.get(name) || [];
-        const id = list.shift() ?? `gemini_call_${callSeq++}`;
-        if (list.length) pending.set(name, list);
-        else pending.delete(name);
+        const responseId = typeof response?.id === 'string' && response.id ? response.id : '';
+        let id: string;
+        if (responseId && pendingIds.has(responseId)) {
+          id = responseId;
+          pendingIds.delete(responseId);
+          removePendingId(name, id);
+        } else {
+          const list = pending.get(name) || [];
+          const shifted = list.shift();
+          if (list.length) pending.set(name, list);
+          else pending.delete(name);
+          if (shifted) {
+            id = shifted;
+            pendingIds.delete(id);
+          } else {
+            id = `gemini_orphan_${orphanSeq}`;
+            orphanSeq += 1;
+          }
+        }
         const payload = response?.response;
         let text = '';
         if (payload && typeof payload === 'object') {

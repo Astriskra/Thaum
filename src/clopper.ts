@@ -39,7 +39,7 @@ function parseAlpha(alpha: Rational | number | string | undefined): Rational {
     if (m) {
       const num = BigInt(m[1]);
       const den = BigInt(m[2]);
-      if (den > 0n && num > 0n && num <= den) return rat(num, den);
+      if (den > 0n && num > 0n && num < den) return rat(num, den);
     }
     return rat(1n, 20n);
   }
@@ -56,7 +56,9 @@ function parseAlpha(alpha: Rational | number | string | undefined): Rational {
       if (Math.abs(Number(r.num) / Number(r.den) - n) < 1e-12) return r;
     }
   }
-  return rat(BigInt(Math.round(n * 1e6)), 1000000n);
+  const rounded = BigInt(Math.round(n * 1e6));
+  if (rounded <= 0n || rounded >= 1000000n) return rat(1n, 20n);
+  return rat(rounded, 1000000n);
 }
 
 function comb(n: number, k: number): bigint {
@@ -79,8 +81,8 @@ function powBig(base: bigint, exp: number): bigint {
   return result;
 }
 
-/** Exact binomial tail numerator P(X >= k; p=m/D) * D^n. */
-function binomTailNum(n: number, k: number, m: bigint, D: bigint): bigint {
+/** Exact binomial tail numerator P(X >= k; p=m/D) * D^n, optionally stopping once sum > limit. */
+function binomTailNum(n: number, k: number, m: bigint, D: bigint, limit?: bigint): bigint {
   if (k <= 0) return powBig(D, n);
   if (k > n) return 0n;
   if (m <= 0n) return 0n;
@@ -88,9 +90,11 @@ function binomTailNum(n: number, k: number, m: bigint, D: bigint): bigint {
   if (q <= 0n) return powBig(D, n);
   let term = comb(n, k) * powBig(m, k) * powBig(q, n - k);
   let sum = term;
+  if (limit !== undefined && sum > limit) return sum;
   for (let i = k; i < n; i += 1) {
     term = (term / q) * BigInt(n - i) * m / BigInt(i + 1);
     sum += term;
+    if (limit !== undefined && sum > limit) return sum;
   }
   return sum;
 }
@@ -131,10 +135,12 @@ export function clopperPearsonInterval(
   let lowLo = 0n;
   let lowHi = D;
   if (k > 0) {
+    const lowerTarget = halfNum * denPow;
+    const lowerLimit = lowerTarget > 0n ? (lowerTarget - 1n) / halfDen : -1n;
     for (let i = 0; i < iters; i += 1) {
       const mid = (lowLo + lowHi) >> 1n;
-      const tailNum = binomTailNum(n, k, mid, D);
-      if (tailNum * halfDen < halfNum * denPow) lowLo = mid;
+      const tailNum = binomTailNum(n, k, mid, D, lowerLimit >= 0n ? lowerLimit : undefined);
+      if (tailNum <= lowerLimit) lowLo = mid;
       else lowHi = mid;
     }
   } else {
@@ -144,11 +150,12 @@ export function clopperPearsonInterval(
   let highLo = 0n;
   let highHi = D;
   if (k < n) {
+    const upperTarget = (halfDen - halfNum) * denPow;
+    const upperLimit = upperTarget > 0n ? (upperTarget - 1n) / halfDen : -1n;
     for (let i = 0; i < iters; i += 1) {
       const mid = (highLo + highHi) >> 1n;
-      const tailAbove = binomTailNum(n, k + 1, mid, D);
-      const cdfNum = denPow - tailAbove;
-      if (cdfNum * halfDen > halfNum * denPow) highLo = mid;
+      const tailAbove = binomTailNum(n, k + 1, mid, D, upperLimit >= 0n ? upperLimit : undefined);
+      if (tailAbove <= upperLimit) highLo = mid;
       else highHi = mid;
     }
   } else {
