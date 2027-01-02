@@ -96,7 +96,7 @@ test('memory, compact and context answer from the session', () => {
   assert.equal(compacted.intent, 'compact');
   assert.match(compacted.reply!, /Memory already tight: 1 item/);
 
-  const ctx = parseIntent('context', { inTokens: 12725, contextWindow: 120115099 });
+  const ctx = parseIntent('context', { inTokens: 12725, contextWindow: 120115099, contextWindowExplicit: true });
   assert.equal(ctx.intent, 'context');
   const [line, provenance, repoLine] = ctx.reply!.split('\n');
   assert.equal(line, 'context 12,725 / 120,115,099 tokens (0%), 120,102,374 left');

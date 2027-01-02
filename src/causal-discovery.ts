@@ -228,11 +228,15 @@ export function pcSkeleton(
   const maxCond = Math.max(0, Math.min(6, Math.floor(opts.maxConditioning ?? 3)));
   const pairKey = (a: string, b: string): string => [a, b].sort().join('|');
   for (let depth = 0; depth <= maxCond; depth += 1) {
+    // PC-stable: conditioning sets for every pair at this depth come from the
+    // adjacency snapshot taken before any edge removals at this depth.
+    const snapshot = new Map<string, string[]>();
+    for (const n of nodes) snapshot.set(n, [...(adj.get(n) ?? [])].sort());
     for (const x of nodes) {
-      for (const y of [...(adj.get(x) ?? [])].sort()) {
+      for (const y of snapshot.get(x) ?? []) {
         if (!adj.get(x)?.has(y)) continue;
         let removed = false;
-        for (const s of combinations([...(adj.get(x) ?? [])].filter((n) => n !== y).sort(), depth)) {
+        for (const s of combinations((snapshot.get(x) ?? []).filter((n) => n !== y), depth)) {
           if (ciTest(joint, x, y, s).independent) {
             adj.get(x)!.delete(y);
             adj.get(y)!.delete(x);
@@ -242,7 +246,7 @@ export function pcSkeleton(
           }
         }
         if (removed) continue;
-        for (const s of combinations([...(adj.get(y) ?? [])].filter((n) => n !== x).sort(), depth)) {
+        for (const s of combinations((snapshot.get(y) ?? []).filter((n) => n !== x), depth)) {
           if (ciTest(joint, x, y, s).independent) {
             adj.get(x)!.delete(y);
             adj.get(y)!.delete(x);

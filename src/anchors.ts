@@ -518,7 +518,7 @@ function projectResolution(
       else if (res.conflictReason) warnings.push(`ambiguous hunk on ${path}: matches ${res.count} regions; ${res.conflictReason}; add surrounding context or say "replace all"`);
       else if (res.distinct && res.distinct > 1) warnings.push(`ambiguous hunk on ${path}: matches ${res.count} regions and each of ${res.distinct} choices produces a different file; add surrounding context or say "replace all"`);
       else warnings.push(`ambiguous hunk on ${path}: matches ${res.count} regions; add surrounding context or say "replace all"`);
-      hunks.push({ ...h, receipt: { tier, unique: false, ...(res.distinct ? { candidates: res.distinct } : {}) } });
+      hunks.push({ ...h, receipt: { tier, unique: false, candidates: Math.max(1, res.count) } });
       return;
     }
     case 'truncated':

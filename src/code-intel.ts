@@ -223,8 +223,10 @@ export interface CodeAnswer {
 
 /* ------------------------------ parse cache -------------------------------- */
 
-const PARSE_CACHE = new Map<string, FileAnalysis>();
+const PARSE_CACHE = new Map<string, { value: FileAnalysis; chars: number }>();
 const MAX_PARSE_CACHE = Math.max(256, Math.ceil(1.25 * (Number(config.repoSearchMaxFiles) || 2000)));
+const MAX_PARSE_CACHE_CHARS = 64 * 1024 * 1024;
+let parseCacheChars = 0;
 
 interface IndexCacheEntry {
   stamp: string;
@@ -286,6 +288,7 @@ export function codeIndexCacheStats(): CodeIndexCacheStats {
 
 export function invalidateCodeIndexCache(): void {
   PARSE_CACHE.clear();
+  parseCacheChars = 0;
   INDEX_CACHE.clear();
   ANSWER_CACHE = new WeakMap();
   INDEX_CACHE_STATS.hits = 0;
@@ -313,15 +316,22 @@ function parseCached(path: string, text: string, lang: LanguageId): FileAnalysis
     // Refresh LRU position.
     PARSE_CACHE.delete(key);
     PARSE_CACHE.set(key, hit);
-    return hit;
+    return hit.value;
   }
   const parsed = parseSourceFile(path, text);
   if (!parsed) return null;
-  PARSE_CACHE.set(key, parsed);
-  if (PARSE_CACHE.size > MAX_PARSE_CACHE) {
-    const oldest = PARSE_CACHE.keys().next().value;
-    if (oldest !== undefined) PARSE_CACHE.delete(oldest);
+  const chars = text.length + path.length + 64;
+  PARSE_CACHE.set(key, { value: parsed, chars });
+  parseCacheChars += chars;
+  while (PARSE_CACHE.size > MAX_PARSE_CACHE
+    || (PARSE_CACHE.size > 1 && parseCacheChars > MAX_PARSE_CACHE_CHARS)) {
+    const oldest = PARSE_CACHE.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    const removed = PARSE_CACHE.get(oldest);
+    PARSE_CACHE.delete(oldest);
+    parseCacheChars -= removed?.chars ?? 0;
   }
+  if (parseCacheChars < 0) parseCacheChars = 0;
   return parsed;
 }
 
@@ -875,11 +885,19 @@ function tryIncrementalBuild(
         }
       }
     }
-    if (newWriteTargets.length && attempt < 3) {
+    if (newWriteTargets.length) {
+      // The sparse layer has not reached a fixpoint yet. Never return a
+      // partial index when the attempt budget is exhausted; fall back to the
+      // caller's full rebuild instead.
+      if (attempt >= 3) return null;
       addWithDependents(newWriteTargets);
       currentAffected = new Set(affected);
       continue;
     }
+    // Refresh counts from this build's actual recognized file set rather than
+    // reusing stale metadata from the prior index.
+    const recognized = new Set(files.map((f) => f.path));
+    index.unsupportedFiles = entries.filter((e) => !recognized.has(e.path)).length;
     annotateAssignments(index, freshPaths);
     return { index, fileStamps: newStamps };
   }

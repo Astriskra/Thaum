@@ -1,9 +1,9 @@
-// The evidence/claim core: a six-state lattice shared by plan pre/postconditions,
+// The evidence/claim core: a seven-state lattice shared by plan pre/postconditions,
 // refactoring preconditions, conflict results and execution receipts.
 //
 // The engine may only treat a claim as usable when it is established
-// (`proven`, `observed` or `derived`). `unknown`, `invalidated` and
-// `contradicted` must never be reported as a pass, and a derived claim carries
+// (`proven`, `observed` or `derived`). `estimated`, `unknown`, `invalidated`
+// and `contradicted` must never be reported as a pass, and a derived claim carries
 // the assumptions it rests on so an artifact change can invalidate it instead
 // of silently keeping a stale conclusion.
 //

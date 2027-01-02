@@ -39,7 +39,8 @@ export type AnchorState =
     length?: number;
   }
   | { kind: 'no-match'; tier: string; reason: string }
-  | { kind: 'ambiguous'; tier: string; candidates: number; reason: string };
+  | { kind: 'ambiguous'; tier: string; candidates: number; reason: string }
+  | { kind: 'unknown'; tier: string; reason: string };
 
 /** What the engine can prove about where a hunk anchors. */
 export interface AnchorProof {
@@ -180,13 +181,17 @@ function hunkCertificate(hunk: Hunk, index: number): HunkCertificate {
             ...(offset !== undefined ? { offset } : {}),
             ...(length !== undefined ? { length } : {}),
           }
-          : tier === 'stale' || tier === 'truncated'
-            ? { kind: 'no-match', tier, reason: tier === 'truncated' ? 'read result truncated' : 'anchor not found' }
-            : {
-              kind: 'ambiguous', tier,
-              candidates: Math.max(2, Number(receipt.candidates) || 2),
-              reason: 'anchor matched multiple regions',
-            };
+          : tier === 'stale'
+            ? { kind: 'no-match', tier, reason: 'anchor not found' }
+            : tier === 'truncated'
+              ? { kind: 'unknown', tier, reason: 'read result truncated' }
+              : receipt.candidates !== undefined && Number.isFinite(Number(receipt.candidates))
+                ? {
+                  kind: 'ambiguous', tier,
+                  candidates: Math.max(1, Number(receipt.candidates)),
+                  reason: 'anchor matched multiple regions',
+                }
+                : { kind: 'unknown', tier, reason: 'anchor resolution state was not recorded' };
         return {
           state: anchorState,
           tier,
@@ -244,7 +249,8 @@ function canonicalBody(cert: Omit<PatchCertificate, 'sha256'> | PatchCertificate
       oldSha: h.oldSha,
       newSha: h.newSha,
       anchor: h.anchor ? (() => {
-        const s = h.anchor.state;
+        const a = h.anchor;
+        const s = a.state;
         const tuple: Array<unknown> = [s.kind, s.tier];
         if (s.kind === 'found') {
           tuple.push(true, s.pad, s.drift, s.anchorSha ?? null, s.offset ?? null, s.length ?? null);
@@ -253,7 +259,17 @@ function canonicalBody(cert: Omit<PatchCertificate, 'sha256'> | PatchCertificate
         } else {
           tuple.push(null, null, null, null, null, null, s.reason);
         }
-        if (h.anchor.probability) tuple.push(h.anchor.probability);
+        // Projections are compatibility data but still part of the certified
+        // body: changing tier/unique/pad/drift/offset/length must break the hash.
+        tuple.push(
+          a.tier,
+          a.unique === true,
+          a.pad,
+          a.drift,
+          a.offset ?? null,
+          a.length ?? null,
+          a.probability ?? null,
+        );
         return tuple;
       })() : null,
       ...(Array.isArray(h.evidence) ? {
@@ -341,6 +357,10 @@ export function verifyCertificate(cert: unknown): CertificateCheck {
       if (!a.state || typeof a.state !== 'object') {
         return { ok: false, index, reason: 'anchor proof is missing its canonical state' };
       }
+      const kind = (a.state as AnchorState).kind;
+      if (kind !== 'found' && kind !== 'no-match' && kind !== 'ambiguous' && kind !== 'unknown') {
+        return { ok: false, index, reason: 'anchor proof has an unknown state kind' };
+      }
       if (a.state.kind === 'found' && a.unique !== true) {
         return { ok: false, index, reason: 'found anchor state must agree with unique=true' };
       }
@@ -349,6 +369,15 @@ export function verifyCertificate(cert: unknown): CertificateCheck {
       }
       if (a.state.tier !== a.tier) {
         return { ok: false, index, reason: 'anchor state tier disagrees with legacy tier' };
+      }
+      if (a.state.kind === 'found') {
+        if (a.pad !== a.state.pad || a.drift !== a.state.drift
+          || (a.offset ?? undefined) !== (a.state.offset ?? undefined)
+          || (a.length ?? undefined) !== (a.state.length ?? undefined)) {
+          return { ok: false, index, reason: 'anchor projections disagree with the canonical found state' };
+        }
+      } else if (a.state.kind === 'ambiguous' && !(a.state.candidates >= 1)) {
+        return { ok: false, index, reason: 'ambiguous anchor state must report at least one candidate' };
       }
     }
   }

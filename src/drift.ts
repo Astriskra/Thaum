@@ -32,20 +32,10 @@ function tokens(text: string, path?: string): string[] {
   return out;
 }
 
-// Scratch buffer reused across calls. Safe only because this module is
-// synchronous; it grows geometrically and is bounded by the 2000-token cap.
+// Scratch buffer was previously module-global and safe only because this
+// module is synchronous. Allocate per call instead (bounded by the 2000-token
+// cap) so reentrant callers cannot observe overwritten rows.
 const MAX_DRIFT_TOKENS = 2000;
-let SCRATCH: Uint32Array = new Uint32Array(0);
-
-function lcsScratch(cells: number): Uint32Array {
-  if (SCRATCH.length < cells) {
-    let size = Math.max(4096, SCRATCH.length || 4096);
-    while (size < cells) size *= 2;
-    SCRATCH = new Uint32Array(size);
-  }
-  SCRATCH.fill(0, 0, cells);
-  return SCRATCH;
-}
 
 function lcsEdits(a: readonly string[], b: readonly string[]): DriftEdit[] {
   const n = a.length;
@@ -56,33 +46,49 @@ function lcsEdits(a: readonly string[], b: readonly string[]): DriftEdit[] {
       ...b.map((actual) => ({ kind: 'insert' as const, actual })),
     ];
   }
-  const stride = m + 1;
-  const dp = lcsScratch((n + 1) * stride);
-  for (let i = n - 1; i >= 0; i -= 1) {
-    for (let j = m - 1; j >= 0; j -= 1) {
-      dp[i * stride + j] = a[i] === b[j]
+  // The greedy reconstruction always matches a common prefix first, so
+  // trimming it preserves the exact edit script while shrinking the DP.
+  let prefix = 0;
+  while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix += 1;
+  const edits: DriftEdit[] = [];
+  for (let k = 0; k < prefix; k += 1) {
+    edits.push({ kind: 'equal', expected: a[k], actual: b[k] });
+  }
+  const tailA = a.slice(prefix);
+  const tailB = b.slice(prefix);
+  const rn = tailA.length;
+  const rm = tailB.length;
+  if (rn === 0 || rm === 0) {
+    for (const expected of tailA) edits.push({ kind: 'delete', expected });
+    for (const actual of tailB) edits.push({ kind: 'insert', actual });
+    return edits;
+  }
+  const stride = rm + 1;
+  const dp = new Uint32Array((rn + 1) * stride);
+  for (let i = rn - 1; i >= 0; i -= 1) {
+    for (let j = rm - 1; j >= 0; j -= 1) {
+      dp[i * stride + j] = tailA[i] === tailB[j]
         ? dp[(i + 1) * stride + (j + 1)]! + 1
         : Math.max(dp[(i + 1) * stride + j]!, dp[i * stride + (j + 1)]!);
     }
   }
-  const edits: DriftEdit[] = [];
   let i = 0;
   let j = 0;
-  while (i < n && j < m) {
-    if (a[i] === b[j]) {
-      edits.push({ kind: 'equal', expected: a[i], actual: b[j] });
+  while (i < rn && j < rm) {
+    if (tailA[i] === tailB[j]) {
+      edits.push({ kind: 'equal', expected: tailA[i], actual: tailB[j] });
       i += 1;
       j += 1;
     } else if (dp[(i + 1) * stride + j]! >= dp[i * stride + (j + 1)]!) {
-      edits.push({ kind: 'delete', expected: a[i] });
+      edits.push({ kind: 'delete', expected: tailA[i] });
       i += 1;
     } else {
-      edits.push({ kind: 'insert', actual: b[j] });
+      edits.push({ kind: 'insert', actual: tailB[j] });
       j += 1;
     }
   }
-  while (i < n) edits.push({ kind: 'delete', expected: a[i++] });
-  while (j < m) edits.push({ kind: 'insert', actual: b[j++] });
+  while (i < rn) edits.push({ kind: 'delete', expected: tailA[i++] });
+  while (j < rm) edits.push({ kind: 'insert', actual: tailB[j++] });
   return edits;
 }
 

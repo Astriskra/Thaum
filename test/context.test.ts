@@ -7,7 +7,8 @@ import {
 
 test('the context window defaults, and config overrides it', () => {
   assert.deepEqual(contextWindow({}), { limit: DEFAULT_CONTEXT_WINDOW, source: 'fallback' });
-  assert.deepEqual(contextWindow({ contextWindow: 128000 }), { limit: 128000, source: 'user-config' });
+  assert.deepEqual(contextWindow({ contextWindow: 128000, contextWindowExplicit: true }), { limit: 128000, source: 'user-config' });
+  assert.deepEqual(contextWindow({ contextWindow: 128000 }), { limit: DEFAULT_CONTEXT_WINDOW, source: 'fallback' });
   assert.deepEqual(contextWindow({ advertisedContext: 64000 }), { limit: 64000, source: 'provider-metadata' });
   assert.equal(maxOutput({}), DEFAULT_MAX_OUTPUT);
   assert.equal(maxOutput({ maxOutput: 4096 }), 4096);
@@ -44,7 +45,7 @@ test('headers and the human line carry the same numbers', () => {
 
 test('the model list advertises a limit object a catalog can read', () => {
   assert.deepEqual(limitObject({}), { context: DEFAULT_CONTEXT_WINDOW, output: DEFAULT_MAX_OUTPUT });
-  assert.deepEqual(limitObject({ contextWindow: 64000, maxOutput: 2048 }), { context: 64000, output: 2048 });
+  assert.deepEqual(limitObject({ contextWindow: 64000, contextWindowExplicit: true, maxOutput: 2048 }), { context: 64000, output: 2048 });
 });
 
 test('the budget records which authority produced the denominator', () => {
@@ -53,8 +54,12 @@ test('the budget records which authority produced the denominator', () => {
     advertised: null, configured: null, limit: DEFAULT_CONTEXT_WINDOW, source: 'fallback', accuracy: 'estimated',
   });
   // An explicit setting is an authority.
-  assert.deepEqual(contextBudget({ contextWindow: 128000 }), {
+  assert.deepEqual(contextBudget({ contextWindow: 128000, contextWindowExplicit: true }), {
     advertised: null, configured: 128000, limit: 128000, source: 'user-config', accuracy: 'estimated',
+  });
+  // Omitting the flag cannot turn a merged default into a user choice.
+  assert.deepEqual(contextBudget({ contextWindow: 128000 }), {
+    advertised: null, configured: null, limit: DEFAULT_CONTEXT_WINDOW, source: 'fallback', accuracy: 'estimated',
   });
   // The ambient config always carries the default; the flag says it was not chosen.
   assert.equal(contextBudget({ contextWindow: 120115099, contextWindowExplicit: false }).source, 'fallback');
@@ -65,7 +70,7 @@ test('the budget records which authority produced the denominator', () => {
   });
   // An explicit user setting overrides the provider, and the report still says
   // what the provider claimed.
-  const both = contextBudget({ contextWindow: 64000, advertisedContext: 128000 });
+  const both = contextBudget({ contextWindow: 64000, contextWindowExplicit: true, advertisedContext: 128000 });
   assert.equal(both.limit, 64000);
   assert.equal(both.source, 'user-config');
   assert.equal(both.advertised, 128000);
@@ -80,7 +85,7 @@ test('a supplied count is exact, a counted one is an estimate, and neither is si
 });
 
 test('contextOf carries the provenance through to the report', () => {
-  const info = contextOf(12725, { contextWindow: 128000, advertisedContext: 120115099, contextAccuracy: 'exact' });
+  const info = contextOf(12725, { contextWindow: 128000, contextWindowExplicit: true, advertisedContext: 120115099, contextAccuracy: 'exact' });
   assert.equal(info.limit, 128000);
   assert.equal(info.source, 'user-config');
   assert.equal(info.accuracy, 'exact');
@@ -93,7 +98,7 @@ test('contextOf carries the provenance through to the report', () => {
 });
 
 test('headers carry the provenance, and only advertise what was advertised', () => {
-  const headers = contextHeaders(contextOf(12725, { contextWindow: 128000, contextAccuracy: 'exact' }));
+  const headers = contextHeaders(contextOf(12725, { contextWindow: 128000, contextWindowExplicit: true, contextAccuracy: 'exact' }));
   assert.equal(headers['X-Symbolic-Context-Source'], 'user-config');
   assert.equal(headers['X-Symbolic-Context-Accuracy'], 'exact');
   assert.equal(headers['X-Symbolic-Context-Advertised'], undefined);
@@ -103,7 +108,7 @@ test('headers carry the provenance, and only advertise what was advertised', () 
 });
 
 test('the human provenance line names the authority and the measurement', () => {
-  const configured = contextOf(12725, { contextWindow: 128000 });
+  const configured = contextOf(12725, { contextWindow: 128000, contextWindowExplicit: true });
   assert.equal(
     describeBudget(configured),
     'budget 128,000 set by config; input 12,725 counted by Thaum (estimate)',
@@ -111,6 +116,6 @@ test('the human provenance line names the authority and the measurement', () => 
   const fallback = contextOf(0, { contextAccuracy: 'exact' });
   assert.equal(describeBudget(fallback), 'budget 120,115,099 default (nothing configured); input 0 reported by the provider');
   // A provider number that disagrees with the chosen limit is worth stating.
-  const disagreeing = contextOf(1, { contextWindow: 64000, advertisedContext: 128000 });
+  const disagreeing = contextOf(1, { contextWindow: 64000, contextWindowExplicit: true, advertisedContext: 128000 });
   assert.match(describeBudget(disagreeing), /provider advertises 128,000/);
 });

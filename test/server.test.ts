@@ -45,7 +45,7 @@ let server: import('node:http').Server;
 let base: string;
 
 before(async () => {
-  server = createAppServer({ log: false, port: 0, host: '127.0.0.1' });
+  server = createAppServer({ log: false, port: 0, host: '127.0.0.1', allowRequestCapabilities: true });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   base = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`;
 });
@@ -131,7 +131,7 @@ test('a path-dependent turn without a project directory fails closed', async () 
 test('header-less chat requests fall back to the server project root', async () => {
   const dir = makeRoot();
   writeFileSync(join(dir, 'lib.ts'), 'export function greet(name: string): string { return name; }\n');
-  const fallback = createAppServer({ log: false, port: 0, host: '127.0.0.1', root: dir });
+  const fallback = createAppServer({ log: false, port: 0, host: '127.0.0.1', root: dir, allowRequestCapabilities: true });
   await new Promise<void>((resolve) => fallback.listen(0, '127.0.0.1', () => resolve()));
   const fallbackBase = `http://127.0.0.1:${(fallback.address() as import('node:net').AddressInfo).port}`;
   try {

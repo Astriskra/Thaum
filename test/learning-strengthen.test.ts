@@ -52,8 +52,8 @@ test('exact expert advice: weighted majority, Hedge, Beta-Binomial posterior and
   assert.equal(frac(hedged.a!), '1/1');
   assert.equal(frac(hedged.b!), '1/2');
 
-  assert.equal(frac(betaBinomialMarginal(2, 0)), '1/3');
-  assert.equal(frac(betaBinomialMarginal(2, 1)), '1/12');
+  assert.equal(frac(betaBinomialMarginal(2, 0)!), '1/3');
+  assert.equal(frac(betaBinomialMarginal(2, 1)!), '1/12');
   const post = expertPosterior({ A: { successes: 3, failures: 0 }, B: { successes: 1, failures: 2 } });
   assert.equal(post.length, 2);
   assert.equal(post[0]!.expert, 'A');

@@ -222,7 +222,7 @@ const ENUMS = {
 
 const KNOWN_KEYS = new Set([
   'host', 'port', 'apiKey', 'modelId', 'maxBody', 'log', 'logFormat', 'prefer',
-  'preflightRead', 'verify', 'testAfterEdit', 'testCommand', 'defaultPath', 'root', 'keepTrailingWs', 'stats',
+  'preflightRead', 'verify', 'testAfterEdit', 'testCommand', 'allowRequestCapabilities', 'allowRequestTestCommand', 'defaultPath', 'root', 'keepTrailingWs', 'stats',
   'statsFile', 'cacheSize', 'blockSensitive', 'scanSecrets', 'blockSecrets',
   'maxCalls', 'shellFallback', 'shellDriver', 'blockDangerousShell',
   'shellPolicy', 'shellAllowNetwork', 'shellAllowWrites', 'shellAllowDeletes',
@@ -302,12 +302,32 @@ export const MODELS = [
   { id: 'symbolic-review', name: 'Symbolic Review (deterministic diff lint)' },
 ];
 
+/** Authentication/trust context for per-request capability headers. */
+export interface RequestConfigGate {
+  /** True only when the request proved its API credential (or signed capability). */
+  authenticated?: boolean;
+  /** Server-side explicit trust for capability headers without a client credential. */
+  allowCapabilities?: boolean;
+  /** Server-side opt-in required before a request may choose testCommand. */
+  allowTestCommand?: boolean;
+}
+
 /** Per-request overrides carried on headers, folded over the ambient config. */
-export function mergeRequestConfig(base: Opts, headers: Record<string, unknown> = {}): Opts {
+export function mergeRequestConfig(
+  base: Opts,
+  headers: Record<string, unknown> = {},
+  gate: RequestConfigGate = {},
+): Opts {
   const out: Opts = { ...base };
   const normalized: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(headers || {})) normalized[key.toLowerCase()] = value;
   const h = normalized;
+  const capabilitiesAllowed = gate.authenticated === true
+    || gate.allowCapabilities === true
+    || base.allowRequestCapabilities === true;
+  const testCommandAllowed = capabilitiesAllowed
+    && (gate.allowTestCommand === true || base.allowRequestTestCommand === true);
+  // Preference headers only shape output; they are not privileged.
   const prefer = h['x-symbolic-prefer'];
   if (prefer !== undefined) {
     const value = String(prefer).trim().toLowerCase();
@@ -317,14 +337,17 @@ export function mergeRequestConfig(base: Opts, headers: Record<string, unknown> 
   if (preflight !== undefined) out.preflightRead = bool(preflight, out.preflightRead);
   const verify = h['x-symbolic-verify'];
   if (verify !== undefined) out.verify = bool(verify, out.verify);
+  // Capability headers can execute commands, widen file scope or relocate root.
   const testAfter = h['x-symbolic-test'] ?? h['x-symbolic-test-after-edit'];
-  if (testAfter !== undefined) out.testAfterEdit = bool(testAfter, out.testAfterEdit);
+  if (testAfter !== undefined && capabilitiesAllowed) out.testAfterEdit = bool(testAfter, out.testAfterEdit);
   const testCommand = h['x-symbolic-test-command'];
-  if (testCommand !== undefined && String(testCommand).trim()) out.testCommand = String(testCommand).trim();
+  if (testCommand !== undefined && testCommandAllowed && String(testCommand).trim()) {
+    out.testCommand = String(testCommand).trim();
+  }
   const hasRootHeader = Object.prototype.hasOwnProperty.call(h, 'x-symbolic-root');
   const root = hasRootHeader ? h['x-symbolic-root'] : undefined;
   let requestRoot: string | null = null;
-  if (root) {
+  if (capabilitiesAllowed && root) {
     const requested = String(root);
     if (!base.root) {
       out.root = requested;
@@ -354,10 +377,10 @@ export function mergeRequestConfig(base: Opts, headers: Record<string, unknown> 
     const value = String(lang).trim();
     if (/^(?:auto|off|[A-Za-z0-9_+-]+)$/.test(value)) out.lang = value;
   }
-  if (Object.prototype.hasOwnProperty.call(h, 'x-symbolic-allow-generated')) {
+  if (capabilitiesAllowed && Object.prototype.hasOwnProperty.call(h, 'x-symbolic-allow-generated')) {
     out.allowGenerated = bool(h['x-symbolic-allow-generated'], out.allowGenerated);
   }
-  if (Object.prototype.hasOwnProperty.call(h, 'x-symbolic-allow-paths')) {
+  if (capabilitiesAllowed && Object.prototype.hasOwnProperty.call(h, 'x-symbolic-allow-paths')) {
     out.allowPaths = String(h['x-symbolic-allow-paths'] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
   }
   const variant = h['x-symbolic-variant'];

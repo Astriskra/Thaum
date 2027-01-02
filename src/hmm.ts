@@ -58,9 +58,21 @@ type HmmCompileResult =
   | { ok: true; compiled: CompiledHmm }
   | { ok: false; reason: string };
 
-const HMM_COMPILE_CACHE = new WeakMap<HmmModel, HmmCompileResult>();
+interface HmmCacheEntry {
+  digest: string;
+  result: HmmCompileResult;
+}
+const HMM_COMPILE_CACHE = new WeakMap<HmmModel, HmmCacheEntry>();
 const ZERO = rat(0n, 1n);
 const ONE = rat(1n, 1n);
+
+function hmmModelDigest(model: HmmModel): string | null {
+  try {
+    return JSON.stringify(model);
+  } catch {
+    return null;
+  }
+}
 
 function rowProb(value: unknown): Rational | null {
   return parseProb(value as ProbInput);
@@ -94,16 +106,20 @@ function validateRaw(model: HmmModel): string | null {
   return null;
 }
 
-/** Validate once per model object and compile its probability matrices. */
+/** Validate once per unchanged model content and compile its probability matrices. */
 function compileHmm(model: HmmModel): HmmCompileResult {
+  let digest: string | null = null;
   if (model && typeof model === 'object') {
+    digest = hmmModelDigest(model);
     const cached = HMM_COMPILE_CACHE.get(model);
-    if (cached) return cached;
+    if (cached && digest !== null && cached.digest === digest) return cached.result;
   }
   const reason = validateRaw(model);
   if (reason) {
     const result: HmmCompileResult = { ok: false, reason };
-    if (model && typeof model === 'object') HMM_COMPILE_CACHE.set(model, result);
+    if (model && typeof model === 'object' && digest !== null) {
+      HMM_COMPILE_CACHE.set(model, { digest, result });
+    }
     return result;
   }
   const states = [...model.states];
@@ -121,7 +137,9 @@ function compileHmm(model: HmmModel): HmmCompileResult {
     ok: true,
     compiled: { states, observations, stateIndex, obsIndex, initial, transition, emission },
   };
-  if (model && typeof model === 'object') HMM_COMPILE_CACHE.set(model, result);
+  if (model && typeof model === 'object' && digest !== null) {
+    HMM_COMPILE_CACHE.set(model, { digest, result });
+  }
   return result;
 }
 

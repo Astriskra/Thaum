@@ -633,7 +633,7 @@ test('CLI `thaum ask` answers in text and JSON', () => {
 
 test('HTTP /ask returns a natural-language answer with structured evidence', async () => {
   const root = tempProject(TS_FIXTURE);
-  const server = createAppServer({ log: false, port: 0, host: '127.0.0.1' });
+  const server = createAppServer({ log: false, port: 0, host: '127.0.0.1', allowRequestCapabilities: true });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   const base = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`;
   try {

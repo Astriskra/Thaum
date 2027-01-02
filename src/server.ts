@@ -941,7 +941,11 @@ async function handle(
     return sendError(res, 415, 'Content-Type must be application/json — add that header and try again', 'invalid_request_error');
   }
 
-  const reqCfg = mergeRequestConfig(cfg, req.headers);
+  const reqCfg = mergeRequestConfig(cfg, req.headers, {
+    authenticated: Boolean(cfg.apiKey),
+    allowCapabilities: cfg.allowRequestCapabilities === true,
+    allowTestCommand: cfg.allowRequestTestCommand === true,
+  });
   // Header-only resolution first; a body field or `model#variant` refines it
   // once the body is parsed (see applyRequestMeta below).
   reqCfg.variant = variantOf({ headers: req.headers, configured: cfg.variant });

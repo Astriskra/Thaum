@@ -153,6 +153,7 @@ test('B5: legacy CalcShape.equation and context source labels are removed', () =
   assert.equal(calcExpression('2 + 2 = 4')!.kind, 'equation');
   assert.equal(calcExpression('2 + 2 = other')!.kind, 'bad-equation');
   assert.equal(contextWindow({}).source, 'fallback');
-  assert.equal(contextWindow({ contextWindow: 128000 }).source, 'user-config');
+  assert.equal(contextWindow({ contextWindow: 128000, contextWindowExplicit: true }).source, 'user-config');
+  assert.equal(contextWindow({ contextWindow: 128000 }).source, 'fallback');
   assert.equal(contextWindow({ advertisedContext: 64000 }).source, 'provider-metadata');
 });

@@ -17,6 +17,7 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
+import type { Opts } from './types.js';
 
 const CLI = process.argv[1]
   ? resolve(process.argv[1])
@@ -57,19 +58,73 @@ export function readDaemonState(file: string): Record<string, any> | null {
   }
 }
 
+export type DaemonClassification =
+  | { kind: 'absent' }
+  | { kind: 'corrupt'; raw: string }
+  | { kind: 'stale'; state: Record<string, any> }
+  | { kind: 'foreign'; state: Record<string, any> }
+  | { kind: 'ready'; state: Record<string, any> };
+
 /**
- * Best-effort process identity verification before signalling a PID. On Linux
- * the daemon's unique token is read from /proc/<pid>/environ; on other
- * platforms we fall back to requiring the recorded start timestamp/pid lease
- * shape so a foreign reused PID without our token is not trusted when a token
- * is recorded.
+ * Single classification of the on-disk daemon state. A live process whose
+ * identity cannot be positively proven is `foreign`, never stale: start/stop
+ * must not delete or signal it.
+ */
+export function classifyDaemon(paths: { stateFile: string }): DaemonClassification {
+  let raw: string;
+  try {
+    raw = readFileSync(paths.stateFile, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'absent' };
+    return { kind: 'corrupt', raw: '' };
+  }
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { kind: 'corrupt', raw };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+    || !Number.isFinite(Number(parsed.pid)) || Number(parsed.pid) <= 0) {
+    return { kind: 'corrupt', raw };
+  }
+  const state = parsed as Record<string, any>;
+  if (!isRunning(Number(state.pid))) return { kind: 'stale', state };
+  return daemonIdentityMatches(state) ? { kind: 'ready', state } : { kind: 'foreign', state };
+}
+
+export type DaemonLifecycle = 'stopped' | 'starting' | 'running' | 'stale' | 'foreign' | 'corrupt';
+
+/** Explicit lifecycle view used by status/start/stop. */
+export function daemonLifecycle(paths: { stateFile: string; lockFile: string }): {
+  lifecycle: DaemonLifecycle;
+  classification: DaemonClassification;
+  locked: boolean;
+} {
+  const classification = classifyDaemon(paths);
+  const locked = existsSync(paths.lockFile);
+  if (locked) return { lifecycle: 'starting', classification, locked: true };
+  switch (classification.kind) {
+    case 'absent': return { lifecycle: 'stopped', classification, locked: false };
+    case 'corrupt': return { lifecycle: 'corrupt', classification, locked: false };
+    case 'stale': return { lifecycle: 'stale', classification, locked: false };
+    case 'foreign': return { lifecycle: 'foreign', classification, locked: false };
+    case 'ready': return { lifecycle: 'running', classification, locked: false };
+  }
+}
+
+/**
+ * Positive process identity verification before signalling or reusing a PID.
+ * A token-less or CLI-less state is unproven (`false`), never trusted. On Linux
+ * the daemon's unique token must be present in /proc/<pid>/environ; on other
+ * platforms the recorded CLI path must match as well as carrying the token.
  */
 export function daemonIdentityMatches(state: Record<string, any> | null): boolean {
   if (!state || !Number.isFinite(Number(state.pid)) || Number(state.pid) <= 0) return false;
   const pid = Number(state.pid);
   if (!isRunning(pid)) return false;
   const token = typeof state.token === 'string' && state.token ? state.token : '';
-  if (!token) return true;
+  if (!token) return false;
   if (process.platform === 'linux') {
     try {
       const env = readFileSync(`/proc/${pid}/environ`, 'utf8');
@@ -78,9 +133,9 @@ export function daemonIdentityMatches(state: Record<string, any> | null): boolea
       return false;
     }
   }
-  // On platforms without readable process environments, a live PID carrying
-  // our state token is accepted only when the state was written by this CLI.
-  return typeof state.cli === 'string' ? state.cli === CLI : true;
+  // Without readable process environments, require both the token and the CLI
+  // recorded by this invocation; never accept a token-less state or a fallback.
+  return typeof state.cli === 'string' && state.cli === CLI;
 }
 
 let daemonTokenSeq = 0;
@@ -89,35 +144,91 @@ function newDaemonToken(): string {
   return `daemon-${process.pid}-${Date.now().toString(36)}-${daemonTokenSeq.toString(36)}`;
 }
 
-function acquireDaemonLock(paths: { stateFile: string; lockFile: string }): string | null {
-  mkdirSync(dirname(paths.lockFile), { recursive: true });
-  const token = newDaemonToken();
+type LockAcquireResult = { ok: true; token: string } | { ok: false; reason: string };
+const LOCK_STALE_MS = 60_000;
+
+function createLockFile(lockFile: string, token: string): boolean {
   try {
-    const fd = openSync(paths.lockFile, 'wx', 0o600);
+    const fd = openSync(lockFile, 'wx', 0o600);
     try {
       writeFileSync(fd, `${JSON.stringify({ pid: process.pid, token, at: new Date().toISOString() })}\n`);
     } finally {
       closeSync(fd);
     }
-    return token;
+    return true;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') return null;
-    // Recover a lock left by a dead process; never steal a live one.
-    try {
-      const held = JSON.parse(readFileSync(paths.lockFile, 'utf8'));
-      if (!Number.isFinite(held?.pid) || !isRunning(Number(held.pid))) {
-        try { unlinkSync(paths.lockFile); } catch { /* raced */ }
-        const fd = openSync(paths.lockFile, 'wx', 0o600);
-        try {
-          writeFileSync(fd, `${JSON.stringify({ pid: process.pid, token, at: new Date().toISOString() })}\n`);
-        } finally {
-          closeSync(fd);
-        }
-        return token;
-      }
-    } catch { /* unreadable lock: fail closed */ }
-    return null;
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw err;
   }
+}
+
+function acquireDaemonLock(paths: { stateFile: string; lockFile: string }): LockAcquireResult {
+  mkdirSync(dirname(paths.lockFile), { recursive: true });
+  const token = newDaemonToken();
+  try {
+    if (createLockFile(paths.lockFile, token)) return { ok: true, token };
+  } catch (err) {
+    return { ok: false, reason: `could not create lock ${paths.lockFile}: ${(err as Error).message}` };
+  }
+  let heldRaw = '';
+  try {
+    heldRaw = readFileSync(paths.lockFile, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      try {
+        if (createLockFile(paths.lockFile, token)) return { ok: true, token };
+      } catch (createErr) {
+        return { ok: false, reason: `could not create lock ${paths.lockFile}: ${(createErr as Error).message}` };
+      }
+    }
+    return { ok: false, reason: `lock ${paths.lockFile} is unreadable: ${(err as Error).message}` };
+  }
+  let held: any = null;
+  let parseOk = false;
+  try {
+    held = JSON.parse(heldRaw);
+    parseOk = !!held && typeof held === 'object' && !Array.isArray(held);
+  } catch {
+    parseOk = false;
+  }
+  let holderLive = false;
+  if (parseOk && Number.isFinite(Number(held?.pid)) && Number(held.pid) > 0) {
+    holderLive = isRunning(Number(held.pid));
+    if (holderLive) {
+      return { ok: false, reason: `another daemon start is already in progress (lock ${paths.lockFile}, pid ${held.pid})` };
+    }
+  } else {
+    // Crash between exclusive create and write, or a torn lock: mtime is the
+    // only evidence available. Reclaim old locks, but never steal a fresh one.
+    let ageMs = 0;
+    try {
+      ageMs = Math.max(0, Date.now() - statSync(paths.lockFile).mtimeMs);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        try {
+          if (createLockFile(paths.lockFile, token)) return { ok: true, token };
+        } catch (createErr) {
+          return { ok: false, reason: `could not create lock ${paths.lockFile}: ${(createErr as Error).message}` };
+        }
+      }
+      return { ok: false, reason: `lock ${paths.lockFile} is unreadable: ${(err as Error).message}` };
+    }
+    if (ageMs <= LOCK_STALE_MS) {
+      return {
+        ok: false,
+        reason: `lock ${paths.lockFile} is unreadable and is only ${Math.round(ageMs / 1000)}s old (reclaim threshold ${LOCK_STALE_MS / 1000}s); remove it only if no daemon is starting`,
+      };
+    }
+  }
+  // Holder is dead or the unparseable lock is stale: reclaim once with an
+  // exclusive create; a race simply returns a clear busy result.
+  try { unlinkSync(paths.lockFile); } catch { /* raced with another starter */ }
+  try {
+    if (createLockFile(paths.lockFile, token)) return { ok: true, token };
+  } catch (err) {
+    return { ok: false, reason: `could not reclaim lock ${paths.lockFile}: ${(err as Error).message}` };
+  }
+  return { ok: false, reason: `another daemon start is already in progress (lock ${paths.lockFile})` };
 }
 
 function releaseDaemonLock(paths: { lockFile: string }, token: string): void {
@@ -245,24 +356,31 @@ function waitReady(
 
 export async function startDaemon(opts: Opts = {}) {
   const paths = daemonPaths(opts.root ?? process.cwd(), opts);
-  const lockToken = acquireDaemonLock(paths);
-  if (!lockToken) {
-    const existingRace = readDaemonState(paths.stateFile);
-    if (existingRace && daemonIdentityMatches(existingRace)) {
-      return { already: true, state: existingRace, paths };
+  const lock = acquireDaemonLock(paths);
+  if (!lock.ok) {
+    const existingRace = classifyDaemon(paths);
+    if (existingRace.kind === 'ready') {
+      return { already: true, state: existingRace.state, paths };
     }
-    throw new Error(`another daemon start is already in progress (lock ${paths.lockFile})`);
+    throw new Error(`another daemon start is already in progress: ${lock.reason}`);
   }
+  const lockToken = lock.token;
   try {
-    const existing = readDaemonState(paths.stateFile);
-    if (existing && daemonIdentityMatches(existing)) {
-      return { already: true, state: existing, paths };
+    const existing = classifyDaemon(paths);
+    if (existing.kind === 'ready') {
+      return { already: true, state: existing.state, paths };
     }
-    if (existing || existsSync(paths.stateFile)) {
+    if (existing.kind === 'foreign') {
+      throw new Error(
+        `a server is already running on this root (pid ${existing.state.pid}) but was not started by this CLI; `
+        + `use its own CLI or stop pid ${existing.state.pid} manually`,
+      );
+    }
+    if (existing.kind === 'stale' || existing.kind === 'corrupt') {
       try {
         unlinkSync(paths.stateFile);
       } catch {
-        /* stale file already gone */
+        /* stale/corrupt file already gone */
       }
     }
     mkdirSync(dirname(paths.logFile), { recursive: true });
@@ -282,7 +400,7 @@ export async function startDaemon(opts: Opts = {}) {
         cwd: paths.root,
         env: {
           ...process.env,
-          SYMBOLIC_CONFIG: config.configFile,
+          ...(config.configFile ? { SYMBOLIC_CONFIG: config.configFile } : {}),
           SYMBOLIC_DAEMON_CHILD: '1',
           SYMBOLIC_DAEMON_TOKEN: lockToken,
           SYMBOLIC_PID_FILE: paths.stateFile,
@@ -340,17 +458,41 @@ function kill(pid: number, signal?: NodeJS.Signals): boolean {
 
 export async function stopDaemon(opts: Opts = {}) {
   const paths = daemonPaths(opts.root ?? process.cwd(), opts);
-  const state = readDaemonState(paths.stateFile);
-  if (!state) return { found: false, stopped: false, paths };
-  if (!isRunning(state.pid) || !daemonIdentityMatches(state)) {
-    try {
-      unlinkSync(paths.stateFile);
-    } catch {
-      /* stale file already gone */
-    }
-    return { found: true, stopped: false, stale: true, state, paths };
+  const cls = classifyDaemon(paths);
+  if (cls.kind === 'absent') return { found: false, stopped: false, paths };
+  if (cls.kind === 'corrupt') {
+    try { unlinkSync(paths.stateFile); } catch { /* stale file already gone */ }
+    return { found: true, stopped: false, stale: true, status: 'corrupt', paths };
   }
-  kill(state.pid, 'SIGTERM');
+  if (cls.kind === 'stale') {
+    try { unlinkSync(paths.stateFile); } catch { /* stale file already gone */ }
+    return { found: true, stopped: false, stale: true, status: 'stale', state: cls.state, paths };
+  }
+  if (cls.kind === 'foreign') {
+    return {
+      found: true,
+      stopped: false,
+      stale: false,
+      foreign: true,
+      status: 'foreign',
+      state: cls.state,
+      paths,
+      reason: `pid ${cls.state.pid} is alive but its daemon identity is unproven; refusing to signal it or delete ${paths.stateFile}`,
+    };
+  }
+  const state = cls.state;
+  try {
+    if (!kill(state.pid, 'SIGTERM')) {
+      // It exited between classification and signal; only remove our state file.
+      try { unlinkSync(paths.stateFile); } catch { /* already gone */ }
+      return { found: true, stopped: true, forced: false, stale: false, status: 'ready', state, paths };
+    }
+  } catch (err) {
+    return {
+      found: true, stopped: false, stale: false, status: 'ready', state, paths,
+      error: `could not signal pid ${state.pid}: ${(err as Error).message}`,
+    };
+  }
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline && isRunning(state.pid)) {
     await sleep(100);
@@ -358,7 +500,14 @@ export async function stopDaemon(opts: Opts = {}) {
   let forced = false;
   if (isRunning(state.pid)) {
     forced = true;
-    kill(state.pid, 'SIGKILL');
+    try {
+      kill(state.pid, 'SIGKILL');
+    } catch (err) {
+      return {
+        found: true, stopped: false, forced: true, stale: false, status: 'ready', state, paths,
+        error: `could not force-stop pid ${state.pid}: ${(err as Error).message}`,
+      };
+    }
     await sleep(200);
   }
   const stopped = !isRunning(state.pid);
@@ -369,12 +518,20 @@ export async function stopDaemon(opts: Opts = {}) {
       /* already gone */
     }
   }
-  return { found: true, stopped, forced, stale: false, state, paths };
+  return { found: true, stopped, forced, stale: false, status: 'ready', state, paths };
 }
 
 export function daemonStatus(opts: Opts = {}) {
   const paths = daemonPaths(opts.root ?? process.cwd(), opts);
-  const state = readDaemonState(paths.stateFile);
-  if (!state) return null;
-  return { state, running: isRunning(state.pid), paths };
+  const cls = classifyDaemon(paths);
+  if (cls.kind === 'absent') return null;
+  if (cls.kind === 'corrupt') {
+    return { state: null, running: false, status: 'corrupt', raw: cls.raw, paths };
+  }
+  return {
+    state: cls.state,
+    running: cls.kind === 'ready',
+    status: cls.kind,
+    paths,
+  };
 }

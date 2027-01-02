@@ -15,6 +15,7 @@
 
 import type { SemanticFrame } from './semantic.js';
 import { requestPhaseOf } from './turn-phase.js';
+import { incrementOwn, setOwn } from './records.js';
 import {
   hmmForward, hmmSmooth, hmmViterbi, hmmPredictNext,
   type HmmModel, type DistributionEntry,
@@ -167,10 +168,10 @@ export function appendDialogueEvent(
   const cumulativeCounts: Record<string, number> = previous?.cumulativeCounts
     ? { ...previous.cumulativeCounts }
     : log.reduce((acc, item) => {
-      acc[item.decision.intent] = (acc[item.decision.intent] || 0) + 1;
+      incrementOwn(acc, item.decision.intent);
       return acc;
     }, {} as Record<string, number>);
-  cumulativeCounts[event.decision.intent] = (cumulativeCounts[event.decision.intent] || 0) + 1;
+  incrementOwn(cumulativeCounts, event.decision.intent);
   const recorded: DialogueEvent = {
     ...event,
     seq,
@@ -186,12 +187,7 @@ export function appendDialogueEvent(
 
 /** Fold an event log into the typed state. Pure: never mutates the log. */
 export function foldDialogueState(events: readonly DialogueEvent[], session = 'default'): DialogueState {
-  const counts: Record<string, number> = {};
-  let last: DialogueEvent | null = null;
-  for (const event of events) {
-    counts[event.decision.intent] = (counts[event.decision.intent] || 0) + 1;
-    last = event;
-  }
+  const last: DialogueEvent | null = events.length ? events[events.length - 1]! : null;
   if (!last) {
     return {
       session,
@@ -205,12 +201,19 @@ export function foldDialogueState(events: readonly DialogueEvent[], session = 'd
       lastInput: '',
       lastFrame: null,
       lastQuestion: null,
-      counts,
+      counts: {},
     };
+  }
+  let finalCounts: Record<string, number>;
+  if (last.cumulativeCounts) {
+    finalCounts = { ...last.cumulativeCounts };
+  } else {
+    const counts: Record<string, number> = {};
+    for (const event of events) incrementOwn(counts, event.decision.intent);
+    finalCounts = counts;
   }
   const decision = last.decision;
   const phase: DialoguePhase = dialoguePhaseOf(decision);
-  const finalCounts = last.cumulativeCounts ? { ...last.cumulativeCounts } : counts;
   const turn = Number.isFinite(last.seq) && last.seq > 0 ? last.seq : events.length;
   return {
     session,
@@ -284,7 +287,8 @@ export const DIALOGUE_HMM: HmmModel = {
 /** Map a recorded decision to the HMM observation vocabulary. */
 export function dialogueObservation(event: DialogueEvent): string {
   const d = event.decision;
-  if (d.outcome === 'ask' || d.question || /ask/i.test(String(d.format || ''))) return 'ask';
+  const format = String(d.format || '');
+  if (d.outcome === 'ask' || d.question || /(?:^|[^a-z])ask(?:[^a-z]|$)/i.test(format)) return 'ask';
   if (d.mode === 'tools' || Number(d.ops) > 0) return 'edit';
   if (['reaction', 'greeting', 'unknown', 'chat', 'smalltalk'].includes(String(d.intent || '').toLowerCase())) return 'chat';
   return 'question';
@@ -300,7 +304,7 @@ function jsonDistribution(dist: Record<string, DistributionEntry> | undefined): 
   if (!dist) return undefined;
   const out: Record<string, JsonDistributionEntry> = {};
   for (const [state, entry] of Object.entries(dist)) {
-    out[state] = { p: `${entry.p.num}/${entry.p.den}`, probability: entry.probability };
+    setOwn(out, state, { p: `${entry.p.num}/${entry.p.den}`, probability: entry.probability });
   }
   return out;
 }

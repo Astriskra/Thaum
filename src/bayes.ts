@@ -8,6 +8,7 @@
 import { rat, addR, mulR, divR, cmpR, formatRational, type Rational } from './posterior.js';
 import { entropyBounds, type RationalBounds } from './certified-math.js';
 import { AddManager, AddBudgetError, type AddFactor } from './add.js';
+import { hasOwn, setOwn } from './records.js';
 
 export interface VariableSpec {
   name: string;
@@ -253,7 +254,7 @@ function assignmentOf(f: InternalFactor, idx: number): Record<string, string> {
   const out: Record<string, string> = {};
   for (let i = 0; i < f.scope.length; i += 1) {
     const values = f.space.domains.get(f.scope[i]!)!;
-    out[f.scope[i]!] = values[valueIndexAt(f, i, idx)]!;
+    setOwn(out, f.scope[i]!, values[valueIndexAt(f, i, idx)]!);
   }
   return out;
 }
@@ -274,7 +275,7 @@ function fromInternal(f: InternalFactor): Record<string, string> {
   }
   rows.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   const out: Record<string, string> = {};
-  for (const { key, v } of rows) out[key] = `${v.num}/${v.den}`;
+  for (const { key, v } of rows) setOwn(out, key, `${v.num}/${v.den}`);
   return out;
 }
 
@@ -284,7 +285,7 @@ function restrict(f: InternalFactor, evidence: Readonly<Record<string, string>>)
   let fixedOffset = 0;
   for (let i = 0; i < f.scope.length; i += 1) {
     const s = f.scope[i]!;
-    if (s in evidence) {
+    if (hasOwn(evidence, s)) {
       const vi = f.space.valueIndex.get(s)?.get(evidence[s]!);
       if (vi === undefined) throw new Error(`evidence value ${evidence[s]} is not in domain of ${s}`);
       fixedOffset += vi * f.strides[i]!;
@@ -340,18 +341,21 @@ function multiply(a: InternalFactor, b: InternalFactor): InternalFactor {
     return pos < 0 ? 0 : b.strides[pos]!;
   });
   const table = new Array<Rational>(layout.size);
+  const radices = layout.radices;
+  const counters = new Array<number>(scope.length).fill(0);
+  let ia = 0;
+  let ib = 0;
   for (let outIdx = 0; outIdx < layout.size; outIdx += 1) {
-    let rem = outIdx;
-    let ia = 0;
-    let ib = 0;
-    for (let j = 0; j < scope.length; j += 1) {
-      const stride = layout.strides[j]!;
-      const q = Math.floor(rem / stride);
-      rem -= q * stride;
-      ia += q * aContrib[j]!;
-      ib += q * bContrib[j]!;
-    }
     table[outIdx] = mulR(a.table[ia]!, b.table[ib]!);
+    for (let j = scope.length - 1; j >= 0; j -= 1) {
+      counters[j] = counters[j]! + 1;
+      ia += aContrib[j]!;
+      ib += bContrib[j]!;
+      if (counters[j]! < radices[j]!) break;
+      ia -= counters[j]! * aContrib[j]!;
+      ib -= counters[j]! * bContrib[j]!;
+      counters[j] = 0;
+    }
   }
   return { scope, radices: layout.radices, strides: layout.strides, table, space: a.space };
 }
@@ -364,19 +368,17 @@ function sumOut(f: InternalFactor, variable: string): InternalFactor {
   const stride = f.strides[idx]!;
   const radix = f.radices[idx]!;
   const block = stride * radix;
-  // Sparse over output indices (a smaller factor) filled with zero when some
-  // output assignments have no source entries; usually dense after first add.
-  const table = new Array<Rational>(layout.size);
-  const filled = new Uint8Array(layout.size);
-  for (let fullIdx = 0; fullIdx < f.table.length; fullIdx += 1) {
-    const high = Math.floor(fullIdx / block);
-    const low = fullIdx % stride;
-    const outIdx = high * stride + low;
-    if (filled[outIdx]) table[outIdx] = addR(table[outIdx]!, f.table[fullIdx]!);
-    else { table[outIdx] = f.table[fullIdx]!; filled[outIdx] = 1; }
+  const table = new Array<Rational>(layout.size).fill(ZERO_PROB);
+  const groups = Math.floor(f.table.length / block);
+  for (let high = 0; high < groups; high += 1) {
+    const blockBase = high * block;
+    const outBase = high * stride;
+    for (let low = 0; low < stride; low += 1) {
+      let value = f.table[blockBase + low]!;
+      for (let r = 1; r < radix; r += 1) value = addR(value, f.table[blockBase + r * stride + low]!);
+      table[outBase + low] = value;
+    }
   }
-  // A restricted factor can have a domain branch with no support; treat it as zero.
-  for (let i = 0; i < table.length; i += 1) if (!filled[i]) table[i] = ZERO_PROB;
   return { scope, radices: layout.radices, strides: layout.strides, table, space: f.space };
 }
 
@@ -419,7 +421,7 @@ function buildAddFactor(
   const build = (index: number, assignment: Record<string, string>): number => {
     if (index === sortedVars.length) {
       const key = factor.scope.map((v) => assignment[v] ?? '').join(ASSIGN_SEP);
-      const prob = parseProb(factor.table[key] as ProbInput);
+      const prob = parseProb((hasOwn(factor.table, key) ? factor.table[key] : undefined) as ProbInput);
       if (!prob) throw new Error(`ADD: invalid probability at ${key || '(scalar)'}`);
       return manager.terminal(prob);
     }
@@ -432,7 +434,7 @@ function buildAddFactor(
   for (const [name, value] of Object.entries(evidence)) {
     if (factor.scope.includes(name)) root = manager.restrict(root, name, value);
   }
-  const scope = factor.scope.filter((name) => !(name in evidence));
+  const scope = factor.scope.filter((name) => !hasOwn(evidence, name));
   return { scope, root };
 }
 
@@ -494,7 +496,7 @@ function inferAdd(
     for (const qv of qValues) {
       const p = divR(raw.get(qv)!, partition);
       probs.push(p);
-      distribution[qv] = { p, probability: Number(formatRational(p, 6)) };
+      setOwn(distribution, qv, { p, probability: Number(formatRational(p, 6)) });
     }
     const ent = entropyBounds(probs);
     const entMid = mulR(addR(ent.lo, ent.hi), rat(1n, 2n));
@@ -551,9 +553,9 @@ export function eliminationPlan(
 ): EliminationPlan {
   const domains = variableMap(model.variables);
   const factorVars = new Set<string>();
-  for (const f of model.factors) for (const s of f.scope) if (!(s in evidence)) factorVars.add(s);
+  for (const f of model.factors) for (const s of f.scope) if (!hasOwn(evidence, s)) factorVars.add(s);
   const keep = new Set<string>();
-  for (const k of opts.keep ?? []) if (!(k in evidence) && factorVars.has(k)) keep.add(k);
+  for (const k of opts.keep ?? []) if (!hasOwn(evidence, k) && factorVars.has(k)) keep.add(k);
   const active = new Set<string>(factorVars);
   const eliminable = new Set<string>([...active].filter((name) => !keep.has(name)));
   const adj = new Map<string, Set<string>>();
@@ -724,7 +726,7 @@ export function infer(
   for (const qv of qValues) {
     const p = divR(raw.get(qv)!, partition);
     probs.push(p);
-    distribution[qv] = { p, probability: Number(formatRational(p, 6)) };
+    setOwn(distribution, qv, { p, probability: Number(formatRational(p, 6)) });
   }
   const ent = entropyBounds(probs);
   const entMid = mulR(addR(ent.lo, ent.hi), rat(1n, 2n));
@@ -951,7 +953,7 @@ export function cptFactor(
       if (dist[v] === undefined) throw new Error(`cptFactor: missing probability for ${node}=${v}`);
       const p = parseProb(dist[v]);
       if (!p) throw new Error(`cptFactor: invalid probability for ${node}=${v}`);
-      table[keyOf([...prefix, v])] = p;
+      setOwn(table, keyOf([...prefix, v]), p);
     }
   }
   return { ...(id ? { id } : {}), scope, table };

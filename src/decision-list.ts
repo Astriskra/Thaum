@@ -12,6 +12,7 @@ import {
 import { codelengthBits } from './sequential.js';
 import { betaBinomialMarginal } from './expert.js';
 import { activeLearning, appendLearning, type LearningEntry } from './learn-store.js';
+import { hasOwn, setOwn } from './records.js';
 import type { Opts } from './types.js';
 
 export const DECISION_FEATURE_KEYS = [
@@ -140,7 +141,8 @@ export function ledgerExamples(
 
 export function matchesWhen(when: Readonly<Record<string, string>>, features: Readonly<Record<string, string>>): boolean {
   for (const [k, v] of Object.entries(when || {})) {
-    if (String(features?.[k] ?? '').toLowerCase() !== String(v).toLowerCase()) return false;
+    const feature = hasOwn(features, k) ? features[k] ?? '' : '';
+    if (String(feature).toLowerCase() !== String(v).toLowerCase()) return false;
   }
   return true;
 }
@@ -251,10 +253,22 @@ function rationalPow(base: Rational, exp: bigint): Rational {
   return result;
 }
 
+const CODE_BITS_CACHE = new Map<string, bigint>();
+const CODE_BITS_CACHE_LIMIT = 2048;
+
 function codeBits(p: Rational): bigint {
   if (p.num <= 0n) return 64n;
   if (p.num >= p.den) return 0n;
-  return codelengthBits(p).hi;
+  const key = `${p.num}/${p.den}`;
+  const hit = CODE_BITS_CACHE.get(key);
+  if (hit !== undefined) return hit;
+  const value = codelengthBits(p).hi;
+  if (CODE_BITS_CACHE.size >= CODE_BITS_CACHE_LIMIT) {
+    const oldest = CODE_BITS_CACHE.keys().next().value as string | undefined;
+    if (oldest !== undefined) CODE_BITS_CACHE.delete(oldest);
+  }
+  CODE_BITS_CACHE.set(key, value);
+  return value;
 }
 
 function mdlGainBits(tp: number, fp: number, p0: Rational, precision: Rational, conditions: number): number {
@@ -265,6 +279,48 @@ function mdlGainBits(tp: number, fp: number, p0: Rational, precision: Rational, 
   // Keep it within a JSON-safe integer; tiny datasets can be negative.
   const capped = gain > 1_000_000_000n ? 1_000_000_000n : gain < -1_000_000_000n ? -1_000_000_000n : gain;
   return Number(capped);
+}
+
+interface CountScore {
+  precision: Rational;
+  laplace: Rational;
+  bayesFactor: Rational;
+  mdlGainBits: number;
+}
+
+const SCORE_CACHE_LIMIT = 8192;
+const SCORE_CACHE = new Map<string, CountScore>();
+
+function scoreCounts(tp: number, fp: number, p0: Rational, conditions: number): CountScore {
+  const key = `${tp}|${fp}|${p0.num}/${p0.den}|${conditions}`;
+  const cached = SCORE_CACHE.get(key);
+  if (cached) {
+    SCORE_CACHE.delete(key);
+    SCORE_CACHE.set(key, cached);
+    return cached;
+  }
+  const n = tp + fp;
+  const precision = n > 0 ? rat(BigInt(tp), BigInt(n)) : rat(0n, 1n);
+  const laplace = rat(BigInt(tp + 1), BigInt(n + 2));
+  let bayesFactor = rat(0n, 1n);
+  try {
+    const marginal = betaBinomialMarginal(tp, fp);
+    if (!marginal) throw new Error(`bounded computation: beta-binomial marginal unavailable for n=${n} > 4000`);
+    const nullLik = mulR(rationalPow(p0, BigInt(tp)), rationalPow(subR(rat(1n, 1n), p0), BigInt(fp)));
+    bayesFactor = nullLik.num > 0n ? divR(marginal, nullLik) : rat(0n, 1n);
+  } catch {
+    bayesFactor = rat(0n, 1n); // bounded computation: fail closed, never crash propose
+  }
+  const value: CountScore = {
+    precision, laplace, bayesFactor,
+    mdlGainBits: mdlGainBits(tp, fp, p0, precision, conditions),
+  };
+  if (SCORE_CACHE.size >= SCORE_CACHE_LIMIT) {
+    const oldest = SCORE_CACHE.keys().next().value as string | undefined;
+    if (oldest !== undefined) SCORE_CACHE.delete(oldest);
+  }
+  SCORE_CACHE.set(key, value);
+  return value;
 }
 
 interface ScoredRule {
@@ -296,20 +352,11 @@ function scoreRule(
 ): ScoredRule {
   const tp = positiveCount;
   const fp = negativeCount;
-  const n = tp + fp;
-  const precision = n > 0 ? rat(BigInt(tp), BigInt(n)) : rat(0n, 1n);
-  const laplace = rat(BigInt(tp + 1), BigInt(n + 2));
-  let bayesFactor = rat(0n, 1n);
-  try {
-    const marginal = betaBinomialMarginal(tp, fp);
-    const nullLik = mulR(rationalPow(p0, BigInt(tp)), rationalPow(subR(rat(1n, 1n), p0), BigInt(fp)));
-    bayesFactor = nullLik.num > 0n ? divR(marginal, nullLik) : rat(0n, 1n);
-  } catch {
-    bayesFactor = rat(0n, 1n); // bounded computation: fail closed, never crash propose
-  }
+  const stats = scoreCounts(tp, fp, p0, Object.keys(when).length);
   return {
-    when, positiveCount: tp, negativeCount: fp, precision, laplace, bayesFactor,
-    mdlGainBits: mdlGainBits(tp, fp, p0, precision, Object.keys(when).length),
+    when, positiveCount: tp, negativeCount: fp,
+    precision: stats.precision, laplace: stats.laplace,
+    bayesFactor: stats.bayesFactor, mdlGainBits: stats.mdlGainBits,
   };
 }
 
@@ -366,7 +413,7 @@ export function learnBinaryDecisionList(
     let chosen: ScoredRule | null = null;
     for (let depth = 0; depth < maxConditions; depth += 1) {
       const featureKeys = posBits.keysIn(currentPosMask, allowedKeys)
-        .filter((k) => !(k in when) && !exclude.has(k))
+        .filter((k) => !hasOwn(when, k) && !exclude.has(k))
         .slice(0, maxFeatures);
       let best: ScoredRule | null = null;
       for (const key of featureKeys) {
@@ -535,7 +582,7 @@ export function learnStrategyRules(
       let chosen: StrategyScoredRule | null = null;
       for (let depth = 0; depth < maxConditions; depth += 1) {
         const featureKeys = posBits.keysIn(currentPosMask, allowedStrategyKeys)
-          .filter((k) => !(k in when) && !exclude.includes(k))
+          .filter((k) => !hasOwn(when, k) && !exclude.includes(k))
           .slice(0, maxFeatures);
         let best: StrategyScoredRule | null = null;
         for (const key of featureKeys) {
@@ -634,21 +681,11 @@ function strategyRuleScore(
   negatives: number,
   p0: Rational,
 ): { precision: Rational; bayesFactor: Rational; mdlGainBits: number } {
-  const n = positives + negatives;
-  const precision = n > 0 ? rat(BigInt(positives), BigInt(n)) : rat(0n, 1n);
-  const laplace = rat(BigInt(positives + 1), BigInt(n + 2));
-  let bayesFactor = rat(0n, 1n);
-  try {
-    const marginal = betaBinomialMarginal(positives, negatives);
-    const nullLik = mulR(rationalPow(p0, BigInt(positives)), rationalPow(subR(rat(1n, 1n), p0), BigInt(negatives)));
-    bayesFactor = nullLik.num > 0n ? divR(marginal, nullLik) : rat(0n, 1n);
-  } catch {
-    bayesFactor = rat(0n, 1n);
-  }
+  const stats = scoreCounts(positives, negatives, p0, Object.keys(when).length);
   return {
-    precision,
-    bayesFactor,
-    mdlGainBits: mdlGainBits(positives, negatives, p0, laplace, Object.keys(when).length),
+    precision: stats.precision,
+    bayesFactor: stats.bayesFactor,
+    mdlGainBits: stats.mdlGainBits,
   };
 }
 
@@ -713,7 +750,7 @@ export function recordStrategyRule(
     if (!(DECISION_FEATURE_KEYS as readonly string[]).includes(k)) throw new Error(`unsupported strategy rule feature: ${k}`);
     const value = token(v);
     if (!value) throw new Error(`empty strategy rule value for ${k}`);
-    when[k] = value;
+    setOwn(when, k, value);
   }
   const action = token(input.action);
   if (!action) throw new Error('a strategy rule needs an action');

@@ -137,17 +137,13 @@ export function globIntersects(
   return false;
 }
 
-interface Dfa {
-  start: string;
-  accepts: Set<string>;
-  transitions: Map<string, Map<string, string>>;
-}
-
 function alphabetFor(...nfas: Nfa[]): string[] {
   const literals = new Set<string>();
   for (const nfa of nfas) {
     for (const row of nfa.transitions) {
-      for (const tr of row) if (typeof tr.ch === 'string') literals.add(tr.ch);
+      for (const tr of row) {
+        if (typeof tr.ch === 'string' && tr.ch !== 'any' && tr.ch !== 'seg') literals.add(tr.ch);
+      }
     }
   }
   const out = [...literals].sort();
@@ -155,7 +151,19 @@ function alphabetFor(...nfas: Nfa[]): string[] {
   const candidates = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_';
   let other = '';
   for (const ch of candidates) if (!literals.has(ch) && ch !== '/') { other = ch; break; }
-  if (!other) other = '\u0001';
+  if (!other) {
+    // Exhausted the printable candidates: search code points until one is
+    // provably absent from the literals (and not '/'), so the representative
+    // class cannot collide with a pattern character.
+    for (let cp = 1; cp <= 0x10ffff; cp += 1) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue; // lone surrogates are not code points
+      const ch = String.fromCodePoint(cp);
+      if (ch !== '/' && !literals.has(ch)) { other = ch; break; }
+    }
+  }
+  if (!other || other === '/' || literals.has(other)) {
+    throw new Error('automata: could not choose a distinct alphabet representative');
+  }
   out.push(other);
   return out;
 }
@@ -168,34 +176,6 @@ function subsetStep(nfa: Nfa, states: readonly number[], literal: string): numbe
     }
   }
   return [...next].sort((a, b) => a - b);
-}
-
-function determinize(nfa: Nfa, alphabet: readonly string[], budget: number): Dfa | null {
-  const key = (states: readonly number[]) => states.join(',');
-  const startStates = [nfa.start];
-  const startKey = key(startStates);
-  const transitions = new Map<string, Map<string, string>>();
-  const accepts = new Set<string>();
-  const queue: number[][] = [startStates];
-  const seen = new Set<string>([startKey]);
-  for (let head = 0; head < queue.length; head += 1) {
-    const states = queue[head]!;
-    const k = key(states);
-    if (states.some((s) => nfa.accepts.has(s))) accepts.add(k);
-    const row = new Map<string, string>();
-    for (const ch of alphabet) {
-      const next = subsetStep(nfa, states, ch);
-      const nk = key(next);
-      row.set(ch, nk);
-      if (next.length && !seen.has(nk)) {
-        if (seen.size >= budget) return null;
-        seen.add(nk);
-        queue.push(next);
-      }
-    }
-    transitions.set(k, row);
-  }
-  return { start: startKey, accepts, transitions };
 }
 
 /**
@@ -256,8 +236,6 @@ export function globContains(
   }
   return true;
 }
-void determinize;
-void globIntersects;
 
 /** Equivalence of two glob languages, bounded and fail-closed. */
 export function globEquivalent(
@@ -273,8 +251,10 @@ export function globEquivalent(
 }
 
 /**
- * Decide NFA acceptance with a bounded number of explored states. Returns
- * `unknown` when the budget is exhausted (fail closed at callers).
+ * Decide NFA acceptance with a bounded active state width. Unlike containment
+ * and intersection (which bound visited product states/pairs), this bounds the
+ * maximum number of simultaneous NFA states at any input step. Returns
+ * `unknown` when the width budget is exhausted (fail closed at callers).
  */
 export function nfaAccepts(
   nfa: Nfa,

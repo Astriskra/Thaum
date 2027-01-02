@@ -153,6 +153,34 @@ function boundedWindowCost(
     if (pairCosts.size < 500_000) pairCosts.set(key, value);
     return value;
   };
+  // For ordinary costs the DP values fit exactly in IEEE-754 integers; use a
+  // numeric fast path and convert back to bigint. Huge custom costs retain the
+  // exact bigint recurrence.
+  const numericSafe = n <= 10_000
+    && costs.indent <= 1_000_000_000n && costs.whitespace <= 1_000_000_000n
+    && costs.token <= 1_000_000_000n && costs.comment <= 1_000_000_000n
+    && costs.gap <= 1_000_000_000n && costs.substitute <= 1_000_000_000n;
+  if (numericSafe) {
+    const gapNum = Number(gap);
+    let next = new Float64Array(width + 1);
+    let cur = new Float64Array(width + 1);
+    next[0] = gapNum;
+    for (let j = 1; j <= width; j += 1) next[j] = 0;
+    for (let i = n - 1; i >= 1; i -= 1) {
+      cur[width] = gapNum + next[width]!;
+      for (let j = width - 1; j >= 0; j -= 1) {
+        const absLine = start + j;
+        const sub = next[j + 1]! + Number(pairCost(i, absLine));
+        const del = next[j]! + gapNum;
+        const ins = cur[j + 1]! + gapNum;
+        cur[j] = sub <= del ? (sub <= ins ? sub : ins) : (del <= ins ? del : ins);
+      }
+      [next, cur] = [cur, next];
+    }
+    const subStart = next[1]! + Number(pairCost(0, start));
+    const delStart = next[0]! + gapNum;
+    return BigInt(Math.round(subStart <= delStart ? subStart : delStart));
+  }
   // next = R(i + 1, *), initialized to terminal row R(n, *).
   let next = new Array<bigint>(width + 1);
   let cur = new Array<bigint>(width + 1);

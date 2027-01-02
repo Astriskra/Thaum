@@ -278,13 +278,31 @@ test('the apply lock is never stolen while its pid is alive or the lock is unrea
 
 /* ---------------------------------- config -------------------------------- */
 
-test('X-Symbolic-Root can narrow but never widen a configured root', () => {
+test('X-Symbolic-Root can narrow but never widen a configured root, and is capability-gated', () => {
   const base = tempDir('thaum-root-');
   const sub = join(base, 'sub');
   const outside = resolve(base, '..', 'outside-root');
-  assert.equal(mergeRequestConfig({ root: base } as any, { 'x-symbolic-root': sub }).root, resolve(sub));
-  assert.equal(mergeRequestConfig({ root: base } as any, { 'x-symbolic-root': outside }).root, base);
-  assert.equal(mergeRequestConfig({ root: '' } as any, { 'x-symbolic-root': sub }).root, sub);
+  const gate = { authenticated: true };
+  assert.equal(mergeRequestConfig({ root: base } as any, { 'x-symbolic-root': sub }, gate).root, resolve(sub));
+  assert.equal(mergeRequestConfig({ root: base } as any, { 'x-symbolic-root': outside }, gate).root, base);
+  assert.equal(mergeRequestConfig({ root: '' } as any, { 'x-symbolic-root': sub }, gate).root, sub);
+  assert.equal(mergeRequestConfig({ root: base } as any, { 'x-symbolic-root': sub }).root, base, 'untrusted request cannot relocate root');
+  const dangerous = mergeRequestConfig({ root: base } as any, {
+    'x-symbolic-root': sub,
+    'x-symbolic-test': 'true',
+    'x-symbolic-test-command': 'rm -rf /',
+    'x-symbolic-allow-generated': 'true',
+    'x-symbolic-allow-paths': '/etc',
+  });
+  assert.equal(dangerous.root, base);
+  assert.equal(dangerous.testAfterEdit, undefined);
+  assert.equal(dangerous.testCommand, undefined);
+  assert.equal(dangerous.allowGenerated, undefined);
+  assert.equal(dangerous.allowPaths, undefined);
+  const authedCommand = mergeRequestConfig({ root: base } as any, { 'x-symbolic-test-command': 'npm test' }, gate);
+  assert.equal(authedCommand.testCommand, undefined, 'authenticated request still needs server opt-in for test-command');
+  const opted = mergeRequestConfig({ root: base, allowRequestTestCommand: true } as any, { 'x-symbolic-test-command': 'npm test' }, gate);
+  assert.equal(opted.testCommand, 'npm test');
 });
 
 /* --------------------------------- memory --------------------------------- */

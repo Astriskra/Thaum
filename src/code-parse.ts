@@ -842,6 +842,30 @@ function rawBetween(text: string, startOffset: number, endOffset: number): strin
   return text.slice(startOffset, endOffset).trim();
 }
 
+function mergeOffsetRanges(ranges: ReadonlyArray<{ start: number; end: number }>): Array<{ start: number; end: number }> {
+  const sorted = [...ranges].sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const r of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && r.start <= last.end) last.end = Math.max(last.end, r.end);
+    else merged.push({ start: r.start, end: r.end });
+  }
+  return merged;
+}
+
+function offsetInRanges(ranges: ReadonlyArray<{ start: number; end: number }>, offset: number): boolean {
+  let lo = 0;
+  let hi = ranges.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const r = ranges[mid]!;
+    if (offset < r.start) hi = mid - 1;
+    else if (offset >= r.end) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
 class TsExprParser {
   private pos = 0;
   constructor(
@@ -3991,14 +4015,8 @@ class TsParser {
 
   collectRefs(): void {
     const typeRanges = this.mergeTypeRanges();
-    const skipRanges = [...this.skipRefRanges].sort((a, b) => a.start - b.start);
-    const inSkip = (offset: number): boolean => {
-      for (const r of skipRanges) {
-        if (offset < r.start) break;
-        if (offset >= r.start && offset < r.end) return true;
-      }
-      return false;
-    };
+    const skipRanges = mergeOffsetRanges(this.skipRefRanges);
+    const inSkip = (offset: number): boolean => offsetInRanges(skipRanges, offset);
     this.collectFromTokens(this.tokens, typeRanges, inSkip, true);
   }
 
@@ -6004,14 +6022,8 @@ class PyParser {
 
   collectRefs(): void {
     const typeRanges = this.mergeTypeRanges();
-    const skips = [...this.skipRefRanges].sort((a, b) => a.start - b.start);
-    const inSkip = (offset: number): boolean => {
-      for (const r of skips) {
-        if (offset < r.start) break;
-        if (offset >= r.start && offset < r.end) return true;
-      }
-      return false;
-    };
+    const skips = mergeOffsetRanges(this.skipRefRanges);
+    const inSkip = (offset: number): boolean => offsetInRanges(skips, offset);
     const list = this.tokens;
     const isCallAt = (idx: number): boolean => {
       const next = list[idx + 1];

@@ -210,31 +210,33 @@ function readDirIndex(dir: string): DirIndex | null {
   return result;
 }
 
-function windowsExtensions(pathEnv: string): string[] {
+function windowsExtensions(): string[] {
   const pathext = process.env.PATHEXT || process.env.Pathext || '.COM;.EXE;.BAT;.CMD';
   const list = pathext.split(';').map((e) => e.trim().toLowerCase()).filter(Boolean);
   return list.length ? list : ['.exe', '.cmd', '.bat', '.com'];
 }
 
-/**
- * Find an executable on PATH without running anything. On Windows the PATHEXT
- * extensions are considered; on POSIX the name must be exact (we do not test
- * the execute bit for speed, a file in a PATH dir named like the tool is the
- * conventional signal).
- */
-export function findExecutableOnPath(
-  binary: string,
-  pathEnv: string = process.env.PATH || '',
-  platform: string = process.platform,
-): string | null {
-  const dirs = pathEnv.split(delimiter).map((d) => d.trim()).filter(Boolean);
-  if (!dirs.length) return null;
+interface PathLookupContext {
+  dirs: string[];
+  exts: string[];
+  platform: string;
+}
+
+function preparePathLookup(pathEnv: string, platform: string): PathLookupContext {
+  return {
+    dirs: pathEnv.split(delimiter).map((d) => d.trim()).filter(Boolean),
+    exts: platform === 'win32' ? ['', ...windowsExtensions()] : [''],
+    platform,
+  };
+}
+
+function findExecutableInContext(binary: string, ctx: PathLookupContext): string | null {
+  if (!ctx.dirs.length) return null;
   const lower = binary.toLowerCase();
-  const exts = platform === 'win32' ? ['', ...windowsExtensions(pathEnv)] : [''];
-  for (const dir of dirs) {
+  for (const dir of ctx.dirs) {
     const index = readDirIndex(dir);
     if (!index) continue;
-    for (const ext of exts) {
+    for (const ext of ctx.exts) {
       const key = `${lower}${ext}`;
       const actual = index.files.get(key);
       if (actual) {
@@ -242,7 +244,7 @@ export function findExecutableOnPath(
         try {
           const st = statSync(full);
           if (!st.isFile()) continue;
-          if (platform !== 'win32' && (st.mode & 0o111) === 0) continue;
+          if (ctx.platform !== 'win32' && (st.mode & 0o111) === 0) continue;
           return full;
         } catch {
           /* unreadable entry: keep looking */
@@ -253,28 +255,35 @@ export function findExecutableOnPath(
   return null;
 }
 
+/**
+ * Find an executable on PATH without running anything. On Windows the PATHEXT
+ * extensions are considered; on POSIX the name must be exact and the file must
+ * carry an execute bit.
+ */
+export function findExecutableOnPath(
+  binary: string,
+  pathEnv: string = process.env.PATH || '',
+  platform: string = process.platform,
+): string | null {
+  return findExecutableInContext(binary, preparePathLookup(pathEnv, platform));
+}
+
 /* ------------------------------ detection -------------------------------- */
 
 function specByName(name: string): ToolSpec | null {
   return CATALOG_BY_NAME.get(String(name || '').toLowerCase()) || null;
 }
 
-/** Resolve one catalog tool's availability (or an arbitrary binary name). */
-export function detectTool(
-  name: string,
-  opts: { pathEnv?: string; platform?: string } = {},
-): ToolAvailability {
-  const pathEnv = opts.pathEnv ?? process.env.PATH ?? '';
-  const platform = opts.platform ?? process.platform;
+function detectToolWithContext(name: string, ctx: PathLookupContext): ToolAvailability {
   const spec = specByName(name);
   if (spec) {
     for (const bin of spec.binaries) {
-      const found = findExecutableOnPath(bin, pathEnv, platform);
+      const found = findExecutableInContext(bin, ctx);
       if (found) return { ...spec, available: true, path: found };
     }
     return { ...spec, available: false, path: null };
   }
-  const found = findExecutableOnPath(name, pathEnv, platform);
+  const found = findExecutableInContext(name, ctx);
   return {
     name,
     category: 'utility',
@@ -285,11 +294,22 @@ export function detectTool(
   };
 }
 
-/** Detect every known tool. PATH is scanned once into per-directory indexes. */
+/** Resolve one catalog tool's availability (or an arbitrary binary name). */
+export function detectTool(
+  name: string,
+  opts: { pathEnv?: string; platform?: string } = {},
+): ToolAvailability {
+  const pathEnv = opts.pathEnv ?? process.env.PATH ?? '';
+  const platform = opts.platform ?? process.platform;
+  return detectToolWithContext(name, preparePathLookup(pathEnv, platform));
+}
+
+/** Detect every known tool. PATH is split and indexed once for the whole catalog. */
 export function detectTools(opts: { pathEnv?: string; platform?: string } = {}): ToolAvailability[] {
   const pathEnv = opts.pathEnv ?? process.env.PATH ?? '';
   const platform = opts.platform ?? process.platform;
-  return TOOL_CATALOG.map((spec) => detectTool(spec.name, { pathEnv, platform }));
+  const ctx = preparePathLookup(pathEnv, platform);
+  return TOOL_CATALOG.map((spec) => detectToolWithContext(spec.name, ctx));
 }
 
 function osName(platform: string, rel: string): string {
@@ -473,15 +493,59 @@ export interface LineStats {
 
 const STATS_SKIP = new Set(['.git', '.hg', 'node_modules', 'dist', 'build', 'out', 'target', 'vendor', '.thaum', 'coverage', '.next', '.cache']);
 
-function isCommentLine(line: string, profile: ReturnType<typeof detectProfile>): boolean {
-  if (!profile) return false;
-  const t = line.trim();
-  if (!t) return false;
-  for (const c of profile.lineComments || []) if (t.startsWith(c)) return true;
-  for (const [open, close] of profile.blockComments || []) {
-    if (t.startsWith(open) && (close === open || t.endsWith(close) || t.includes(close))) return true;
+type LineKind = 'code' | 'comment' | 'blank';
+
+/** Classify one line while carrying multi-line block-comment state across lines. */
+function classifyLine(
+  line: string,
+  profile: NonNullable<ReturnType<typeof detectProfile>>,
+  inBlock: string | null,
+): { kind: LineKind; inBlock: string | null } {
+  if (!line.trim()) return { kind: 'blank', inBlock };
+  let blockClose = inBlock;
+  let hasComment = inBlock !== null;
+  let hasCode = false;
+  let i = 0;
+  while (i < line.length) {
+    if (blockClose !== null) {
+      const closeIdx = line.indexOf(blockClose, i);
+      if (closeIdx < 0) {
+        hasComment = true;
+        i = line.length;
+        break;
+      }
+      hasComment = true;
+      i = closeIdx + blockClose.length;
+      blockClose = null;
+      continue;
+    }
+    const ch = line[i]!;
+    if (/\s/.test(ch)) { i += 1; continue; }
+    let handled = false;
+    for (const marker of profile.lineComments || []) {
+      if (marker && line.startsWith(marker, i)) {
+        hasComment = true;
+        i = line.length;
+        handled = true;
+        break;
+      }
+    }
+    if (handled) break;
+    for (const [open, close] of profile.blockComments || []) {
+      if (!open || !line.startsWith(open, i)) continue;
+      hasComment = true;
+      i += open.length;
+      blockClose = close;
+      handled = true;
+      break;
+    }
+    if (handled) continue;
+    hasCode = true;
+    i += 1;
   }
-  return false;
+  if (hasCode) return { kind: 'code', inBlock: blockClose };
+  if (hasComment) return { kind: 'comment', inBlock: blockClose };
+  return { kind: 'blank', inBlock: blockClose };
 }
 
 /**
@@ -499,8 +563,8 @@ export function countLinesByLanguage(root: string, opts: Opts = {}): LineStats {
   let bytes = 0;
   const queue: Array<{ dir: string; depth: number }> = [{ dir: base, depth: 0 }];
   const maxDepth = Number(opts.repoSearchMaxDepth) || 16;
-  outer: while (queue.length) {
-    const { dir, depth } = queue.shift()!;
+  outer: for (let qi = 0; qi < queue.length; qi += 1) {
+    const { dir, depth } = queue[qi]!;
     if (depth > maxDepth) continue;
     let entries;
     try {
@@ -532,9 +596,12 @@ export function countLinesByLanguage(root: string, opts: Opts = {}): LineStats {
       const lines = text.split(/\r?\n/);
       if (lines.length && lines[lines.length - 1] === '') lines.pop();
       let code = 0; let comments = 0; let blanks = 0;
+      let inBlock: string | null = null;
       for (const line of lines) {
-        if (!line.trim()) blanks += 1;
-        else if (isCommentLine(line, profile)) comments += 1;
+        const classified = classifyLine(line, profile, inBlock);
+        inBlock = classified.inBlock;
+        if (classified.kind === 'blank') blanks += 1;
+        else if (classified.kind === 'comment') comments += 1;
         else code += 1;
       }
       const row = byLang.get(langName) || { language: langName, files: 0, code: 0, comments: 0, blanks: 0 };

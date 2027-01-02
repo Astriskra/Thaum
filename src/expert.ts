@@ -7,6 +7,7 @@
 import {
   rat, addR, subR, mulR, divR, cmpR, formatRational, type Rational,
 } from './posterior.js';
+import { hasOwn, setOwn } from './records.js';
 
 export type BinaryVote = 0 | 1 | boolean;
 export type WeightMap = Record<string, Rational>;
@@ -53,8 +54,6 @@ function bigintBytes(n: bigint): number {
   return Math.ceil(bits / 8);
 }
 
-export function betaBinomialMarginal(successes: number | bigint, failures: number | bigint): Rational;
-export function betaBinomialMarginal(successes: number | bigint, failures: number | bigint): Rational | null;
 export function betaBinomialMarginal(successes: number | bigint, failures: number | bigint): Rational | null {
   const s = cleanCount(successes);
   const f = cleanCount(failures);
@@ -88,11 +87,11 @@ export function normalizeWeights(weights: WeightMap): WeightMap {
   let total = rat(0n, 1n);
   for (const key of sortedKeys(weights)) {
     const w = nonNegative(weights[key]!);
-    out[key] = w;
+    setOwn(out, key, w);
     total = addR(total, w);
   }
   if (total.num <= 0n) return out;
-  for (const key of sortedKeys(out)) out[key] = divR(out[key]!, total);
+  for (const key of sortedKeys(out)) setOwn(out, key, divR(out[key]!, total));
   return out;
 }
 
@@ -112,7 +111,7 @@ export function weightedMajority(
   const winners: string[] = [];
   for (const key of sortedKeys(weights)) {
     const w = nonNegative(weights[key]!);
-    const vote = predictions[key];
+    const vote = hasOwn(predictions, key) ? predictions[key] : undefined;
     if (vote === undefined) continue;
     const b = vote === true || vote === 1 ? 1 : 0;
     if (b === 1) { weight1 = addR(weight1, w); winners.push(key); }
@@ -124,7 +123,10 @@ export function weightedMajority(
   const losing = prediction === 1 ? weight0 : weight1;
   return {
     prediction, weightFor1: weight1, weightFor0: weight0, tie,
-    winners: prediction === 1 ? winners : sortedKeys(weights).filter((k) => predictions[k] !== undefined && !(predictions[k] === true || predictions[k] === 1)),
+    winners: prediction === 1
+      ? winners
+      : sortedKeys(weights).filter((k) => hasOwn(predictions, k)
+        && predictions[k] !== undefined && !(predictions[k] === true || predictions[k] === 1)),
     explanation: `weighted majority ${prediction} (weight ${formatRational(winning, 4)} vs ${formatRational(losing, 4)}${tie ? ', tie broken to 0' : ''})`,
   };
 }
@@ -144,10 +146,10 @@ export function updateWeightedMajority(
   const out: WeightMap = {};
   for (const key of sortedKeys(weights)) {
     const w = nonNegative(weights[key]!);
-    const vote = predictions[key];
-    if (vote === undefined) { out[key] = w; continue; }
+    const vote = hasOwn(predictions, key) ? predictions[key] : undefined;
+    if (vote === undefined) { setOwn(out, key, w); continue; }
     const b = vote === true || vote === 1 ? 1 : 0;
-    out[key] = b === actual ? w : mulR(w, factor);
+    setOwn(out, key, b === actual ? w : mulR(w, factor));
   }
   return out;
 }
@@ -162,10 +164,10 @@ export function hedgeUpdate(
   const out: WeightMap = {};
   for (const key of sortedKeys(weights)) {
     const w = nonNegative(weights[key]!);
-    const lossRaw = losses[key];
+    const lossRaw = hasOwn(losses, key) ? losses[key] : undefined;
     const loss = lossRaw ? (lossRaw.num < 0n ? rat(0n, 1n) : (lossRaw.num > lossRaw.den ? rat(1n, 1n) : lossRaw)) : rat(0n, 1n);
     const factor = subR(rat(1n, 1n), mulR(etaSafe, loss));
-    out[key] = mulR(w, factor.num < 0n ? rat(0n, 1n) : factor);
+    setOwn(out, key, mulR(w, factor.num < 0n ? rat(0n, 1n) : factor));
   }
   return out;
 }
@@ -179,7 +181,7 @@ export function weightedAverage(
   let total = rat(0n, 1n);
   for (const key of sortedKeys(weights)) {
     const w = nonNegative(weights[key]!);
-    const p = predictions[key];
+    const p = hasOwn(predictions, key) ? predictions[key] : undefined;
     if (!p) continue;
     const prob = p.num < 0n ? rat(0n, 1n) : (p.num > p.den ? rat(1n, 1n) : p);
     num = addR(num, mulR(w, prob));
@@ -254,7 +256,7 @@ export function posteriorMeanWeights(counts: CountMap): { weights: WeightMap; ro
   for (const row of rows) {
     row.weight = divR(row.mean, total);
     row.probability = Number(formatRational(row.weight, 6));
-    weights[row.expert] = row.weight;
+    setOwn(weights, row.expert, row.weight);
   }
   rows.sort((a, b) => cmpR(b.mean, a.mean) || a.expert.localeCompare(b.expert));
   return { weights, rows };
@@ -283,13 +285,13 @@ export class ExpertTracker {
 
   private ensure(id: string): void {
     const key = String(id || 'expert');
-    if (!(key in this.weights)) this.weights[key] = rat(1n, 1n);
-    if (!(key in this.mistakes)) this.mistakes[key] = 0;
+    if (!hasOwn(this.weights, key)) setOwn(this.weights, key, rat(1n, 1n));
+    if (!hasOwn(this.mistakes, key)) setOwn(this.mistakes, key, 0);
   }
 
   weightsSnapshot(): WeightMap {
     const out: WeightMap = {};
-    for (const k of sortedKeys(this.weights)) out[k] = this.weights[k]!;
+    for (const k of sortedKeys(this.weights)) setOwn(out, k, this.weights[k]!);
     return out;
   }
 
@@ -307,7 +309,7 @@ export class ExpertTracker {
     if (vote.prediction !== actual) this.masterMistakes += 1;
     for (const k of sortedKeys(predictions)) {
       const p = predictions[k] === true || predictions[k] === 1 ? 1 : 0;
-      if (p !== actual) this.mistakes[k] = (this.mistakes[k] ?? 0) + 1;
+      if (p !== actual) setOwn(this.mistakes, k, (hasOwn(this.mistakes, k) ? this.mistakes[k]! : 0) + 1);
     }
     this.weights = updateWeightedMajority(this.weights, predictions, actual, this.beta);
     if (opts.normalize) this.weights = normalizeWeights(this.weights);
@@ -334,9 +336,9 @@ export class ExpertTracker {
 
   snapshot(): ExpertTrackerSnapshot {
     const weights: Record<string, string> = {};
-    for (const k of sortedKeys(this.weights)) weights[k] = `${this.weights[k]!.num}/${this.weights[k]!.den}`;
+    for (const k of sortedKeys(this.weights)) setOwn(weights, k, `${this.weights[k]!.num}/${this.weights[k]!.den}`);
     const mistakes: Record<string, number> = {};
-    for (const k of Object.keys(this.mistakes).sort()) mistakes[k] = this.mistakes[k]!;
+    for (const k of Object.keys(this.mistakes).sort()) setOwn(mistakes, k, this.mistakes[k]!);
     return {
       beta: `${this.beta.num}/${this.beta.den}`,
       weights, mistakes, trials: this.trials, masterMistakes: this.masterMistakes,
@@ -350,8 +352,14 @@ export class ExpertTracker {
       return rat(1n, 1n);
     };
     const tracker = new ExpertTracker([], parse(snap?.beta));
-    for (const k of Object.keys(snap?.weights || {}).sort()) tracker.weights[k] = nonNegative(parse(snap!.weights[k]));
-    for (const k of Object.keys(snap?.mistakes || {}).sort()) tracker.mistakes[k] = Math.max(0, Math.floor(Number(snap!.mistakes[k]) || 0));
+    const snapWeights = snap?.weights || {};
+    for (const k of Object.keys(snapWeights).sort()) {
+      setOwn(tracker.weights, k, nonNegative(parse(snapWeights[k])));
+    }
+    const snapMistakes = snap?.mistakes || {};
+    for (const k of Object.keys(snapMistakes).sort()) {
+      setOwn(tracker.mistakes, k, Math.max(0, Math.floor(Number(snapMistakes[k]) || 0)));
+    }
     tracker.trials = Math.max(0, Math.floor(Number(snap?.trials) || 0));
     tracker.masterMistakes = Math.max(0, Math.floor(Number(snap?.masterMistakes) || 0));
     return tracker;

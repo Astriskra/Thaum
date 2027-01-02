@@ -43,20 +43,21 @@ export interface DiffParserState {
   line: number;
 }
 
+export const DIFF_PHASE_TRANSITIONS: Readonly<Record<DiffParserPhase, readonly DiffParserPhase[]>> = {
+  outside: ['outside', 'file', 'hunk', 'add-file', 'delete-file', 'update-file', 'search-old', 'done'],
+  file: ['file', 'hunk', 'outside', 'update-file', 'done'],
+  hunk: ['hunk', 'file', 'outside', 'update-file', 'done'],
+  'add-file': ['add-file', 'outside', 'done'],
+  'delete-file': ['delete-file', 'outside', 'done'],
+  'update-file': ['update-file', 'hunk', 'search-old', 'outside', 'done'],
+  'search-old': ['search-old', 'search-new', 'done', 'outside'],
+  'search-new': ['search-new', 'search-old', 'outside', 'done'],
+  done: ['done'],
+};
+
 /** Apply one explicit transition; illegal direct jumps are rejected. */
 export function transitionDiffPhase(state: DiffParserState, next: DiffParserPhase, line = state.line): DiffParserState {
-  const allowed: Record<DiffParserPhase, readonly DiffParserPhase[]> = {
-    outside: ['outside', 'file', 'hunk', 'add-file', 'delete-file', 'update-file', 'search-old', 'done'],
-    file: ['file', 'hunk', 'outside', 'update-file', 'done'],
-    hunk: ['hunk', 'file', 'outside', 'update-file', 'done'],
-    'add-file': ['add-file', 'outside', 'done'],
-    'delete-file': ['delete-file', 'outside', 'done'],
-    'update-file': ['update-file', 'hunk', 'search-old', 'outside', 'done'],
-    'search-old': ['search-old', 'search-new', 'done', 'outside'],
-    'search-new': ['search-new', 'search-old', 'outside', 'done'],
-    done: ['done'],
-  };
-  if (!allowed[state.phase].includes(next)) {
+  if (!DIFF_PHASE_TRANSITIONS[state.phase].includes(next)) {
     throw new Error(`illegal diff parser phase transition ${state.phase} -> ${next} at line ${line}`);
   }
   return { phase: next, line };
@@ -278,16 +279,20 @@ export function parseAny(input: unknown, opts: Opts = {}): ParseResult {
   const warnings = Array.isArray(norm.warnings) ? [...norm.warnings] : [];
   const decisions: Array<Record<string, unknown>> = [];
   let res: ParseOut;
-
-  if (/^\*\*\* Begin Patch/m.test(norm.text)) {
-    res = parseBeginPatch(lines, warnings);
-  } else if (lines.some((l) => /^<<<<<<<\s*(?:SEARCH|OLD|ORIGINAL)/i.test(l))) {
-    res = parseSearchReplace(lines, warnings, opts);
-  } else if (isUnified(lines)) {
-    res = parseUnified(lines, warnings, opts);
-  } else if (isWholeFile(lines, norm)) {
-    res = parseWholeFile(lines, warnings, norm, opts);
-  } else {
+  try {
+    if (/^\*\*\* Begin Patch/m.test(norm.text)) {
+      res = parseBeginPatch(lines, warnings);
+    } else if (lines.some((l) => /^<<<<<<<\s*(?:SEARCH|OLD|ORIGINAL)/i.test(l))) {
+      res = parseSearchReplace(lines, warnings, opts);
+    } else if (isUnified(lines)) {
+      res = parseUnified(lines, warnings, opts);
+    } else if (isWholeFile(lines, norm)) {
+      res = parseWholeFile(lines, warnings, norm, opts);
+    } else {
+      res = { ops: [], format: 'unknown' };
+    }
+  } catch (err) {
+    warnings.push(`could not parse this input as a diff: ${(err as Error).message}`);
     res = { ops: [], format: 'unknown' };
   }
 
@@ -315,23 +320,51 @@ export function mergeHunks(ops: readonly Op[]): Op[] {
       out.push(op);
       continue;
     }
-    const merged = [];
+    const merged: Hunk[] = [];
+    let prev: Hunk | null = null;
+    let prevOld = 0;
     for (const h of op.hunks) {
-      const prev = merged[merged.length - 1];
-      const prevOld = prev ? prev.changes.filter((c) => c.type !== 'add').length : 0;
-      const adjacent = prev
+      const adjacent = prev !== null
         && prev.startOld != null
         && h.startOld != null
         && h.startOld === prev.startOld + prevOld;
-      if (adjacent) {
-        prev.changes = [...prev.changes, ...h.changes];
+      if (adjacent && prev !== null) {
+        for (const change of h.changes) prev.changes.push(change);
+        for (const change of h.changes) if (change.type !== 'add') prevOld += 1;
         continue;
       }
-      merged.push({ ...h, changes: [...h.changes] });
+      const clone: Hunk = { ...h, changes: [...h.changes] };
+      merged.push(clone);
+      prev = clone;
+      prevOld = 0;
+      for (const change of clone.changes) if (change.type !== 'add') prevOld += 1;
     }
     out.push({ ...op, hunks: merged });
   }
   return out;
+}
+
+function plausibleHeaderPath(p: string | null): boolean {
+  if (!p) return false;
+  if (p === '/dev/null') return true;
+  if (p.startsWith('---') || p.startsWith('+++')) return false;
+  return !p.includes('\0') && !p.includes('\n') && !p.includes('\r');
+}
+
+function startsHeaderPair(lines: readonly string[], at: number): boolean {
+  const oldLine = lines[at];
+  const newLine = lines[at + 1];
+  if (typeof oldLine !== 'string' || !/^--- /.test(oldLine)) return false;
+  if (typeof newLine !== 'string' || !/^\+\+\+ /.test(newLine)) return false;
+  return plausibleHeaderPath(pathFromHeader(oldLine)) && plausibleHeaderPath(pathFromHeader(newLine));
+}
+
+function pathlessBodyPurityOk(lines: readonly string[]): boolean {
+  const nonBlank = lines.filter((l) => l.trim().length > 0);
+  if (!nonBlank.length) return false;
+  const body = nonBlank.filter((l) => /^[+\- ]/.test(l) && !/^(?:---|\+\+\+)/.test(l));
+  const hasAdd = body.some((l) => /^\+/.test(l));
+  return hasAdd && body.length * 10 >= nonBlank.length * 9;
 }
 
 function isUnified(lines: readonly string[]): boolean {
@@ -351,7 +384,10 @@ function isUnified(lines: readonly string[]): boolean {
   const marked = lines.some((l) => isOmissionMarker(l));
   if (marked && body.length >= 1
     && lines.every((l) => !l.trim() || /^[+\- ]/.test(l) || isOmissionMarker(l))) return true;
-  return body.length >= 2 && lines.some((l) => PATH_HINT.test(l) || /:\s*$/.test(l));
+  // A prose message with bullets and a trailing colon is not a patch: require
+  // an explicit path hint or a nearly all-body payload that actually adds a line.
+  if (lines.some((l) => PATH_HINT.test(l))) return body.length >= 2;
+  return body.length >= 2 && lines.some((l) => /:\s*$/.test(l)) && pathlessBodyPurityOk(lines);
 }
 
 function isWholeFile(lines: readonly string[], norm: NormalizeResult): boolean {
@@ -626,7 +662,7 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
     // hunk left by an ellipsis marker is not active.
     const hasActiveHunk = !!hunk && (hunk.changes.length > 0 || hunk.header !== null);
     const oldHeaderBoundary = hasActiveHunk && hunkComplete(hunk!)
-      && isUnifiedHeaderBoundary(i, true);
+      && (isUnifiedHeaderBoundary(i, true) || startsHeaderPair(lines, i));
     if (/^--- /.test(line) && (!hasActiveHunk || oldHeaderBoundary)) {
       const p = pathFromHeader(line);
       const c = current();
@@ -636,8 +672,9 @@ function parseUnified(lines: readonly string[], warnings: string[], opts: Opts):
       sawHeader = true;
       continue;
     }
-    const newHeaderBoundary = hasActiveHunk && hunkComplete(hunk!)
-      && isUnifiedHeaderBoundary(i, false);
+    const pairedAfterOldHeader = !!hunk && hunkComplete(hunk) && i > 0 && startsHeaderPair(lines, i - 1);
+    const newHeaderBoundary = (hasActiveHunk && hunkComplete(hunk!)
+      && isUnifiedHeaderBoundary(i, false)) || pairedAfterOldHeader;
     if (/^\+\+\+ /.test(line) && (!hasActiveHunk || newHeaderBoundary)) {
       const p = pathFromHeader(line);
       if (p === '/dev/null') ensureCur().isDeleted = true;

@@ -25,6 +25,51 @@ function walkTypeScript(dir: string, out: string[]): void {
   }
 }
 
+/** Remove comments while preserving code and string/template literals. */
+function stripComments(source: string): string {
+  let out = '';
+  let i = 0;
+  let inBlock = false;
+  while (i < source.length) {
+    const ch = source[i]!;
+    const next = source[i + 1] ?? '';
+    if (inBlock) {
+      if (ch === '*' && next === '/') { inBlock = false; i += 2; }
+      else { if (ch === '\n') out += '\n'; i += 1; }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < source.length && source[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlock = true;
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < source.length) {
+        const cur = source[i]!;
+        out += cur;
+        if (cur === '\\') {
+          i += 1;
+          if (i < source.length) { out += source[i]!; i += 1; }
+          continue;
+        }
+        i += 1;
+        if (cur === quote) break;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 /** Deterministic per-line explicit-any occurrences (`as any`, `: any`, `<any>`, `any[]`) under src/. */
 export function findExplicitAny(root: string): ExplicitAnyOccurrence[] {
   const src = resolve(root, 'src');
@@ -39,15 +84,16 @@ export function findExplicitAny(root: string): ExplicitAnyOccurrence[] {
     // user code and would otherwise count its own explanatory text.
     if (rel === 'src/any-policy.ts') continue;
     const lines = readFileSync(full, 'utf8').split(/\r?\n/);
-    for (let i = 0; i < lines.length; i += 1) {
-      const text = lines[i]!;
+    const cleaned = stripComments(lines.join('\n')).split('\n');
+    for (let i = 0; i < cleaned.length; i += 1) {
+      const text = cleaned[i]!;
       const matches = text.match(ANY_RE);
       if (!matches?.length) continue;
       out.push({
         file: rel,
         line: i + 1,
         count: matches.length,
-        text: text.trim().slice(0, 160),
+        text: lines[i]?.trim().slice(0, 160) ?? text.trim().slice(0, 160),
       });
     }
   }

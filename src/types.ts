@@ -477,6 +477,10 @@ export interface Opts extends Record<string, any> {
   /** Run tests before and after edits; revert confirmed regressions (off by default). */
   testAfterEdit?: boolean;
   testCommand?: string;
+  /** Server-side trust: allow capability headers (scope/test/root) without per-request auth. */
+  allowRequestCapabilities?: boolean;
+  /** Server-side opt-in required even for authenticated requests to set testCommand. */
+  allowRequestTestCommand?: boolean;
   preflightRead?: boolean;
   defaultPath?: string;
   keepTrailingWs?: boolean;

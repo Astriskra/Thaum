@@ -80,13 +80,13 @@ function accuracyOf(opts: Opts): ContextAccuracy {
  * provider's advertised number: it is a deliberate override, and `source` says
  * so, so a reader never has to guess which authority produced the number.
  *
- * `contextWindow` carries a built-in default in the ambient config, so
- * `contextWindowExplicit === false` marks the value as *not* an authority —
- * otherwise every report would claim a user had chosen 120,115,099.
+ * `contextWindow` carries a built-in default in the ambient config, so only an
+ * explicit `contextWindowExplicit === true` marks the value as an authority —
+ * otherwise every report would claim a user had chosen the default.
  */
 export function contextBudget(opts: Opts = {}): ContextBudget {
   const declared = positive(opts.contextWindow);
-  const explicit = declared != null && opts.contextWindowExplicit !== false;
+  const explicit = declared != null && opts.contextWindowExplicit === true;
   const advertised = positive(opts.advertisedContext);
   const accuracy = accuracyOf(opts);
   if (declared != null && explicit) {

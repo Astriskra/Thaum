@@ -5,7 +5,7 @@
 // diagnostic question is chosen by exact expected information gain (bits as a
 // rational bracket); nothing here changes the deterministic recovery action.
 
-import { rat, formatRational, type Rational } from './posterior.js';
+import { rat, cmpR, formatRational, type Rational } from './posterior.js';
 import { cptFactor, infer, type BayesModel, type ProbInput, type Factor } from './bayes.js';
 import { chooseBestQuestion, type QuestionModel } from './calibration.js';
 
@@ -112,6 +112,48 @@ function causeModel(prior: Record<string, ProbInput>): BayesModel {
   return built;
 }
 
+const DIAGNOSIS_QUESTIONS: readonly QuestionModel[] = [
+  {
+    id: 'check-occurrences',
+    likelihood: {
+      ambiguous: { multiple: '9/10', single: '1/10' },
+      stale: { multiple: '1/5', single: '4/5' },
+      missing_file: { multiple: '1/10', single: '9/10' },
+      permission: { multiple: '1/10', single: '9/10' },
+      invalid: { multiple: '1/10', single: '9/10' },
+      noop: { multiple: '1/20', single: '19/20' },
+      not_found: { multiple: '1/5', single: '4/5' },
+      other: { multiple: '1/2', single: '1/2' },
+    },
+  },
+  {
+    id: 'reread-content',
+    likelihood: {
+      ambiguous: { match: '4/5', drift: '1/10', absent: '1/10' },
+      stale: { match: '1/5', drift: '7/10', absent: '1/10' },
+      missing_file: { match: '1/20', drift: '1/20', absent: '9/10' },
+      permission: { match: '1/2', drift: '1/4', absent: '1/4' },
+      invalid: { match: '1/2', drift: '1/4', absent: '1/4' },
+      noop: { match: '9/10', drift: '1/20', absent: '1/20' },
+      not_found: { match: '1/10', drift: '3/10', absent: '3/5' },
+      other: { match: '1/3', drift: '1/3', absent: '1/3' },
+    },
+  },
+  {
+    id: 'check-path',
+    likelihood: {
+      ambiguous: { exists: '9/10', missing: '1/10' },
+      stale: { exists: '9/10', missing: '1/10' },
+      missing_file: { exists: '1/10', missing: '9/10' },
+      permission: { exists: '9/10', missing: '1/10' },
+      invalid: { exists: '9/10', missing: '1/10' },
+      noop: { exists: '9/10', missing: '1/10' },
+      not_found: { exists: '4/5', missing: '1/5' },
+      other: { exists: '3/4', missing: '1/4' },
+    },
+  },
+];
+
 export function diagnoseFailure(obs: FailureObservation): FailureDiagnosis {
   const prior = priorForCause(obs.reason);
   const model = causeModel(prior);
@@ -120,74 +162,35 @@ export function diagnoseFailure(obs: FailureObservation): FailureDiagnosis {
     hasCount: obs.count != null && Number(obs.count) > 0 ? 'true' : 'false',
     hasAltPath: obs.suggestedPath ? 'true' : 'false',
     wasAttempted: obs.tried ? 'true' : 'false',
-    canAsk: obs.canAsk === false ? 'false' : 'true',
-    canRead: obs.canRead === false ? 'false' : 'true',
   };
-  // Remove unobserved optional tool booleans? Keep explicit derived truth: the
-  // caller's defaults (canRead/canAsk true) are part of the observed environment.
+  // Tool availability is tri-state: an omitted field is unobserved and must be
+  // marginalized by variable elimination, not asserted as the default `true`.
+  if (obs.canAsk !== undefined) evidence.canAsk = obs.canAsk ? 'true' : 'false';
+  if (obs.canRead !== undefined) evidence.canRead = obs.canRead ? 'true' : 'false';
   const result = infer(model, 'cause', evidence);
   if (!result.ok || !result.distribution) {
     return { ok: false, reason: result.reason || 'inference failed', explanation: `failure diagnosis unavailable: ${result.reason || 'inference failed'}` };
   }
   const priorRecord: Record<string, ProbInput> = {};
   for (const c of FAILURE_CAUSES) priorRecord[c] = result.distribution[c]?.p ?? '0/1';
-  const questions: QuestionModel[] = [
-    {
-      id: 'check-occurrences',
-      likelihood: {
-        ambiguous: { multiple: '9/10', single: '1/10' },
-        stale: { multiple: '1/5', single: '4/5' },
-        missing_file: { multiple: '1/10', single: '9/10' },
-        permission: { multiple: '1/10', single: '9/10' },
-        invalid: { multiple: '1/10', single: '9/10' },
-        noop: { multiple: '1/20', single: '19/20' },
-        not_found: { multiple: '1/5', single: '4/5' },
-        other: { multiple: '1/2', single: '1/2' },
-      },
-    },
-    {
-      id: 'reread-content',
-      likelihood: {
-        ambiguous: { match: '4/5', drift: '1/10', absent: '1/10' },
-        stale: { match: '1/5', drift: '7/10', absent: '1/10' },
-        missing_file: { match: '1/20', drift: '1/20', absent: '9/10' },
-        permission: { match: '1/2', drift: '1/4', absent: '1/4' },
-        invalid: { match: '1/2', drift: '1/4', absent: '1/4' },
-        noop: { match: '9/10', drift: '1/20', absent: '1/20' },
-        not_found: { match: '1/10', drift: '3/10', absent: '3/5' },
-        other: { match: '1/3', drift: '1/3', absent: '1/3' },
-      },
-    },
-    {
-      id: 'check-path',
-      likelihood: {
-        ambiguous: { exists: '9/10', missing: '1/10' },
-        stale: { exists: '9/10', missing: '1/10' },
-        missing_file: { exists: '1/10', missing: '9/10' },
-        permission: { exists: '9/10', missing: '1/10' },
-        invalid: { exists: '9/10', missing: '1/10' },
-        noop: { exists: '9/10', missing: '1/10' },
-        not_found: { exists: '4/5', missing: '1/5' },
-        other: { exists: '3/4', missing: '1/4' },
-      },
-    },
-  ];
+  const questions = DIAGNOSIS_QUESTIONS;
   const questionResult = chooseBestQuestion(priorRecord, questions);
   const safePosterior = jsonSafe(result.distribution) as Record<string, JsonCauseEntry>;
-  const top = Object.entries(safePosterior).sort((a, b) => {
-    const [an, ad] = a[1].p.split('/').map(BigInt) as [bigint, bigint];
-    const [bn, bd] = b[1].p.split('/').map(BigInt) as [bigint, bigint];
-    const left = an * bd;
-    const right = bn * ad;
-    return left > right ? -1 : left < right ? 1 : a[0].localeCompare(b[0]);
-  })[0];
+  const ranked = FAILURE_CAUSES.map((cause) => ({
+    cause,
+    p: result.distribution![cause]?.p ?? rat(0n, 1n),
+  })).sort((a, b) => {
+    const byProb = cmpR(b.p, a.p);
+    return byProb !== 0 ? byProb : a.cause.localeCompare(b.cause);
+  });
+  const top = ranked[0];
   return {
     ok: true,
     causePosterior: safePosterior,
-    ...(top ? { topCause: top[0], topProbability: String(top[1].p) } : {}),
+    ...(top ? { topCause: top.cause, topProbability: `${top.p.num}/${top.p.den}` } : {}),
     ...(questionResult.best ? { bestQuestion: jsonSafe(questionResult.best) } : {}),
     questionResult: jsonSafe(questionResult),
-    explanation: `P(cause=${top?.[0] ?? 'unknown'})=${top ? formatRational({ num: BigInt(top[1].p.split('/')[0]), den: BigInt(top[1].p.split('/')[1]) }, 4) : '0'}`
+    explanation: `P(cause=${top?.cause ?? 'unknown'})=${top ? formatRational(top.p, 4) : '0'}`
       + (questionResult.best ? `; best next question ${questionResult.best.id} (gain ${formatRational(questionResult.best.midpoint, 4)} bits)` : '')
       + (obs.action ? `; attempted action ${String(obs.action)}` : '')
       + (obs.replaceAll !== undefined ? `; replaceAll=${obs.replaceAll ? 'true' : 'false'}` : ''),

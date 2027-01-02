@@ -150,6 +150,7 @@ class Cl100kEncoder {
   /** Integer pair table: (leftId * vocab + rightId) -> (rank * BASE + mergedId). */
   private pairTable: Map<number, number> | null = null;
   private pairVocab = 0;
+  private pairTableBuilt = false;
   private static readonly PAIR_BASE = 1 << 17;
 
   constructor(data: Cl100kData) {
@@ -172,6 +173,13 @@ class Cl100kEncoder {
     // The pre-tokenization regex, JS-adapted from the vendored pat.
     this.pat = new RegExp(data.pat, 'gu');
     this.chunkCache = new Map();
+    // Pair table construction is deferred to the first long chunk (see
+    // ensurePairTable), avoiding a large startup cost for small inputs.
+  }
+
+  private ensurePairTable(): void {
+    if (this.pairTableBuilt) return;
+    this.pairTableBuilt = true;
     this.buildPairTable();
   }
 
@@ -437,7 +445,10 @@ class Cl100kEncoder {
       if (id >= 0) ids.push(id);
     }
     if (ids.length <= 1) return ids.length;
-    if (this.pairTable && ids.length >= 16) return this.bpeMergeFast(ids);
+    if (ids.length >= 16) {
+      this.ensurePairTable();
+      if (this.pairTable) return this.bpeMergeFast(ids);
+    }
     return bpeMerge(ids, this.rank);
   }
 }

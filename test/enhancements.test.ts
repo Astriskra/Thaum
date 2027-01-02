@@ -214,7 +214,7 @@ let server: import('node:http').Server;
 let baseUrl = '';
 
 test('HTTP /state, /ui and X-Symbolic-Phase surface the new machinery', async () => {
-  server = createAppServer({ log: false, port: 0, host: '127.0.0.1' });
+  server = createAppServer({ log: false, port: 0, host: '127.0.0.1', allowRequestCapabilities: true });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   baseUrl = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`;
   try {

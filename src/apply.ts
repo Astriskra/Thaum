@@ -923,16 +923,24 @@ export function txnRecoveryDecision(state: TxnState | undefined): TxnRecoveryDec
  * through this object so the in-memory and on-disk lifecycles cannot diverge.
  */
 export class TxnProtocol {
-  readonly phase: TxnPhaseMachine;
+  private readonly machine = new TxnPhaseMachine();
   private durableState: TxnState | undefined;
 
   constructor(readonly root: string, readonly txn: string) {
-    this.phase = new TxnPhaseMachine();
     this.durableState = readTxnStates(root).get(txn);
   }
 
+  /** Read-only view of the checked phase machine; callers use transition(). */
+  get phase(): Readonly<{ phase: TxnPhase; readonly trail: readonly TxnPhase[] }> {
+    return { phase: this.machine.phase, trail: [...this.machine.trail] };
+  }
+
+  get currentPhase(): TxnPhase {
+    return this.machine.phase;
+  }
+
   transition(to: TxnPhase): void {
-    this.phase.transition(to);
+    this.machine.transition(to);
   }
 
   begin(): void {
@@ -960,21 +968,71 @@ export class TxnProtocol {
   }
 }
 
+interface TxnStateCacheEntry {
+  dev: number;
+  ino: number;
+  /** Byte offset of the first not-yet-consumed byte. */
+  offset: number;
+  states: Map<string, TxnState>;
+}
+const txnStateCache = new Map<string, TxnStateCacheEntry>();
+const TXN_STATE_CACHE_LIMIT = 16;
+
+function applyTxnStateLines(text: string, states: Map<string, TxnState>): void {
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    try {
+      const row = JSON.parse(line);
+      if (row && typeof row.txn === 'string' && (row.state === 'begun' || row.state === 'committed' || row.state === 'aborted')) {
+        states.set(row.txn, row.state);
+      }
+    } catch { /* a damaged sidecar line is ignored; legacy rows remain committed-by-default */ }
+  }
+}
+
 /** Last recorded lifecycle state per transaction (legacy journals have none). */
-export function readTxnStates(root: string): Map<string, TxnState> {  const out = new Map<string, TxnState>();
+export function readTxnStates(root: string): Map<string, TxnState> {
+  const file = txnStateFile(root);
+  let st: ReturnType<typeof statSync>;
   try {
-    const raw = readFileSync(txnStateFile(root), 'utf8');
-    for (const line of raw.split('\n')) {
-      if (!line) continue;
+    st = statSync(file);
+  } catch {
+    txnStateCache.delete(file);
+    return new Map();
+  }
+  let cached = txnStateCache.get(file);
+  if (!cached || cached.dev !== st.dev || cached.ino !== st.ino || st.size < cached.offset) {
+    cached = { dev: st.dev, ino: st.ino, offset: 0, states: new Map() };
+  }
+  if (st.size > cached.offset) {
+    try {
+      const len = st.size - cached.offset;
+      const buf = Buffer.alloc(len);
+      const fd = openSync(file, 'r');
       try {
-        const row = JSON.parse(line);
-        if (row && typeof row.txn === 'string' && (row.state === 'begun' || row.state === 'committed' || row.state === 'aborted')) {
-          out.set(row.txn, row.state);
-        }
-      } catch { /* a damaged sidecar line is ignored; legacy rows remain committed-by-default */ }
+        readSync(fd, buf, 0, len, cached.offset);
+      } finally {
+        closeSync(fd);
+      }
+      const text = buf.toString('utf8');
+      const lastNl = text.lastIndexOf('\n');
+      if (lastNl >= 0) {
+        const complete = text.slice(0, lastNl + 1);
+        applyTxnStateLines(complete, cached.states);
+        cached.offset += Buffer.byteLength(complete, 'utf8');
+        cached.states = new Map(cached.states);
+      }
+    } catch {
+      return new Map(cached.states);
     }
-  } catch { /* no sidecar: legacy journal rows are treated as committed */ }
-  return out;
+  }
+  if (txnStateCache.size >= TXN_STATE_CACHE_LIMIT && !txnStateCache.has(file)) {
+    const oldest = txnStateCache.keys().next().value as string | undefined;
+    if (oldest !== undefined) txnStateCache.delete(oldest);
+  }
+  txnStateCache.delete(file);
+  txnStateCache.set(file, cached);
+  return new Map(cached.states);
 }
 
 interface PreImageCacheEntry {
@@ -2363,7 +2421,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   const excluded: Array<{ path: string; role: string; reason: string }> = [];
   const state = new Map<string, FileState>();
   const failedState = new Map<string, string>();
-  const touched: string[] = [];
+  const touched = new Set<string>();
 
   // A target we cannot read is an error for that op, not a crash for the whole
   // run: a directory, a permission error or a FIFO used to escape as an
@@ -2444,7 +2502,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   };
 
   const mark = (st: FileState): void => {
-    if (!touched.includes(st.abs)) touched.push(st.abs);
+    touched.add(st.abs);
   };
 
   // Optimistic concurrency control. A plan is only allowed to land if the file
@@ -2551,6 +2609,13 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     return true;
   };
 
+  let cachedPreImages: Map<string, string> | null | undefined;
+  const journalBaseFor = (path: string): string | undefined => {
+    if (cachedPreImages === undefined) {
+      try { cachedPreImages = preImages(rootAbs, opts); } catch { cachedPreImages = null; }
+    }
+    return cachedPreImages?.get(canonicalRelPath(path));
+  };
   for (const op of ops || []) {
     const shapeProblem = validateOpShape(op);
     if (shapeProblem) {
@@ -2694,10 +2759,8 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
         if (mode != null && mode !== st.mode) { st.applyChmod(mode); modeChanged = true; mark(st); }
       }
       let journalBases: readonly string[] = [];
-      try {
-        const latest = preImages(rootAbs, opts).get(canonicalRelPath(op.path ?? ''));
-        if (latest !== undefined) journalBases = [latest];
-      } catch { /* no pre-images available; stale repair stays unavailable */ }
+      const latest = journalBaseFor(op.path ?? '');
+      if (latest !== undefined) journalBases = [latest];
       const sim = simulateUpdate(st.text ?? '', op, {
         fuzzy, applyOpts: opts,
         ...(journalBases.length ? { bases: journalBases } : {}),
@@ -2824,16 +2887,15 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   let postCommitVerification: { checked: number; mismatches: number } | null = null;
 
   const txnProtocol = new TxnProtocol(rootAbs, txn);
-  const txnPhase = txnProtocol.phase;
   try {
     withLock(rootAbs, () => {
-    txnPhase.transition('locked');
+    txnProtocol.transition('locked');
     // The pre-lock check is only an early rejection: bytes can move between
     // planning and lock acquisition, so the authoritative expectation check
     // happens here, before the transaction is begun.
     checkExpectHashes();
-    if (conflicts.length) { txnPhase.transition('aborted'); return; }
-    txnPhase.transition('checked');
+    if (conflicts.length) { txnProtocol.transition('aborted'); return; }
+    txnProtocol.transition('checked');
     // One read of the journal per transaction, not four: the rows are needed for
     // the replay check, for the chain head, and for nothing else. A read error is
     // fatal here — a journal we cannot parse is not a journal that says "nothing
@@ -2842,7 +2904,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
     if (read.errors.length) {
       const first = read.errors[0];
       journalBlocked = `the journal at ${journalPath} could not be read (${first.file}:${first.line}: ${first.reason}); refusing to apply on top of a journal that does not verify. Run \`thaum audit\` and repair or archive it first`;
-      txnPhase.transition('aborted');
+      txnProtocol.transition('aborted');
       return;
     }
     // The replay check happens under the lock: two concurrent retries of the
@@ -2852,7 +2914,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       replayed = {
         applied: NO_LANDED, dryRun: false, results: replay, errors: [], idempotent: true, journal: journalPath,
       };
-      txnPhase.transition('aborted');
+      txnProtocol.transition('aborted');
       return;
     }
     nearDuplicateHints = findNearDuplicate(rootAbs, String(idem), idemBands);
@@ -2933,16 +2995,16 @@ interface PlanRow {
         conflicts.push({ path: p.rel, expected: recorded ?? 'absent', actual: current, reason: 'changed-since-read' });
       }
     }
-    if (conflicts.length) { txnPhase.transition('aborted'); return; }
-    txnPhase.transition('prepared');
-    txnPhase.transition('begun');
+    if (conflicts.length) { txnProtocol.transition('aborted'); return; }
+    txnProtocol.transition('prepared');
+    txnProtocol.transition('begun');
     txnProtocol.record('begun');
 
     // Phase 1: stage every new body next to its target. Nothing in the worktree
     // changes until all of them are staged, so a failure here (disk full, a
     // permission, a name collision) leaves the tree exactly as it was instead of
     // half-applied.
-    txnPhase.transition('staging');
+    txnProtocol.transition('staging');
     const staged = [];
     const ensuredDirs = new Set<string>();
     try {
@@ -2974,11 +3036,11 @@ interface PlanRow {
         if (p.tmp) { try { rmSync(p.tmp, { force: true }); } catch { /* temp already gone */ } }
       }
       try { txnProtocol.record('aborted'); } catch { /* best effort */ }
-      txnPhase.transition('aborted');
+      txnProtocol.transition('aborted');
       commitFailure = `staging failed: ${(err as Error).message}; nothing was left half-applied`;
       return;
     }
-    txnPhase.transition('staged');
+    txnProtocol.transition('staged');
 
     // Phase 2: journal the whole transaction, then move everything into place.
     // Every row of one transaction shares a timestamp, an actor and a request,
@@ -3056,12 +3118,12 @@ interface PlanRow {
         if (p.tmp) { try { rmSync(p.tmp, { force: true }); } catch { /* temp already gone */ } }
       }
       try { txnProtocol.record('aborted'); } catch { /* best effort */ }
-      txnPhase.transition('aborted');
+      txnProtocol.transition('aborted');
       commitFailure = `journal write failed: ${(err as Error).message}`;
       return;
     }
-    txnPhase.transition('journaled');
-    txnPhase.transition('committing');
+    txnProtocol.transition('journaled');
+    txnProtocol.transition('committing');
     // The moves themselves are all-or-nothing: if one fails, the ones already
     // done go back to their pre-image. The journal has been written by now, so
     // `thaum recover` can finish any file this could not restore.
@@ -3098,7 +3160,7 @@ interface PlanRow {
       }
       // Read back every landed target before recording the transaction as
       // committed. A short/torn rename must not be reported as success.
-      txnPhase.transition('verifying');
+      txnProtocol.transition('verifying');
       let checked = 0;
       let mismatches = 0;
       for (const p of plan) {
@@ -3121,9 +3183,9 @@ interface PlanRow {
       }
       postCommitVerification = { checked, mismatches: 0 };
       txnProtocol.record('committed');
-      txnPhase.transition('committed');
+      txnProtocol.transition('committed');
     } catch (err) {
-      if (txnPhase.phase === 'committing' || txnPhase.phase === 'verifying') txnPhase.transition('rolling-back');
+      if (txnProtocol.currentPhase === 'committing' || txnProtocol.currentPhase === 'verifying') txnProtocol.transition('rolling-back');
       const unrestored = restorePreImages(
         [...committed].reverse().map((p) => ({
           abs: p.abs,
@@ -3139,9 +3201,9 @@ interface PlanRow {
       }
       if (!unrestored.length) {
         txnProtocol.record('aborted');
-        txnPhase.transition('aborted');
+        txnProtocol.transition('aborted');
       } else {
-        txnPhase.transition('failed');
+        txnProtocol.transition('failed');
       }
       commitFailure = unrestored.length
         ? `${(err as Error).message}; could not restore ${unrestored.join(', ')} — run \`thaum recover\` to restore from the journal`

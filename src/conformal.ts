@@ -132,8 +132,14 @@ export function isotonicFit(points: readonly IsotonicPoint[]): IsotonicFit {
   return {
     blocks,
     predict(x: Rational): Rational | null {
-      for (const b of blocks) {
-        if (cmpR(x, b.xStart) >= 0 && cmpR(x, b.xEnd) <= 0) return b.value;
+      let lo = 0;
+      let hi = blocks.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const b = blocks[mid]!;
+        if (cmpR(x, b.xStart) < 0) hi = mid - 1;
+        else if (cmpR(x, b.xEnd) > 0) lo = mid + 1;
+        else return b.value;
       }
       return null;
     },

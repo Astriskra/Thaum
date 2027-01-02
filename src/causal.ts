@@ -630,6 +630,23 @@ export function backdoorHolds(
   return { holds: sep.separated, reason: sep.reason };
 }
 
+function* combinationsLazy<T>(items: readonly T[], size: number): Generator<T[]> {
+  if (size < 0 || size > items.length) return;
+  const idx: number[] = [];
+  function* walk(start: number): Generator<T[]> {
+    if (idx.length === size) {
+      yield idx.map((i) => items[i]!);
+      return;
+    }
+    for (let i = start; i <= items.length - (size - idx.length); i += 1) {
+      idx.push(i);
+      yield* walk(i + 1);
+      idx.pop();
+    }
+  }
+  yield* walk(0);
+}
+
 export function backdoorSets(
   scm: Scm,
   x: string,
@@ -647,7 +664,7 @@ export function backdoorSets(
   const limit = Math.max(1, Math.min(64, Math.floor(opts.maxSets ?? 8)));
   const sets: string[][] = [];
   for (let size = 0; size <= maxCard && sets.length < limit; size += 1) {
-    for (const combo of combinations(candidates, size)) {
+    for (const combo of combinationsLazy(candidates, size)) {
       if (backdoorHolds(g, x, y, combo).holds) {
         sets.push(combo);
         if (sets.length >= limit) break;
